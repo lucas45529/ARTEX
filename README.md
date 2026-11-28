@@ -504,6 +504,15 @@ Engine inside WSL2 with the repository under `/mnt/c` hits the same `0777` bind-
 Docker Desktop — either use this overlay or move the repository onto WSL2's native Linux ext4
 filesystem.)
 
+The local toolbox layers on top of that image add the directory and Windows layers
+(`nxc`, `certipy`, `impacket-*`, `kerbrute`, `bloodhound-python`, `evil-winrm`, `bloodyAD`,
+`adidnsdump`, `pywhisker`, `passthecert`, `certi`, `sliver-server`, `merlinServer`, `donut`,
+`ScareCrow`, `gophish`, `evilginx2`, `msfconsole`/`msfvenom`, the `SharpCollection`/`PowerSploit`/
+`nishang`/BOF collections), the source and API layers (`codeql`, `joern`, `hadrian`, `forge`,
+`echidna`, …) and further web tooling. Which tool for which job, and the target flags the scope
+gate reads, are in the `artex-toolchain`, `ad-internal`, `windows-postex`, `web3-audit` and
+`phishing-infra` skills.
+
 For remote MCP you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in system settings.
 Legacy SSE servers usually establish the event stream with `GET /sse` and receive JSON-RPC over
 `/message?sessionId=...`; configure the URL as `/sse` and send `Authorization: Bearer <token>`.

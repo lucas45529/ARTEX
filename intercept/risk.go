@@ -60,6 +60,15 @@ var shellSignals = []riskSignal{
 		`/dev/tcp/|\b(nc|ncat)\b[^;&|]*\s-e(\s|$)`),
 	reSignal("network scanner (nmap, nuclei, sqlmap, ffuf, hydra, masscan, dalfox)", 30,
 		`\b(nmap|nuclei|sqlmap|ffuf|hydra|masscan|dalfox)\b`),
+	// The directory layer: enumeration and authentication attempts against
+	// internal services, then the tools that run code on a host with a valid
+	// credential. Kept apart because a lateral step changes state on the target.
+	reSignal("directory enumeration (nxc, netexec, certipy, kerbrute, bloodyAD, bloodhound-python, enum4linux, rpcclient, ldapsearch, smbclient)", 30,
+		`\b(nxc|netexec|certipy|kerbrute|bloodyad|bloodhound-python|enum4linux(-ng)?|rpcclient|ldapsearch|smbclient|smbmap|adidnsdump|pywhisker|passthecert)\b`),
+	reSignal("remote execution or credential dump (impacket-*, evil-winrm, metasploit)", 50,
+		`\b(impacket-[a-z0-9]+|psexec\.py|secretsdump\.py|wmiexec\.py|smbexec\.py|atexec\.py|evil-winrm|msfconsole|msfvenom)\b`),
+	reSignal("payload or shellcode generation (donut, ScareCrow, msfvenom)", 30,
+		`\b(donut|scarecrow|msfvenom)\b`),
 	{"writes files (redirection or tee)", 15, writesFile},
 }
 

@@ -20,6 +20,14 @@ var argvArity = map[string]int{
 	"cat": 1, "cd": 1, "ls": 1, "rm": 1, "grep": 1, "head": 1, "tail": 1,
 	"echo": 1, "pwd": 1, "find": 1, "curl": 1, "wget": 1, "nmap": 1,
 	"git": 2, "npm": 2, "docker": 2, "kubectl": 2, "terraform": 2,
+	// Directory layer and remote execution: the subcommand (or the protocol
+	// client) is the meaningful half of the prefix, so an allow rule can name
+	// "certipy find" or "nxc smb" instead of all of certipy or nxc.
+	"nxc": 2, "netexec": 2, "certipy": 2, "kerbrute": 2,
+	"evil-winrm": 1, "bloodyad": 1, "bloodhound-python": 1, "adidnsdump": 1,
+	"pywhisker": 1, "passthecert": 1, "certi": 1, "wpforce": 1, "yertle": 1,
+	"sliver-server": 1, "sliver-client": 1, "merlinserver": 1, "donut": 1,
+	"scarecrow": 1, "gophish": 1, "evilginx2": 1, "msfconsole": 1, "msfvenom": 1,
 	"npm run": 3, "docker compose": 3, "kubectl rollout": 3, "git config": 3,
 	"gcloud": 3, "gh": 3, "aws": 3,
 }

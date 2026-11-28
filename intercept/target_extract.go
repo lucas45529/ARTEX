@@ -92,9 +92,13 @@ func extractDeclared(toolName string, input []byte) targetList {
 			out.urls = append(out.urls, strings.TrimSpace(u))
 		}
 	case "Bash", "shell_open", "Monitor":
-		out.scan(declaredFields(input).Command)
+		cmd := declaredFields(input).Command
+		out.scan(cmd)
+		out.scanCommandFlags(cmd)
 	case "shell_send":
-		out.scan(declaredFields(input).Text)
+		text := declaredFields(input).Text
+		out.scan(text)
+		out.scanCommandFlags(text)
 	default:
 		out.scanStrings(input)
 	}

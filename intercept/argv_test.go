@@ -234,3 +234,29 @@ func TestArgvAllowBelowDeny(t *testing.T) {
 		t.Fatal("an argv rule with a flag token compiled")
 	}
 }
+
+// The directory layer's prefixes: the protocol client or the subcommand is the
+// allowed unit, so an "always allow" of `nxc smb …` does not allow `nxc mssql …`
+// and `certipy find` does not allow `certipy req`.
+func TestArgvPrefixOfDirectoryTools(t *testing.T) {
+	for _, c := range []struct {
+		cmd  string
+		want []string
+	}{
+		{"nxc smb 203.0.113.5 -u a", []string{"nxc", "smb"}},
+		{"certipy find -target dc01.corp.local", []string{"certipy", "find"}},
+		{"kerbrute userenum --dc 203.0.113.5 u.txt", []string{"kerbrute", "userenum"}},
+		{"evil-winrm -i h -u a", []string{"evil-winrm"}},
+		{"msfvenom -p windows/x64/shell_reverse_tcp -f exe", []string{"msfvenom"}},
+		{"bloodyAD -u a --host h get children", []string{"bloodyAD"}},
+	} {
+		got, err := ArgvPrefix(c.cmd)
+		if err != nil {
+			t.Errorf("%s: %v", c.cmd, err)
+			continue
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: prefix = %q, want %q", c.cmd, got, c.want)
+		}
+	}
+}

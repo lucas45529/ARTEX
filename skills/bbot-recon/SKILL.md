@@ -1,6 +1,6 @@
 ---
 name: bbot-recon
-description: "Invoke this skill when a hunt task needs breadth-first recon on an authorized target: subdomain enumeration, subdomain-takeover surface, archived URLs, parameter mining, IP/ASN enrichment, or when one-shot tools (subfinder, httpx, nuclei) would need manual piping between steps. Runs bbot (recursive event-graph scanner, installed in the image) under hard program-policy gates: passive zero-touch mode when scanners are banned, active modules only when the program allows them."
+description: "Breadth-first recon with bbot under program-policy gates: subdomains, takeovers, archived URLs, params, ASN. Use when one-shot tools would need manual piping."
 ---
 
 # bbot-recon: recursive recon under program-policy gates
