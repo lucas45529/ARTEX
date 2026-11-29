@@ -3,6 +3,7 @@
 import { useQueryState } from "@/hooks/use-query-state";
 import { updateQuery } from "@/lib/navigation";
 
+import Link from "next/link";
 import * as React from "react";
 
 import {
@@ -443,6 +444,9 @@ function DraftChat({
 
   return (
     <>
+      <div className="flex items-center justify-end border-b px-4 py-2.5">
+        <Button variant="outline" size="xs" asChild><Link href="/studio-text">Studio-Text</Link></Button>
+      </div>
       {/* empty / landing state fills the panel */}
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
         <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
@@ -776,6 +780,7 @@ function ChatView({
         )}
         {running && <LiveBadge />}
         <SideQuestionButton side={side} />
+        <Button variant="outline" size="xs" asChild><Link href="/studio-text">Studio-Text</Link></Button>
         <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
           {tokenTotal.turns > 0 && (
             <span title={t("Agent loop turns (model calls)")} className="tabular-nums">

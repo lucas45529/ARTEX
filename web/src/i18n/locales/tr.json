@@ -1490,6 +1490,8 @@
   "No past calls or execution results were sent for this review.": "Bu inceleme için geçmiş çağrı veya çalıştırma sonucu gönderilmedi.",
   "No pending interception approvals": "Bekleyen yakalama onayı yok",
   "No profiles yet": "Henüz profil yok",
+  "Only the text in this chat is sent to the selected model.": "Seçilen modele yalnızca bu sohbetteki metin gönderilir.",
+  "Unexpected model response": "Beklenmeyen model yanıtı",
   "no rate limit": "hız sınırı yok",
   "No reason recorded": "Kayıtlı gerekçe yok",
   "No records yet.": "Henüz kayıt yok.",
