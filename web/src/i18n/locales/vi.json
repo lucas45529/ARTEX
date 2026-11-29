@@ -1490,6 +1490,8 @@
   "No past calls or execution results were sent for this review.": "Không có lượt gọi trong quá khứ hoặc kết quả thực thi nào được gửi cho lần xét duyệt này.",
   "No pending interception approvals": "Không có phê duyệt chặn đang chờ",
   "No profiles yet": "Chưa có hồ sơ",
+  "Only the text in this chat is sent to the selected model.": "Chỉ văn bản trong cuộc trò chuyện này được gửi đến mô hình đã chọn.",
+  "Unexpected model response": "Phản hồi không mong đợi từ mô hình",
   "no rate limit": "không giới hạn tốc độ",
   "No reason recorded": "Chưa ghi lý do",
   "No records yet.": "Chưa có bản ghi.",

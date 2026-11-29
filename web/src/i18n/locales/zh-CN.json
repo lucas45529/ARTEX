@@ -1490,6 +1490,8 @@
   "No past calls or execution results were sent for this review.": "本次审查未发送历史调用或执行结果。",
   "No pending interception approvals": "无待审批拦截",
   "No profiles yet": "暂无配置",
+  "Only the text in this chat is sent to the selected model.": "仅将此聊天中的文本发送给所选模型。",
+  "Unexpected model response": "模型响应异常",
   "no rate limit": "不限速",
   "No reason recorded": "未记录理由",
   "No records yet.": "暂无记录。",

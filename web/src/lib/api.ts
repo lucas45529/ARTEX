@@ -5,6 +5,7 @@
 
 import { t } from "@/i18n";
 import type { ChatMention } from "@/lib/chat-mentions";
+import type { StudioMessage, StudioProfile } from "@/lib/studio-text";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import type {
@@ -1201,6 +1202,14 @@ export const api = {
       user_agent,
       custom_headers,
       max_tokens_field,
+    }),
+  studioTextProfiles: (signal: AbortSignal) =>
+    http<{ profiles: StudioProfile[] }>("/studio-text/profiles", { signal }).then((r) => arr(r.profiles)),
+  studioText: (request: { profile_id: number; messages: StudioMessage[] }, signal: AbortSignal) =>
+    http<{ text: string; model: string; profile_id: number }>("/studio-text", {
+      method: "POST",
+      body: JSON.stringify(request),
+      signal,
     }),
   llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
   saveLLMProfile: (p: {
