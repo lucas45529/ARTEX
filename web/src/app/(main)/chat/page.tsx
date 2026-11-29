@@ -1,31 +1,28 @@
 "use client";
 
-import Link from "next/link";
 import * as React from "react";
 
 import {
-  ArrowUpIcon,
   Bot,
   ChevronDownIcon,
   ChevronRightIcon,
   ListChecksIcon,
   Loader2Icon,
   MoreHorizontalIcon,
-  PaperclipIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
   PlusIcon,
-  Square,
   Trash2Icon,
-  XIcon,
   ZapIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { StudioTextChat, type StudioTranscript } from "@/components/studio-text-chat";
+import { InlineStudioChat } from "@/components/inline-studio-chat";
+import { ArchivedStudioTurns, SavedStudioChat, type Drafts } from "@/components/saved-studio-chat";
+import { studioContext, type StudioProfile } from "@/lib/studio-text";
 import { chatProfileRoute, studioSelectionKey } from "@/lib/studio-text";
-import { MentionTextarea } from "@/components/mention-textarea";
+import { Composer } from "@/components/chat-composer";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
@@ -58,10 +55,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
-import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
-import { formatBytes, formatTokens } from "@/lib/format";
+import { formatTokens } from "@/lib/format";
 import { getLocalStorageValue, removeLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
-import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { intlLocale, t } from "@/i18n";
@@ -124,140 +119,6 @@ function LiveBadge() {
       <span className="size-1 animate-pulse rounded-full bg-blue-500" />
       {t("Live")}
     </span>
-  );
-}
-
-// Composer is the shared bottom input (textarea grows to a cap, Enter sends,
-// Shift+Enter newlines) — the same affordance across DraftChat and ChatView.
-function Composer({
-  value,
-  onChange,
-  onSend,
-  disabled,
-  placeholder,
-  leftSlot,
-  running,
-  onStop,
-  stopDisabled,
-  attachments,
-  onPickFiles,
-  onRemoveAttachment,
-  uploading,
-  allowBtw,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  onSend: () => void;
-  disabled: boolean;
-  placeholder: string;
-  leftSlot?: React.ReactNode;
-  running?: boolean;
-  onStop?: () => void;
-  stopDisabled?: boolean;
-  // Upload method 1: the paperclip button + attachment chip preview only appear when onPickFiles is provided.
-  attachments?: ChatAttachment[];
-  onPickFiles?: (files: File[]) => void;
-  onRemoveAttachment?: (path: string) => void;
-  uploading?: boolean;
-  allowBtw?: boolean;
-}) {
-  const fileInputRef = React.useRef<HTMLInputElement>(null);
-  const atts = attachments ?? [];
-  // The send key binding comes from system settings (localStorage); Enter sends by default.
-  const sendMode = useChatSendMode();
-  function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (!shouldSubmitOnKey(e, sendMode)) return;
-    e.preventDefault();
-    onSend();
-  }
-  return (
-    <div className="border-t p-3">
-      {atts.length > 0 && (
-        <div className="mb-2 flex flex-wrap gap-1.5">
-          {atts.map((a) => (
-            <div
-              key={a.path}
-              className="flex items-center gap-1.5 rounded-md border bg-muted/50 px-2 py-1 text-xs"
-              title={a.path}
-            >
-              <PaperclipIcon className="size-3 shrink-0 text-primary" />
-              <span className="max-w-[160px] truncate">{a.name}</span>
-              <span className="text-muted-foreground">{formatBytes(a.size)}</span>
-              {onRemoveAttachment && (
-                <button
-                  type="button"
-                  className="ml-0.5 text-muted-foreground hover:text-foreground"
-                  onClick={() => onRemoveAttachment(a.path)}
-                  title={t("Remove")}
-                >
-                  <XIcon className="size-3" />
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-      <div className="flex flex-wrap items-center gap-2">
-        {leftSlot ? <div className="w-full sm:w-auto">{leftSlot}</div> : null}
-        {onPickFiles && (
-          <>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                // A FileList is live-bound to the input element: snapshot it into an array first, then clear value,
-                // otherwise the async onPickFiles (which may need to create a conversation first in draft mode) resumes with an empty list.
-                const picked = Array.from(e.target.files ?? []);
-                e.target.value = ""; // allow re-picking the same file
-                if (picked.length > 0) onPickFiles(picked);
-              }}
-            />
-            <Button
-              size="icon"
-              variant="ghost"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={disabled || uploading}
-              title={t("Upload files")}
-            >
-              {uploading ? <Loader2Icon className="size-4 animate-spin" /> : <PaperclipIcon className="size-4" />}
-            </Button>
-          </>
-        )}
-        <MentionTextarea
-          className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
-          rows={1}
-          placeholder={placeholder}
-          value={value}
-          disabled={disabled && !(running && allowBtw)}
-          onValueChange={onChange}
-          onKeyDown={onKeyDown}
-        />
-        {running && allowBtw && isBtwCommand(value) && (
-          <Button size="icon" onClick={onSend} aria-label={t("Send side question")} title={t("Send side question")}>
-            <ArrowUpIcon />
-          </Button>
-        )}
-        {running ? (
-          // while a run is in flight the send button becomes a stop button —
-          // aborts just this session (the trigger queue keeps going).
-          <Button size="icon" variant="destructive" onClick={onStop} disabled={stopDisabled} title={t("Stop this run")}>
-            <Square className="size-3.5 fill-current" />
-          </Button>
-        ) : (
-          <Button
-            size="icon"
-            onClick={onSend}
-            disabled={disabled || (!value.trim() && atts.length === 0)}
-            title={t("Send message")}
-            aria-label={t("Send message")}
-          >
-            <ArrowUpIcon />
-          </Button>
-        )}
-      </div>
-    </div>
   );
 }
 
@@ -353,22 +214,12 @@ function LLMProfileRow({
 
 type AgentComposerState = { input: string; attachments: ChatAttachment[] };
 
-type TextRoute = ReturnType<typeof chatProfileRoute<LLMProfile>>;
-
-function ProfileTextPane({ route, footer, initial, onEdit, retry }: {
-  route: TextRoute;
-  footer: React.ReactNode;
-  initial?: StudioTranscript;
-  onEdit?: (state: StudioTranscript) => void;
-  retry: () => void;
-}) {
+function UnavailableProfile({ footer, retry }: { footer: React.ReactNode; retry: () => void }) {
   return <>
-    {route.mode === "studio"
-      ? <StudioTextChat key={route.profile.id} selected={route.profile} initial={initial} onEdit={onEdit} />
-      : <div className="flex flex-1 items-center justify-center gap-3">
-          <p role="status">{t("No matching LLM profiles")}</p>
-          <Button size="sm" variant="outline" onClick={retry}>{t("Retry")}</Button>
-        </div>}
+    <div className="flex flex-1 items-center justify-center gap-3">
+      <p role="status">{t("No matching LLM profiles")}</p>
+      <Button size="sm" variant="outline" onClick={retry}>{t("Retry")}</Button>
+    </div>
     {footer}
   </>;
 }
@@ -382,7 +233,9 @@ function DraftChat({
   profiles,
   retryProfiles,
   onStarted,
+  studioDrafts,
 }: {
+  studioDrafts: Drafts;
   agents: Agent[];
   profiles: LLMProfile[];
   retryProfiles: () => void;
@@ -401,17 +254,36 @@ function DraftChat({
 
   const agent = agents.find((a) => a.key === agentKey);
   const route = chatProfileRoute(profiles, llmProfileId, agent);
-  const textMemory = React.useRef(new Map<string, StudioTranscript>());
+  const [studioDraft, setStudioDraft] = React.useState<string | null>(null);
+  const shell = React.useRef<Conversation | null>(null);
   function selectProfile(id: number | null) {
     const next = chatProfileRoute(profiles, id, agent);
-    if (route.mode === "agent" && next.mode === "studio" && input && !textMemory.current.has(next.profile.id)) {
-      textMemory.current.set(next.profile.id, { turns: [], draft: input });
+    if (route.mode === "agent" && next.mode === "studio" && studioDraft === null) {
+      setStudioDraft(input);
       setInput("");
     }
     setLlmProfileId(id);
   }
-  const footer = <LLMProfileRow profiles={profiles} selected={llmProfileId} onChange={selectProfile} disabled={sending || uploading} />;
-
+  function footer(busy = false) {
+    return <LLMProfileRow profiles={profiles} selected={llmProfileId} onChange={selectProfile} disabled={busy || sending || uploading} />;
+  }
+  async function startStudio(profile: StudioProfile, message: string, signal: AbortSignal) {
+    studioContext(Number(profile.id), profile.model, [], message);
+    if (!agentKey) throw new Error(t("Select an agent…"));
+    if (!shell.current) {
+      shell.current = await api.createConversation(agentKey, profile.name, Number(profile.id));
+    }
+    if (signal.aborted) return;
+    const conversation = shell.current;
+    if (Number(conversation.llm_profile_id) !== Number(profile.id)) {
+      await api.updateConversationProfile(conversation.id, Number(profile.id));
+      conversation.llm_profile_id = Number(profile.id);
+    }
+    if (signal.aborted) return;
+    try { sessionStorage.setItem(studioSelectionKey(conversation.id), profile.id); } catch { /* Server binding remains authoritative. */ }
+    studioDrafts.set(conversation.id, { draft: message, autoSend: { id: profile.id, model: profile.model } });
+    onStarted(conversation);
+  }
 
   async function send() {
     const msg = input.trim();
@@ -470,20 +342,16 @@ function DraftChat({
     </Select>
   );
 
-  if (route.mode !== "agent") {
-    const key = route.mode === "studio" ? route.profile.id : "";
-    const textFooter = <div className="flex flex-wrap items-center gap-2 p-2">
-      {route.mode === "unavailable" && agentPicker}
-      {footer}
-    </div>;
-    return <ProfileTextPane route={route} footer={textFooter} initial={textMemory.current.get(key)}
-      onEdit={(value) => textMemory.current.set(key, value)} retry={retryProfiles} />;
+  if (route.mode === "unavailable") {
+    return <UnavailableProfile footer={<div className="flex flex-wrap items-center gap-2 p-2">{agentPicker}{footer()}</div>} retry={retryProfiles} />;
+  }
+  if (route.mode === "studio") {
+    return <InlineStudioChat key={route.profile.id} profile={route.profile} state={{ turns: [], draft: studioDraft ?? "" }}
+      onDraftChange={setStudioDraft} onSubmit={startStudio} frozen={!agentKey}
+      footer={(busy) => <>{!agentKey && agentPicker}{footer(busy)}</>} />;
   }
   return (
     <>
-      <div className="flex items-center justify-end border-b px-4 py-2.5">
-        <Button variant="outline" size="xs" asChild><Link href="/studio-text">Studio-Text</Link></Button>
-      </div>
       {/* empty / landing state fills the panel */}
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
         <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
@@ -505,7 +373,7 @@ function DraftChat({
         onPickFiles={pickFiles}
         uploading={uploading}
       />
-      {footer}
+      {footer()}
     </>
   );
 }
@@ -811,7 +679,6 @@ function ChatView({
         )}
         {running && <LiveBadge />}
         <SideQuestionButton side={side} />
-        <Button variant="outline" size="xs" asChild><Link href="/studio-text">Studio-Text</Link></Button>
         <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
           {tokenTotal.turns > 0 && (
             <span title={t("Agent loop turns (model calls)")} className="tabular-nums">
@@ -835,18 +702,15 @@ function ChatView({
       {/* messages */}
       <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
         <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
-          {messages.length === 0 && !running ? (
-            <div className="text-muted-foreground py-10 text-center text-sm">
-              {t('Start a conversation with "{name}"', { name: agent?.name ?? conv.agent_key })}
-            </div>
-          ) : (
-            <>
-              {hasMore && (
-                <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">{t("Scroll up to load earlier messages…")}</div>
-              )}
-              <Transcript activity={messages} live={running} chat fetchDetail={fetchDetail} focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined} />
-            </>
+          {hasMore && (
+            <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">{t("Scroll up to load earlier messages…")}</div>
           )}
+          <ArchivedStudioTurns id={conv.id} activity={messages} running={running}
+            empty={<div className="text-muted-foreground py-10 text-center text-sm">
+              {t('Start a conversation with "{name}"', { name: agent?.name ?? conv.agent_key })}
+            </div>}
+            renderActivity={(items, live) => <Transcript activity={items} live={live} chat fetchDetail={fetchDetail}
+              focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined} />} />
         </div>
       </ScrollArea>
 
@@ -880,10 +744,10 @@ function ChatView({
   );
 }
 
-function SelectedChat({ retryProfiles, textMemory, agentDrafts, profileVersions, onProfileSaved, ...props }:
+function SelectedChat({ retryProfiles, studioDrafts, agentDrafts, profileVersions, onProfileSaved, ...props }:
   Omit<React.ComponentProps<typeof ChatView>, "onProfileChange" | "onDraftChange" | "profileChanging"> & {
     retryProfiles: () => void;
-    textMemory: Map<string, StudioTranscript>;
+    studioDrafts: Drafts;
     agentDrafts: Map<number, AgentComposerState>;
     profileVersions: Map<number, number>;
     onProfileSaved: (conversationId: number, id: number | null) => void;
@@ -909,21 +773,21 @@ function SelectedChat({ retryProfiles, textMemory, agentDrafts, profileVersions,
     if (next.mode === "unavailable" || saving) return;
     const version = (profileVersions.get(conv.id) ?? 0) + 1;
     profileVersions.set(conv.id, version);
-    if (next.mode === "studio") {
-      const studioId = Number(next.profile.id);
-      const key = `${conv.id}/${studioId}`;
-      if (draft && !textMemory.has(key)) textMemory.set(key, { turns: [], draft });
-      try { sessionStorage.setItem(studioSelectionKey(conv.id), String(studioId)); } catch { /* memory-only */ }
-      setOverride(studioId);
-      return;
-    }
+    const studioId = next.mode === "studio" ? Number(next.profile.id) : null;
+    const profileId = studioId ?? id;
     setSaving(true);
     try {
-      await api.updateConversationProfile(conv.id, id);
+      await api.updateConversationProfile(conv.id, profileId);
       if (profileVersions.get(conv.id) !== version) return;
-      onProfileSaved(conv.id, id);
-      try { sessionStorage.removeItem(studioSelectionKey(conv.id)); } catch { /* memory-only */ }
-      setOverride(null);
+      if (studioId !== null && draft && !studioDrafts.has(conv.id)) studioDrafts.set(conv.id, { draft });
+      const saved = studioDrafts.get(conv.id);
+      if (saved?.autoSend) studioDrafts.set(conv.id, { ...saved, autoSend: undefined });
+      try {
+        if (studioId !== null) sessionStorage.setItem(studioSelectionKey(conv.id), String(studioId));
+        else sessionStorage.removeItem(studioSelectionKey(conv.id));
+      } catch { /* The server also stores the selected profile. */ }
+      setOverride(studioId);
+      onProfileSaved(conv.id, profileId);
     } catch (e) {
       toast.error(t("Failed to switch LLM: {error}", { error: (e as Error).message }));
     } finally {
@@ -931,10 +795,12 @@ function SelectedChat({ retryProfiles, textMemory, agentDrafts, profileVersions,
     }
   }
   if (route.mode !== "agent") {
-    if (saving) return <p role="status" className="p-4">{t("Loading…")}</p>;
-    const key = route.mode === "studio" ? `${conv.id}/${route.profile.id}` : "";
-    return <ProfileTextPane route={route} initial={textMemory.get(key)} onEdit={(value) => textMemory.set(key, value)}
-      retry={retryProfiles} footer={<LLMProfileRow profiles={profiles} selected={selected} onChange={(id) => { void changeProfile(id); }} />} />;
+    const footer = (busy: boolean) => <LLMProfileRow profiles={profiles} selected={selected} disabled={busy || saving}
+      onChange={(id) => { void changeProfile(id); }} />;
+    if (route.mode === "unavailable") return <UnavailableProfile footer={footer(false)} retry={retryProfiles} />;
+    return <div className="contents" inert={saving}>
+      <SavedStudioChat id={conv.id} title={conv.title || route.profile.name} profile={route.profile} drafts={studioDrafts} paused={saving} footer={footer} />
+    </div>;
   }
   return <div className="contents" inert={saving}>
     <ChatView {...props} initial={agentDrafts.get(conv.id) ?? props.initial} onDraftChange={rememberDraft}
@@ -1155,7 +1021,7 @@ export default function ChatPage() {
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [profileStatus, setProfileStatus] = React.useState<"loading" | "error" | "ready">("loading");
   const [draftGeneration, setDraftGeneration] = React.useState(0);
-  const textMemory = React.useRef(new Map<string, StudioTranscript>());
+  const studioDrafts = React.useRef<Drafts>(new Map());
   const agentDrafts = React.useRef(new Map<number, AgentComposerState>());
   const profileVersions = React.useRef(new Map<number, number>());
   const reloadProfiles = React.useCallback(() => {
@@ -1179,6 +1045,14 @@ export default function ChatPage() {
       window.history.replaceState(null, "", url);
     }
     setSelectedId(id);
+  }, [selectedId]);
+
+  React.useEffect(() => {
+    // A handoff belongs to the explicit send that opened this conversation.
+    // Leaving it during profile/history loading cancels automatic delivery.
+    for (const [id, entry] of studioDrafts.current) {
+      if (id !== selectedId && entry.autoSend) studioDrafts.current.set(id, { ...entry, autoSend: undefined });
+    }
   }, [selectedId]);
 
   const [renamingId, setRenamingId] = React.useState<number | null>(null);
@@ -1646,7 +1520,7 @@ export default function ChatPage() {
               profiles={profiles}
               initial={pendingByConv[selected.id]}
               onTitleMaybeChanged={reloadConvs}
-              textMemory={textMemory.current}
+              studioDrafts={studioDrafts.current}
               agentDrafts={agentDrafts.current}
               profileVersions={profileVersions.current}
               retryProfiles={reloadProfiles}
@@ -1663,6 +1537,7 @@ export default function ChatPage() {
           ) : (
             <DraftChat
               key={draftGeneration}
+              studioDrafts={studioDrafts.current}
               retryProfiles={reloadProfiles}
               agents={chatAgents}
               profiles={profiles}

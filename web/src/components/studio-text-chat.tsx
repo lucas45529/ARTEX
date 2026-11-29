@@ -9,7 +9,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
-import { preferredStudioProfile, studioProfiles, studioRequest, type StudioMessage, type StudioProfile } from "@/lib/studio-text";
+import { preferredStudioProfile, studioProfiles, studioContext, type StudioMessage, type StudioProfile } from "@/lib/studio-text";
 
 type Turn = StudioMessage & { id: number; model?: string };
 
@@ -28,6 +28,7 @@ export function StudioTextChat({ selected, initial, onEdit }: {
   const [draft, setDraft] = React.useState(initial?.draft ?? "");
   const [pending, setPending] = React.useState(false);
   const [sendError, setSendError] = React.useState("");
+  const [contextOmitted, setOmitted] = React.useState(0);
   const inFlight = React.useRef<AbortController | null>(null);
   const latest = React.useRef<HTMLDivElement>(null);
 
@@ -80,7 +81,8 @@ export function StudioTextChat({ selected, initial, onEdit }: {
     setPending(true);
     setSendError("");
     try {
-      const request = studioRequest(Number(profile.id), profile.model, turns, draft);
+      const { request, omitted } = studioContext(Number(profile.id), profile.model, turns, draft);
+      setOmitted(omitted);
       const reply = await api.studioText(request, controller.signal);
       if (controller.signal.aborted) return;
       if (reply?.profile_id !== request.profile_id || reply.model !== request.expected_model || !reply.text?.trim()) {
@@ -95,7 +97,7 @@ export function StudioTextChat({ selected, initial, onEdit }: {
       onEdit?.({ turns: updated, draft: "" });
     } catch (error) {
       if (!controller.signal.aborted) {
-        setSendError(error instanceof Error ? error.message : t("Unexpected model response"));
+        setSendError(error instanceof Error ? t(error.message) : t("Unexpected model response"));
       }
     } finally {
       if (inFlight.current === controller) {
@@ -165,6 +167,7 @@ export function StudioTextChat({ selected, initial, onEdit }: {
         <p id="studio-text-shortcut" className="text-xs text-muted-foreground">
           {sendMode === "ctrl-enter" ? t("Ctrl+Enter to send, Enter for newline") : t("Enter to send, Shift+Enter for newline")}
         </p>
+        {contextOmitted > 0 && <p role="status" className="px-3 py-1 text-xs text-muted-foreground">{t("{count} older messages remain in this chat and were omitted from the model request.", { count: contextOmitted })}</p>}
         {sendError && <p role="alert" className="text-sm text-destructive">{sendError}</p>}
         <div className="flex items-center justify-end gap-3">
           {pending && <>

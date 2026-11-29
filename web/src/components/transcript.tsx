@@ -18,6 +18,7 @@ import {
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { intlLocale, t } from "@/i18n";
+import { AnswerBubble, UserTextBubble } from "@/components/chat-bubbles";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -640,11 +641,7 @@ function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean
             ))}
           </div>
         )}
-        {text && (
-          <div className="min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm bg-primary px-3 py-1.5 text-sm text-primary-foreground [overflow-wrap:anywhere]">
-            {text}
-          </div>
-        )}
+        {text && <UserTextBubble text={text} />}
         <ActivityTime ts={step.ts} />
       </div>
       <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10">
@@ -676,18 +673,13 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
   }, [inView, step.seq, getDetail, step.summary]);
   return (
     <div ref={ref} className="mb-2 mt-1 flex min-w-0 flex-col gap-1">
-      <div
-        className={
-          "min-w-0 flex-1 break-words rounded-lg bg-muted px-3 py-2 " +
-          (step.is_error ? "text-sm text-red-600 dark:text-red-400" : "")
-        }
-      >
+      <AnswerBubble error={step.is_error}>
         {step.is_error ? (
           <span className="whitespace-pre-wrap">{full ?? step.summary}</span>
         ) : (
           <Markdown text={full ?? step.summary} />
         )}
-      </div>
+      </AnswerBubble>
       <ActivityTime ts={step.ts} />
     </div>
   );
