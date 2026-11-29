@@ -30,7 +30,20 @@ Rules:
 - Fingerprinting: sha256 and component inventories identify the exact build and its third-party libraries.
 - Deep dives: strings and constants, imports and exports, procedures, managed type graphs, native API usage.
 
-## 4. Practical notes
+## 4. Local static analyzers in the ARTEX image
+
+When the host rea service is unavailable or the file only exists in the run
+directory, `ghidra-headless` and radare2 (`r2`, `rabin2`) are the local static
+analysis counterparts. Use them only on files supplied for the authorized
+target. Keep Ghidra projects and radare2 output in the current run directory;
+use bounded analysis time and avoid importing whole directory trees.
+
+These are static tools: importing or disassembling a binary does not require
+executing it. Do not run an unknown target binary, and do not attach any tool
+to an ARTEX, PostgreSQL, browser or third-party production process. Native
+instrumentation belongs in a separately authorized local lab process.
+
+## 5. Practical notes
 
 - Prefer scoped queries (one string pattern, one procedure) over whole-binary deep passes; some analyses take minutes. If the server is configured with a short request timeout, budget accordingly.
 - Large results are truncated to the session output limit with spill to disk; narrow the query instead of paging through huge output.
