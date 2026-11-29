@@ -45,6 +45,9 @@ func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store
 	return &ChatAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window}
 }
 
+// Model returns the model captured when this chat runner was constructed.
+func (c *ChatAgent) Model() string { return c.model }
+
 // SetNonStreaming wires a resolver deciding whether chat runs use the
 // non-streaming model path (true = non-streaming). nil/unset = streaming.
 func (c *ChatAgent) SetNonStreaming(fn func() bool) { c.nonStreamingFn = fn }

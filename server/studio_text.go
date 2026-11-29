@@ -36,8 +36,9 @@ type studioTextMessage struct {
 }
 
 type studioTextInput struct {
-	ProfileID int64               `json:"profile_id"`
-	Messages  []studioTextMessage `json:"messages"`
+	ProfileID     int64               `json:"profile_id"`
+	ExpectedModel *string             `json:"expected_model,omitempty"`
+	Messages      []studioTextMessage `json:"messages"`
 }
 
 func studioTextModel(model string) bool {
@@ -225,6 +226,10 @@ func (s *Server) serveStudioText(w http.ResponseWriter, r *http.Request, pin stu
 	}
 	if p == nil {
 		writeErr(w, http.StatusNotFound, "Selected Studio profile no longer exists")
+		return
+	}
+	if in.ExpectedModel != nil && *in.ExpectedModel != p.Model {
+		writeErr(w, http.StatusConflict, "The selected profile model changed. Select the model again.")
 		return
 	}
 	if !s.studioTextEligible(pin.base, p) || !pin.acceptsKey(p.APIKey) {
