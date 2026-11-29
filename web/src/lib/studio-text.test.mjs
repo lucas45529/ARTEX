@@ -150,3 +150,22 @@ test("the reporter selection adds only its text role and counts the role in the 
   assert.doesNotThrow(() => studioContext(7, "deepseek-studio", [], text));
   assert.throws(() => studioContext(7, "deepseek-studio", [], text, "reporter"), /16 MiB/);
 });
+
+test("MiMo Studio uses the selected manual profile while related names fail closed", () => {
+  const profiles = ["mimo-studio", "mimo-studio-1m", "MIMO-STUDIO-experimental", "mimo-studioish"].map((model, index) => ({
+    id: String(index + 1), model, format: "openai", is_default: false,
+  }));
+  assert.deepEqual(studioProfiles(profiles), profiles.slice(0, 2));
+  for (const profile of profiles.slice(0, 3)) {
+    assert.deepEqual(chatProfileRoute(profiles, Number(profile.id), {}), { mode: "studio", profile });
+  }
+  assert.equal(chatProfileRoute(profiles, 4, {}).mode, "agent");
+  for (const profile of profiles.slice(0, 2)) {
+    for (const role of ["auto", "reporter"]) {
+      const request = studioContext(Number(profile.id), profile.model, [], "Notes", role).request;
+      assert.equal(request.profile_id, Number(profile.id));
+      assert.equal(request.expected_model, profile.model);
+      assert.equal(request.text_role, role === "reporter" ? "reporter" : undefined);
+    }
+  }
+});

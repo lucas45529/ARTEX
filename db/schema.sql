@@ -1017,7 +1017,7 @@ CREATE TABLE IF NOT EXISTS conversation_studio_text_exchanges (
     request_id UUID NOT NULL,
     user_text TEXT NOT NULL CHECK (octet_length(user_text) BETWEEN 1 AND 8388608),
     assistant_text TEXT NOT NULL CHECK (octet_length(assistant_text) BETWEEN 1 AND 2097152),
-    model TEXT NOT NULL CHECK (model IN ('deepseek-studio', 'deepseek-studio-turbo', 'deepseek-studio-1m')),
+    model TEXT NOT NULL CONSTRAINT studio_text_model_ids CHECK (model IN ('deepseek-studio', 'deepseek-studio-turbo', 'deepseek-studio-1m', 'mimo-studio', 'mimo-studio-1m')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (conversation_id, after_turn),
     UNIQUE (conversation_id, request_id)

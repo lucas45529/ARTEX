@@ -115,6 +115,33 @@ func TestStudioTextHistoryHTTP(t *testing.T) {
 			}
 		}
 	})
+	t.Run("MiMo preserves the exact archived model and existing DeepSeek turns", func(t *testing.T) {
+		thread, err := pg.CreateConversation("auto", "mixed Studio models", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pg.DeleteConversation(thread.ID) })
+		path := fmt.Sprintf("/api/conversations/%d/studio-history", thread.ID)
+		var want []turn
+		for i, model := range []string{"deepseek-studio", "mimo-studio", "mimo-studio-1m"} {
+			user, answer := fmt.Sprintf("Notes %d", i), fmt.Sprintf("Draft %d", i)
+			input := exchange(uuid.NewString(), 2*i, user, answer, model)
+			if rec := call(t.Context(), h, "POST", path, token, input); rec.Code != 200 {
+				t.Fatalf("archive %s: status=%d %s", model, rec.Code, rec.Body.String())
+			}
+			want = append(want, turn{2*i + 1, "user", user, ""}, turn{2*i + 2, "assistant", answer, model})
+		}
+		if got := read(call(t.Context(), h, "GET", path, token, nil)); !reflect.DeepEqual(got, want) {
+			t.Fatalf("stored turns = %#v, want %#v", got, want)
+		}
+		// The database still enforces the exact allowlist independently of HTTP.
+		_, err = pg.Exec(`INSERT INTO conversation_studio_text_exchanges
+			(conversation_id, after_turn, request_id, user_text, assistant_text, model)
+			VALUES($1,6,gen_random_uuid(),'notes','draft','mimo-studio-experimental')`, thread.ID)
+		if err == nil {
+			t.Fatal("unknown model archived by the database")
+		}
+	})
 	firstID := uuid.NewString()
 	first := exchange(firstID, 0, "Frage\n", " Antwort ", "deepseek-studio")
 	for _, method := range []string{"GET", "POST"} {

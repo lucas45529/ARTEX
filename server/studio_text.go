@@ -45,7 +45,7 @@ type studioTextInput struct {
 
 func studioTextModel(model string) bool {
 	switch model {
-	case "deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m":
+	case "deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m", "mimo-studio", "mimo-studio-1m":
 		return true
 	default:
 		return false

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"strings"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -13,20 +14,27 @@ import (
 
 var errStudioConversation = errors.New("This Studio model is available only in Studio Text. Select it there to send the message.")
 
+// An unrecognized model in either reserved family must not fall through to an agent.
+func studioConversationModel(model string) bool {
+	name := strings.ToLower(strings.TrimSpace(model))
+	return name == "deepseek-studio" || strings.HasPrefix(name, "deepseek-studio-") ||
+		name == "mimo-studio" || strings.HasPrefix(name, "mimo-studio-")
+}
+
 // Use the actual runner for both admission and execution, including the
 // global runner chosen when a conversation has no usable profile binding.
 func (s *Server) normalConversationAgent(c *db.Conversation) (*agent.ChatAgent, error) {
 	ca := s.resolveChatAgent(c)
-	if ca != nil && studioTextModel(ca.Model()) {
+	if ca != nil && studioConversationModel(ca.Model()) {
 		return nil, errStudioConversation
 	}
 	return ca, nil
 }
 
 // A pool may choose a different concrete provider after admission. Only these
-// three providers reject conversation runs, before invoking their transport.
+// reserved Studio families reject conversation runs before invoking their transport.
 func restrictStudioConversationProvider(model string, p llm.Provider) llm.Provider {
-	if studioTextModel(model) {
+	if studioConversationModel(model) {
 		return studioConversationProvider{p}
 	}
 	return p
