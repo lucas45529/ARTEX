@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,6 +22,11 @@ import (
 
 const studioFixtureBody = `{"profile_id":42,"messages":[{"role":"user","text":"Frage eins"},{"role":"assistant","text":"Antwort eins"},{"role":"user","text":"  Nächste Frage\n"}]}`
 
+func studioTextFixturePin(base string) studioTextPin {
+	digest := sha256.Sum256([]byte("fixture-key"))
+	return newStudioTextPin(base, hex.EncodeToString(digest[:]))
+}
+
 func studioTextFixture(base string) *db.LLMProfile {
 	return &db.LLMProfile{ID: 42, Format: "openai", Model: "deepseek-studio", BaseURL: base, APIKey: "fixture-key"}
 }
@@ -28,7 +35,7 @@ func runStudioText(t *testing.T, s *Server, body string, lookup func(int64) (*db
 	t.Helper()
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/studio-text", strings.NewReader(body))
-	s.serveStudioText(w, r, s.studioTextBase(os.Getenv(studioTextEndpointEnv)), lookup)
+	s.serveStudioText(w, r, studioTextFixturePin(s.studioTextBase(os.Getenv(studioTextEndpointEnv))), lookup)
 	return w
 }
 
@@ -139,6 +146,7 @@ func TestStudioTextRejectsUnsuitableProfiles(t *testing.T) {
 		{"format", func(p *db.LLMProfile) { p.Format = "openai-responses" }},
 		{"similar model", func(p *db.LLMProfile) { p.Model = "deepseek-studio-custom" }},
 		{"missing key", func(p *db.LLMProfile) { p.APIKey = " " }},
+		{"inherited key belongs to another provider", func(p *db.LLMProfile) { p.APIKey = "other-provider-fixture" }},
 		{"missing endpoint", func(p *db.LLMProfile) { p.BaseURL = " " }},
 		{"normalized empty endpoint", func(p *db.LLMProfile) { p.BaseURL = "/chat/completions" }},
 		{"private metadata endpoint", func(p *db.LLMProfile) { p.BaseURL = "http://169.254.169.254" }},
@@ -214,7 +222,7 @@ func TestStudioTextCanceledRequest(t *testing.T) {
 	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/studio-text", strings.NewReader(studioFixtureBody))
 	w := httptest.NewRecorder()
 	s := &Server{allowLoopbackModels: true}
-	s.serveStudioText(w, r, s.studioTextBase(upstream.URL), func(int64) (*db.LLMProfile, error) { return studioTextFixture(upstream.URL), nil })
+	s.serveStudioText(w, r, studioTextFixturePin(s.studioTextBase(upstream.URL)), func(int64) (*db.LLMProfile, error) { return studioTextFixture(upstream.URL), nil })
 	if w.Code != 408 || hits.Load() != 0 {
 		t.Fatal(w.Code, hits.Load(), w.Body.String())
 	}
@@ -241,22 +249,32 @@ func TestStudioTextPinnedProfiles(t *testing.T) {
 		rows = append(rows, p)
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodPost, "/api/studio-text", strings.NewReader(studioFixtureBody))
-		s.serveStudioText(w, r, base, func(int64) (*db.LLMProfile, error) { return p, nil })
+		s.serveStudioText(w, r, studioTextFixturePin(base), func(int64) (*db.LLMProfile, error) { return p, nil })
 		if w.Code != 400 {
 			t.Errorf("%s: %d", wrong, w.Code)
 		}
 	}
 	noKey := makeRow(3, valid.BaseURL)
-	noKey.APIKeyHint = ""
+	noKey.APIKey = ""
 	proxy := makeRow(4, valid.BaseURL)
 	proxy.Proxy = "http://example.invalid"
-	rows = append(rows, noKey, proxy)
-	options := s.studioTextProfileList(base, rows)
+	inherited := makeRow(5, valid.BaseURL)
+	inherited.APIKey = "other-provider-fixture"
+	rows = append(rows, noKey, proxy, inherited)
+	candidates := map[int64]*db.LLMProfile{1: valid, 3: noKey, 5: inherited}
+	lookups := []int64{}
+	options, err := s.studioTextProfileList(studioTextFixturePin(base), rows, func(id int64) (*db.LLMProfile, error) {
+		lookups = append(lookups, id)
+		return candidates[id], nil
+	})
+	if err != nil || !reflect.DeepEqual(lookups, []int64{1, 3, 5}) {
+		t.Fatalf("credential lookups=%v error=%v", lookups, err)
+	}
 	raw, err := json.Marshal(options)
 	if err != nil || string(raw) != `[{"id":"1","name":"Studio","model":"deepseek-studio","format":"openai"}]` || dns != 0 {
 		t.Fatalf("options=%s dns calls=%d error=%v", raw, dns, err)
 	}
-	if len(s.studioTextProfileList("", rows)) != 0 || s.studioTextEligible("", valid) || s.studioTextBase("http://127.0.0.1:1234/v1") != "" {
+	if s.studioTextEligible("", valid) || s.studioTextBase("http://127.0.0.1:1234/v1") != "" {
 		t.Fatal("unconfigured endpoint or insecure production route was accepted")
 	}
 }
@@ -269,8 +287,58 @@ func TestStudioTextDeadline(t *testing.T) {
 	defer cancel()
 	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/studio-text", strings.NewReader(studioFixtureBody))
 	w := httptest.NewRecorder()
-	s.serveStudioText(w, r, s.studioTextBase(upstream.URL), func(int64) (*db.LLMProfile, error) { return studioTextFixture(upstream.URL), nil })
+	s.serveStudioText(w, r, studioTextFixturePin(s.studioTextBase(upstream.URL)), func(int64) (*db.LLMProfile, error) { return studioTextFixture(upstream.URL), nil })
 	if w.Code != 504 {
 		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func TestStudioTextRequiresOperatorCredentialPin(t *testing.T) {
+	var lookups int
+	s := &Server{modelLookupIP: func(context.Context, string) ([]netip.Addr, error) {
+		t.Fatal("credential mismatch reached DNS")
+		return nil, nil
+	}}
+	base := s.studioTextBase("https://studio.example/v1")
+	p := studioTextFixture(base)
+	for _, encoded := range []string{"", "malformed", "00", strings.Repeat("00", 32)} {
+		pin := newStudioTextPin(base, encoded)
+		r := httptest.NewRequest(http.MethodPost, "/api/studio-text", strings.NewReader(studioFixtureBody))
+		w := httptest.NewRecorder()
+		s.serveStudioText(w, r, pin, func(int64) (*db.LLMProfile, error) { return p, nil })
+		if w.Code != 400 || strings.Contains(w.Body.String(), p.APIKey) || (encoded != "" && strings.Contains(w.Body.String(), encoded)) {
+			t.Fatalf("credential rejection status=%d", w.Code)
+		}
+		lookups = 0
+		rows, err := s.studioTextProfileList(pin, []*db.LLMProfile{p}, func(int64) (*db.LLMProfile, error) {
+			lookups++
+			return p, nil
+		})
+		if err != nil || len(rows) != 0 || (len(pin.digest) == 0 && lookups != 0) {
+			t.Fatal("invalid pin listed a profile or loaded unrelated credentials")
+		}
+	}
+}
+
+func TestStudioTextProfilesRequireSession(t *testing.T) {
+	s := &Server{jwtKey: []byte("0123456789abcdef0123456789abcdef"), m: &Manager{}}
+	handler := s.Handler()
+	token, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		token  string
+		status int
+	}{{"", 401}, {token, 503}} {
+		req := httptest.NewRequest(http.MethodGet, "/api/studio-text/profiles", nil)
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
 	}
 }
