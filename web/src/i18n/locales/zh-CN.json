@@ -1,4 +1,7 @@
 {
+  "Type a message, @ to reference records, Ctrl+Enter to send": "输入消息，@ 可引用记录，按 Ctrl+Enter 发送",
+  "Choose the conversation group.": "选择会话分组。",
+  "Text replies from the selected model.": "由所选模型提供文本回复。",
   "- removed": "- 删除",
   "-1 = a broken stream goes straight to the outer intent rerun": "-1 = 断流直接交给外层的意图重跑",
   "-1 = hand the empty response through as-is": "-1 = 空响应直接原样交出",
@@ -2484,6 +2487,10 @@
   "truncated": "已截断",
   "Type": "类型",
   "Type {type}": "类型 {type}",
+  "References and commands are sent as plain text.": "引用和命令将作为纯文本发送。",
+  "This model accepts text only.": "此模型仅接受文本。",
+  "Type a message, Ctrl+Enter to send": "输入消息，按 Ctrl+Enter 发送",
+  "Type a message, Enter to send": "输入消息，按 Enter 发送",
   "Type a message, @ to reference records, Enter to send": "输入消息，@ 引用记录，Enter 发送",
   "Type a name to search or create a category": "输入名称以搜索或创建分类",
   "Type a name, address, or ID to search records": "输入名称、地址或 ID 搜索记录",

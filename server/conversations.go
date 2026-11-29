@@ -103,14 +103,19 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "agent not found")
 		return
 	}
+	deferTitle := false
 	if req.LLMProfileID != nil {
-		if _, ok := s.loadProfileConfig(*req.LLMProfileID); !ok {
+		cfg, ok := s.loadProfileConfig(*req.LLMProfileID)
+		if !ok {
 			writeErr(w, 400, "The specified LLM profile does not exist or is not usable (no API key for the key-requiring formats)")
 			return
 		}
+		// Studio names an empty shell atomically with its first saved exchange.
+		// All manually assigned titles are nonempty.
+		deferTitle = studioTextModel(cfg.Model)
 	}
 	title := strings.TrimSpace(req.Title)
-	if title == "" {
+	if title == "" && !deferTitle {
 		title = "New conversation"
 	}
 	if utf8.RuneCountInString(title) > maxConversationTitleRunes {

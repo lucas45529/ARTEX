@@ -1,4 +1,7 @@
 {
+  "Type a message, @ to reference records, Ctrl+Enter to send": "Gõ tin nhắn, @ để tham chiếu bản ghi, Ctrl+Enter để gửi",
+  "Choose the conversation group.": "Chọn nhóm hội thoại.",
+  "Text replies from the selected model.": "Mô hình đã chọn trả lời bằng văn bản.",
   "- removed": "- đã xóa",
   "-1 = a broken stream goes straight to the outer intent rerun": "-1 = luồng bị đứt sẽ chuyển thẳng sang lần chạy lại ý định ở lớp ngoài",
   "-1 = hand the empty response through as-is": "-1 = chuyển tiếp phản hồi trống nguyên trạng",
@@ -2484,6 +2487,10 @@
   "truncated": "đã cắt ngắn",
   "Type": "Loại",
   "Type {type}": "Loại {type}",
+  "References and commands are sent as plain text.": "Tham chiếu và lệnh được gửi dưới dạng văn bản thuần.",
+  "This model accepts text only.": "Mô hình này chỉ nhận văn bản.",
+  "Type a message, Ctrl+Enter to send": "Gõ tin nhắn, Ctrl+Enter để gửi",
+  "Type a message, Enter to send": "Gõ tin nhắn, Enter để gửi",
   "Type a message, @ to reference records, Enter to send": "Gõ tin nhắn, @ để tham chiếu bản ghi, Enter để gửi",
   "Type a name to search or create a category": "Gõ tên để tìm kiếm hoặc tạo danh mục",
   "Type a name, address, or ID to search records": "Gõ tên, địa chỉ, hoặc ID để tìm kiếm bản ghi",

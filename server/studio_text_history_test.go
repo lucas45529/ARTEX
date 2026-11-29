@@ -81,6 +81,40 @@ func TestStudioTextHistoryHTTP(t *testing.T) {
 	}
 	get := func() []turn { return read(call(t.Context(), h, "GET", path, token, nil)) }
 	post := func(raw []byte) *httptest.ResponseRecorder { return call(t.Context(), h, "POST", path, token, raw) }
+	t.Run("first saved text names the shell and preserves a manual title", func(t *testing.T) {
+		var profileID int64
+		err := pg.QueryRow(`INSERT INTO llm_profiles(name,format,model,api_key) VALUES($1,'openai','deepseek-studio','fixture') RETURNING id`,
+			"Studio title fixture "+uuid.NewString()).Scan(&profileID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pg.DeleteProfile(profileID) })
+		body, _ := json.Marshal(map[string]any{"agent_key": "mainagent", "llm_profile_id": profileID})
+		firstLine := strings.Repeat("🪴", 41)
+		for _, title := range []string{"", "My edited title", "New conversation"} {
+			rec := call(t.Context(), h, "POST", "/api/conversations", token, body)
+			mustStatus(rec, 200)
+			var shell db.Conversation
+			if err := json.Unmarshal(rec.Body.Bytes(), &shell); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pg.DeleteConversation(shell.ID) })
+			shellPath := fmt.Sprintf("/api/conversations/%d", shell.ID)
+			want := strings.Repeat("🪴", 40) + "…"
+			if title != "" {
+				rename, _ := json.Marshal(map[string]string{"title": title})
+				mustStatus(call(t.Context(), h, "PATCH", shellPath, token, rename), 200)
+				want = title
+			}
+			first := exchange(uuid.NewString(), 0, firstLine+"\nsecond line", "answer", "deepseek-studio")
+			mustStatus(call(t.Context(), h, "POST", shellPath+"/studio-history", token, first), 200)
+			mustStatus(call(t.Context(), h, "POST", shellPath+"/studio-history", token, first), 200)
+			got, err := pg.GetConversation(shell.ID)
+			if err != nil || got == nil || got.Title != want {
+				t.Fatalf("first committed exchange/title retry: got %+v (%v), want title %q", got, err, want)
+			}
+		}
+	})
 	firstID := uuid.NewString()
 	first := exchange(firstID, 0, "Frage\n", " Antwort ", "deepseek-studio")
 	for _, method := range []string{"GET", "POST"} {

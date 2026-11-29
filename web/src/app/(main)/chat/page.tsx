@@ -265,7 +265,12 @@ function DraftChat({
   const agent = agents.find((a) => a.key === agentKey);
   const route = chatProfileRoute(profiles, llmProfileId, agent);
   const [studioDraft, setStudioDraft] = React.useState<string | null>(null);
-  const shell = React.useRef<Conversation | null>(null);
+  const shell = React.useRef<{
+    agentKey: string;
+    creation: Promise<Conversation>;
+    binding?: Promise<void>;
+    bindingUncertain?: boolean;
+  } | null>(null);
   function selectProfile(id: number | null) {
     const next = chatProfileRoute(profiles, id, agent);
     if (route.mode === "agent" && next.mode === "studio" && studioDraft === null) {
@@ -280,16 +285,32 @@ function DraftChat({
   async function startStudio(profile: StudioProfile, message: string, signal: AbortSignal) {
     studioContext(Number(profile.id), profile.model, [], message);
     if (!agentKey) throw new Error(t("Select an agent…"));
-    if (!shell.current) {
-      shell.current = await api.createConversation(agentKey, profile.name, Number(profile.id));
+    // Cancellation can precede the create response. Reuse the same shell on retry.
+    if (!shell.current || shell.current.agentKey !== agentKey) {
+      shell.current = { agentKey, creation: api.createConversation(agentKey, "", Number(profile.id)) };
     }
-    if (signal.aborted) return;
-    const conversation = shell.current;
-    if (Number(conversation.llm_profile_id) !== Number(profile.id)) {
-      await api.updateConversationProfile(conversation.id, Number(profile.id));
-      conversation.llm_profile_id = Number(profile.id);
+    const creating = shell.current;
+    let conversation: Conversation;
+    try {
+      conversation = await creating.creation;
+    } catch (error) {
+      if (shell.current === creating) shell.current = null;
+      throw error;
     }
-    if (signal.aborted) return;
+    const selected = Number(profile.id);
+    // A cancelled attempt may already have its PATCH on the wire. Even an
+    // apparent no-op must wait until that write has settled before handoff.
+    const bind = (creating.binding ?? Promise.resolve()).then(async () => {
+      if (signal.aborted || shell.current !== creating) return;
+      if (!creating.bindingUncertain && Number(conversation.llm_profile_id) === selected) return;
+      creating.bindingUncertain = true;
+      await api.updateConversationProfile(conversation.id, selected);
+      conversation.llm_profile_id = selected;
+      creating.bindingUncertain = false;
+    });
+    creating.binding = bind.catch(() => { /* A later send reconciles an uncertain server write. */ });
+    await bind;
+    if (signal.aborted || shell.current !== creating) return;
     try { sessionStorage.setItem(studioSelectionKey(conversation.id), profile.id); } catch { /* Server binding remains authoritative. */ }
     studioDrafts.set(conversation.id, { draft: message, autoSend: { id: profile.id, model: profile.model } });
     onStarted(conversation);
@@ -327,9 +348,9 @@ function DraftChat({
     }
   }
 
-  const agentPicker = (
-    <Select value={agentKey} onValueChange={setAgentKey}>
-      <SelectTrigger className="w-full sm:w-40">
+  const agentPicker = (busy = false) => (
+    <Select value={agentKey} onValueChange={setAgentKey} disabled={busy}>
+      <SelectTrigger className="w-full sm:w-40" title={route.mode === "studio" ? t("Choose the conversation group.") : undefined}>
         <SelectValue placeholder={t("Select an agent…")} />
       </SelectTrigger>
       <SelectContent>
@@ -352,40 +373,73 @@ function DraftChat({
     </Select>
   );
 
+  const description = route.mode === "studio" ? t("Text replies from the selected model.") : agent?.description;
+  const landing = (
+    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
+      <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
+        <Bot className="text-primary size-6" />
+      </div>
+      <div className="text-sm font-medium">
+        {t('Start a conversation with "{name}"', { name: agent?.name ?? t("Agent") })}
+      </div>
+      {description && <p className="text-muted-foreground max-w-md text-xs">{description}</p>}
+    </div>
+  );
+
   if (route.mode === "unavailable") {
-    return <UnavailableProfile footer={<div className="flex flex-wrap items-center gap-2 p-2">{agentPicker}{footer()}</div>} retry={retryProfiles} />;
+    return <UnavailableProfile footer={<div className="flex flex-wrap items-center gap-2 p-2">{agentPicker()}{footer()}</div>} retry={retryProfiles} />;
   }
   if (route.mode === "studio") {
     return <InlineStudioChat key={route.profile.id} profile={route.profile} state={{ turns: [], draft: studioDraft ?? "" }}
       onDraftChange={setStudioDraft} onSubmit={startStudio} frozen={!agentKey}
-      footer={(busy) => <>{!agentKey && agentPicker}{footer(busy)}</>} />;
+      landing={landing} leftSlot={agentPicker} footer={footer} />;
   }
   return (
     <>
-      {/* empty / landing state fills the panel */}
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
-        <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
-          <Bot className="text-primary size-6" />
-        </div>
-        <div className="text-sm font-medium">
-          {t('Start a conversation with "{name}"', { name: agent?.name ?? t("Agent") })}
-        </div>
-        {agent?.description && <p className="text-muted-foreground max-w-md text-xs">{agent.description}</p>}
-      </div>
+      {landing}
 
       <Composer
         value={input}
         onChange={setInput}
         onSend={send}
         disabled={sending || uploading || !agentKey}
-        placeholder={t("Type a message, @ to reference records, Enter to send")}
-        leftSlot={agentPicker}
+        leftSlot={agentPicker(sending || uploading)}
         onPickFiles={pickFiles}
         uploading={uploading}
       />
       {footer()}
     </>
   );
+}
+
+function ConversationHeader({ agent, agentKey, description = agent?.description, children }: {
+  agent?: Agent;
+  agentKey: string;
+  description?: string;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div className="flex min-h-[calc(3rem+1px)] min-w-0 shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
+      <Bot className="text-muted-foreground size-4 shrink-0" />
+      <span className="min-w-0 max-w-48 truncate text-sm font-medium">{agent?.name ?? agentKey}</span>
+      <span className="text-muted-foreground hidden shrink-0 font-mono text-xs sm:inline">{agentKey}</span>
+      {agent && !agent.builtin && (
+        <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+          {t("Custom")}
+        </Badge>
+      )}
+      {description && (
+        <span className="text-muted-foreground min-w-0 truncate text-xs" title={description}>{description}</span>
+      )}
+      {children}
+    </div>
+  );
+}
+
+function ConversationEmpty({ name }: { name: string }) {
+  return <div className="text-muted-foreground py-10 text-center text-sm">
+    {t('Start a conversation with "{name}"', { name })}
+  </div>;
 }
 
 // ChatView is the right pane for one conversation — mirrors the task detail's
@@ -674,19 +728,7 @@ function ChatView({
 
   return (
     <SideQuestionWorkspace side={side} label={agent?.name ?? conv.agent_key} composerLayout="inline">
-      {/* header: which agent + live + token meta */}
-      <div className="flex min-w-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
-        <Bot className="text-muted-foreground size-4 shrink-0" />
-        <span className="min-w-0 max-w-48 truncate text-sm font-medium">{agent?.name ?? conv.agent_key}</span>
-        <span className="text-muted-foreground hidden shrink-0 font-mono text-xs sm:inline">{conv.agent_key}</span>
-        {agent && !agent.builtin && (
-          <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
-            {t("Custom")}
-          </Badge>
-        )}
-        {agent?.description && (
-          <span className="text-muted-foreground min-w-0 truncate text-xs">{agent.description}</span>
-        )}
+      <ConversationHeader agent={agent} agentKey={conv.agent_key}>
         {running && <LiveBadge />}
         <SideQuestionButton side={side} />
         <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
@@ -705,7 +747,7 @@ function ChatView({
             </span>
           )}
         </div>
-      </div>
+      </ConversationHeader>
 
       <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
 
@@ -716,9 +758,7 @@ function ChatView({
             <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">{t("Scroll up to load earlier messages…")}</div>
           )}
           <ArchivedStudioTurns id={conv.id} activity={messages} running={running}
-            empty={<div className="text-muted-foreground py-10 text-center text-sm">
-              {t('Start a conversation with "{name}"', { name: agent?.name ?? conv.agent_key })}
-            </div>}
+            empty={<ConversationEmpty name={agent?.name ?? conv.agent_key} />}
             renderActivity={(items, live) => <Transcript activity={items} live={live} chat fetchDetail={fetchDetail}
               focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined} />} />
         </div>
@@ -733,7 +773,7 @@ function ChatView({
         placeholder={
           running
             ? t("Agent is replying; type /btw to ask a side question…")
-            : t("Type a message, @ to reference records, Enter to send")
+            : undefined
         }
         running={running}
         onStop={stop}
@@ -809,7 +849,9 @@ function SelectedChat({ retryProfiles, studioDrafts, agentDrafts, profileVersion
       onChange={(id) => { void changeProfile(id); }} />;
     if (route.mode === "unavailable") return <UnavailableProfile footer={footer(false)} retry={retryProfiles} />;
     return <div className="contents" inert={saving}>
-      <SavedStudioChat id={conv.id} title={conv.title || route.profile.name} profile={route.profile} drafts={studioDrafts} paused={saving} footer={footer} />
+      <SavedStudioChat id={conv.id} onFirstExchangeSaved={props.onTitleMaybeChanged}
+        header={<ConversationHeader agent={agent} agentKey={conv.agent_key} description={t("Text replies from the selected model.")} />}
+        empty={<ConversationEmpty name={agent?.name ?? conv.agent_key} />} profile={route.profile} drafts={studioDrafts} paused={saving} footer={footer} />
     </div>;
   }
   return <div className="contents" inert={saving}>

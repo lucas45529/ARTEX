@@ -1,9 +1,8 @@
 "use client";
 
 import * as React from "react";
-import { Bot, UserIcon } from "lucide-react";
 
-import { AnswerBubble, UserTextBubble } from "@/components/chat-bubbles";
+import { ChatAnswerMessage, ChatReplyIndicator, ChatUserMessage } from "@/components/chat-bubbles";
 import { Composer } from "@/components/chat-composer";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -15,31 +14,21 @@ type Turns = StudioTurn[];
 type Submit = (profile: StudioProfile, message: string, signal: AbortSignal) => Promise<void>;
 
 export function StudioTurnList({ turns }: { turns: Turns }) {
-  return turns.map((turn) => turn.role === "user" ? (
-    <div key={turn.id} className="mt-3 mb-2 flex min-w-0 justify-end gap-2">
-      <div className="flex min-w-0 max-w-[85%] flex-col items-end">
-        <UserTextBubble text={turn.text} />
-      </div>
-      <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10">
-        <UserIcon className="size-3.5 text-primary" />
-      </div>
-    </div>
-  ) : (
-    <div key={turn.id} className="mb-2 mt-1 flex min-w-0 flex-col gap-1">
-      <AnswerBubble><p className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{turn.text}</p></AnswerBubble>
-      {turn.model && <span className="text-xs text-muted-foreground">{turn.model}</span>}
-    </div>
-  ));
+  return turns.map((turn) => turn.role === "user"
+    ? <ChatUserMessage key={turn.id} text={turn.text} timestamp={turn.created_at} />
+    : <ChatAnswerMessage key={turn.id} text={turn.text} timestamp={turn.created_at} passive />);
 }
 
-export function InlineStudioChat({ profile, state, onDraftChange, onSubmit, footer, history, title, claim, frozen, saveStatus, historyIncludesTurns, initialEcho, contextOmitted }: {
+export function InlineStudioChat({ profile, state, onDraftChange, onSubmit, footer, history, header, landing, leftSlot, claim, frozen, saveStatus, historyIncludesTurns, initialEcho, contextOmitted }: {
   profile: { id: string; model: string; name: string };
   state: { turns: Turns; draft: string };
   onDraftChange: (draft: string) => void;
   onSubmit: Submit;
   footer: (busy: boolean) => React.ReactNode;
-  history?: React.ReactNode;
-  title?: string;
+  history?: (showPending: boolean) => React.ReactNode;
+  header?: React.ReactNode;
+  landing?: React.ReactNode;
+  leftSlot?: (busy: boolean) => React.ReactNode;
   claim?: () => boolean;
   frozen?: boolean;
   saveStatus?: React.ReactNode;
@@ -53,8 +42,23 @@ export function InlineStudioChat({ profile, state, onDraftChange, onSubmit, foot
   const [pending, setPending] = React.useState<string | null>(null);
   const [error, setError] = React.useState("");
   const inFlight = React.useRef<AbortController | null>(null);
-  const latest = React.useRef<HTMLDivElement>(null);
-  const { id, model, name } = profile;
+  const content = React.useRef<HTMLDivElement>(null);
+  const showingLanding = !!landing && state.turns.length === 0 && pending === null;
+  React.useLayoutEffect(() => {
+    if (showingLanding) return;
+    const node = content.current;
+    const viewport = node?.closest<HTMLElement>('[data-slot="scroll-area-viewport"]');
+    if (!node || !viewport) return;
+    let pinned = true;
+    const track = () => { pinned = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 32; };
+    const follow = () => { if (pinned) viewport.scrollTop = viewport.scrollHeight; };
+    follow();
+    const observer = new ResizeObserver(follow);
+    observer.observe(node);
+    viewport.addEventListener("scroll", track);
+    return () => { observer.disconnect(); viewport.removeEventListener("scroll", track); };
+  }, [showingLanding]);
+  const { id, model } = profile;
   const loadProfile = React.useCallback(() => {
     profileCheck.current?.abort();
     const check = new AbortController();
@@ -76,9 +80,6 @@ export function InlineStudioChat({ profile, state, onDraftChange, onSubmit, foot
     return () => profileCheck.current?.abort();
   }, [loadProfile]);
   React.useEffect(() => () => inFlight.current?.abort(), []);
-  React.useEffect(() => {
-    if (pending !== null || state.turns.length) latest.current?.scrollIntoView({ block: "nearest" });
-  }, [pending, state.turns.length]);
   const ready = verified !== null && verified.id === id && verified.model === model;
 
   async function send() {
@@ -109,28 +110,20 @@ export function InlineStudioChat({ profile, state, onDraftChange, onSubmit, foot
     setPending(null);
   }
 
+  const showPending = !frozen && (pending !== null || (!!initialEcho && !ready && !validationError));
   return <>
-    {title && <div className="flex min-w-0 items-center gap-2 border-b px-4 py-2.5">
-      <Bot className="size-4 shrink-0 text-muted-foreground" />
-      <span className="truncate text-sm font-medium">{title}</span>
-    </div>}
-    {!title && state.turns.length === 0 && pending === null ? (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
-        <div className="flex size-12 items-center justify-center rounded-full bg-primary/10"><Bot className="size-6 text-primary" /></div>
-        <div className="text-sm font-medium">{t('Start a conversation with "{name}"', { name })}</div>
-      </div>
-    ) : (
+    {header}
+    {showingLanding ? landing : (
       <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
-        <div className="min-w-0 max-w-full px-4 py-3">
-          <div role="log" aria-label={t("Chat")}>
-            {history}
+        <div ref={content} className="min-w-0 max-w-full px-4 py-3">
+          <div role="log" aria-label={t("Chat")} className="flex flex-col">
+            {history?.(showPending)}
             {!historyIncludesTurns && <StudioTurnList turns={state.turns} />}
-            {(pending !== null || (initialEcho && !ready && !validationError)) && !frozen && <>
+            {showPending && <>
               <StudioTurnList turns={[{ id: -1, role: "user", text: pending ?? initialEcho ?? "" }]} />
-              <p role="status" className="text-xs text-muted-foreground">{t("Sending")}</p>
+              <ChatReplyIndicator label={t("Sending")} />
             </>}
           </div>
-          <div ref={latest} />
         </div>
       </ScrollArea>
     )}
@@ -143,7 +136,7 @@ export function InlineStudioChat({ profile, state, onDraftChange, onSubmit, foot
     {error && <p role="alert" className="px-3 py-1 text-sm text-destructive">{error}</p>}
     <Composer plainText value={pending === null ? state.draft : ""} onChange={(value) => { setError(""); onDraftChange(value); }}
       onSend={() => { void send(); }} disabled={!ready || pending !== null || frozen === true} running={pending !== null && !frozen} onStop={cancel}
-      placeholder={t("User message")} sendLabel={error ? t("Retry") : t("Send message")} />
+      leftSlot={leftSlot?.(pending !== null)} sendLabel={error ? t("Retry") : t("Send message")} />
     {footer(pending !== null)}
   </>;
 }
