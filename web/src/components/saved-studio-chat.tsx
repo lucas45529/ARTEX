@@ -5,7 +5,7 @@ import * as React from "react";
 import { InlineStudioChat, StudioTurnList } from "@/components/inline-studio-chat";
 import { Button } from "@/components/ui/button";
 import { api, ApiError } from "@/lib/api";
-import { archiveContainsPair, studioContext, studioTimeline, type StudioArchivePair, type StudioProfile, type StudioTurn } from "@/lib/studio-text";
+import { archiveContainsPair, studioContext, studioTimeline, type StudioArchivePair, type StudioChatRole, type StudioProfile, type StudioTurn } from "@/lib/studio-text";
 import { t } from "@/i18n";
 import type { Activity } from "@/lib/types";
 import { PriorConversationMessages } from "@/components/prior-conversation-messages";
@@ -63,10 +63,11 @@ export function ArchivedStudioTurns({ id, activity, running, empty, renderActivi
 }
 
 type Profile = { id: string; model: string; name: string };
-export function SavedStudioChat({ id, header, empty, profile, drafts, footer, paused, onFirstExchangeSaved }: {
+export function SavedStudioChat({ id, header, empty, role, profile, drafts, footer, paused, onFirstExchangeSaved }: {
   id: number;
   onFirstExchangeSaved: () => void;
   header: React.ReactNode;
+  role: StudioChatRole | null;
   empty: React.ReactNode;
   profile: Profile;
   drafts: Drafts;
@@ -120,13 +121,13 @@ export function SavedStudioChat({ id, header, empty, profile, drafts, footer, pa
     }
   }, [current, drafts, id]);
   async function submit(selected: StudioProfile, message: string, signal: AbortSignal) {
-    if (!current || local.unsaved) return;
+    if (!current || local.unsaved || !role) return;
     const uuid = crypto.getRandomValues(new Uint8Array(16));
     uuid[6] = (uuid[6] & 15) | 64;
     uuid[8] = (uuid[8] & 63) | 128;
     const hex = Array.from(uuid, (byte) => byte.toString(16).padStart(2, "0")).join("");
     const requestId = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
-    const context = studioContext(Number(selected.id), selected.model, current, message);
+    const context = studioContext(Number(selected.id), selected.model, current, message, role);
     setOmitted(context.omitted);
     const request = context.request;
     const reply = await api.studioText(request, signal);
@@ -160,7 +161,7 @@ export function SavedStudioChat({ id, header, empty, profile, drafts, footer, pa
     onDraftChange={(draft) => edit({ draft })} onSubmit={submit} claim={claim}
     history={(showPending) => <PriorConversationMessages conversationId={id} turns={visible} empty={showPending ? null : empty} />}
     contextOmitted={omitted} historyIncludesTurns initialEcho={local.autoSend?.model === profile.model ? local.draft : undefined}
-    frozen={!!pending || paused} footer={(busy) => footer(busy || saving)}
+    frozen={!!pending || paused || !role} footer={(busy) => footer(busy || saving)}
     saveStatus={pending && <div className="flex flex-wrap items-center gap-2 px-3 py-1">
       {saveError && <p role="alert" className="text-sm text-destructive">{saveError}</p>}
       {saving ? <p role="status" className="text-sm">{t("Saving…")}</p> :

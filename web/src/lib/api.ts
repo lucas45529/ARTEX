@@ -5,7 +5,7 @@
 
 import { t } from "@/i18n";
 import type { ChatMention } from "@/lib/chat-mentions";
-import type { StudioArchivePair, StudioMessage, StudioProfile, StudioTurn } from "@/lib/studio-text";
+import type { StudioArchivePair, StudioProfile, StudioTextRequest, StudioTurn } from "@/lib/studio-text";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import type {
@@ -1209,7 +1209,7 @@ export const api = {
     post<{ turns: StudioTurn[] }>(`/conversations/${id}/studio-history`, pair),
   studioTextProfiles: (signal: AbortSignal) =>
     http<{ profiles: StudioProfile[] }>("/studio-text/profiles", { signal }).then((r) => arr(r.profiles)),
-  studioText: (request: { profile_id: number; expected_model?: string; messages: StudioMessage[] }, signal: AbortSignal) =>
+  studioText: (request: StudioTextRequest, signal: AbortSignal) =>
     http<{ text: string; model: string; profile_id: number }>("/studio-text", {
       method: "POST",
       body: JSON.stringify(request),

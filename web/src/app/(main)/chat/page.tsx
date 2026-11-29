@@ -20,7 +20,7 @@ import { toast } from "sonner";
 
 import { InlineStudioChat } from "@/components/inline-studio-chat";
 import { ArchivedStudioTurns, SavedStudioChat, type Drafts } from "@/components/saved-studio-chat";
-import { studioContext, type StudioProfile } from "@/lib/studio-text";
+import { studioChatRole, studioContext, type StudioChatRole, type StudioProfile } from "@/lib/studio-text";
 import { chatProfileRoute, studioSelectionKey } from "@/lib/studio-text";
 import { Composer } from "@/components/chat-composer";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
@@ -214,6 +214,12 @@ function LLMProfileRow({
 
 type AgentComposerState = { input: string; attachments: ChatAttachment[] };
 
+function studioRoleDescription(role: StudioChatRole | null) {
+  if (role === "auto") return t("Text replies from the selected model.");
+  if (role === "reporter") return t("Drafts factual reports from the text you provide.");
+  return t("This agent is unavailable for this model.");
+}
+
 function UnavailableProfile({ footer, retry }: { footer: React.ReactNode; retry: () => void }) {
   return <>
     <div className="flex flex-1 items-center justify-center gap-3">
@@ -273,8 +279,9 @@ function DraftChat({
     return <LLMProfileRow profiles={profiles} selected={llmProfileId} onChange={selectProfile} disabled={busy || sending || uploading} />;
   }
   async function startStudio(profile: StudioProfile, message: string, signal: AbortSignal) {
-    studioContext(Number(profile.id), profile.model, [], message);
-    if (!agentKey) throw new Error(t("Select an agent…"));
+    const role = studioChatRole(agentKey);
+    if (!role) throw new Error(t("This agent is unavailable for this model."));
+    studioContext(Number(profile.id), profile.model, [], message, role);
     // Cancellation can precede the create response. Reuse the same shell on retry.
     if (!shell.current || shell.current.agentKey !== agentKey) {
       shell.current = { agentKey, creation: api.createConversation(agentKey, "", Number(profile.id)) };
@@ -338,18 +345,32 @@ function DraftChat({
     }
   }
 
+  function chooseAgent(key: string) {
+    const next = chatProfileRoute(profiles, llmProfileId, agents.find((item) => item.key === key));
+    if (route.mode === "studio") {
+      if (!studioChatRole(key)) return;
+      // Changing editors must preserve an inherited Studio model as well as an explicit one.
+      if (next.mode !== "studio" || next.profile.id !== route.profile.id) setLlmProfileId(Number(route.profile.id));
+    } else if (next.mode === "studio" && studioDraft === null) {
+      setStudioDraft(input);
+    }
+    setAgentKey(key);
+  }
+  const role = studioChatRole(agentKey);
   const agentPicker = (busy = false) => (
-    <Select value={agentKey} onValueChange={setAgentKey} disabled={busy}>
-      <SelectTrigger className="w-full sm:w-40" title={route.mode === "studio" ? t("Choose the conversation group.") : undefined}>
+    <Select value={agentKey} onValueChange={chooseAgent} disabled={busy}>
+      <SelectTrigger className="w-full sm:w-40" title={route.mode === "studio" ? t("Select an agent…") : undefined}>
         <SelectValue placeholder={t("Select an agent…")} />
       </SelectTrigger>
       <SelectContent>
         <SelectGroup>
           {agents.map((a) => (
-            <SelectItem key={a.key} value={a.key}>
+            <SelectItem key={a.key} value={a.key} disabled={route.mode === "studio" && !studioChatRole(a.key)}>
               <span className="flex items-center gap-2">
                 <Bot className="size-3.5" />
                 {a.name}
+                {route.mode === "studio" && !studioChatRole(a.key) &&
+                  <span className="text-xs text-muted-foreground">{t("Unavailable for this model")}</span>}
                 {!a.builtin && (
                   <Badge variant="outline" className="px-1 py-0 text-[9px]">
                     {t("Custom")}
@@ -363,14 +384,16 @@ function DraftChat({
     </Select>
   );
 
-  const description = route.mode === "studio" ? t("Text replies from the selected model.") : agent?.description;
+  const description = route.mode === "studio" ? studioRoleDescription(role) : agent?.description;
   const landing = (
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
       <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
         <Bot className="text-primary size-6" />
       </div>
       <div className="text-sm font-medium">
-        {t('Start a conversation with "{name}"', { name: agent?.name ?? t("Agent") })}
+        {route.mode === "studio" && !role
+          ? t("Select an agent…")
+          : t('Start a conversation with "{name}"', { name: agent?.name ?? t("Agent") })}
       </div>
       {description && <p className="text-muted-foreground max-w-md text-xs">{description}</p>}
     </div>
@@ -381,7 +404,7 @@ function DraftChat({
   }
   if (route.mode === "studio") {
     return <InlineStudioChat key={route.profile.id} profile={route.profile} state={{ turns: [], draft: studioDraft ?? "" }}
-      onDraftChange={setStudioDraft} onSubmit={startStudio} frozen={!agentKey}
+      onDraftChange={setStudioDraft} onSubmit={startStudio} frozen={!role}
       landing={landing} leftSlot={agentPicker} footer={footer} />;
   }
   return (
@@ -838,10 +861,12 @@ function SelectedChat({ retryProfiles, studioDrafts, agentDrafts, profileVersion
     const footer = (busy: boolean) => <LLMProfileRow profiles={profiles} selected={selected} disabled={busy || saving}
       onChange={(id) => { void changeProfile(id); }} />;
     if (route.mode === "unavailable") return <UnavailableProfile footer={footer(false)} retry={retryProfiles} />;
+    const role = studioChatRole(conv.agent_key);
     return <div className="contents" inert={saving}>
-      <SavedStudioChat id={conv.id} onFirstExchangeSaved={props.onTitleMaybeChanged}
-        header={<ConversationHeader agent={agent} agentKey={conv.agent_key} description={t("Text replies from the selected model.")} />}
-        empty={<ConversationEmpty name={agent?.name ?? conv.agent_key} />} profile={route.profile} drafts={studioDrafts} paused={saving} footer={footer} />
+      <SavedStudioChat id={conv.id} role={role} onFirstExchangeSaved={props.onTitleMaybeChanged}
+        header={<ConversationHeader agent={agent} agentKey={conv.agent_key} description={studioRoleDescription(role)} />}
+        empty={role ? <ConversationEmpty name={agent?.name ?? conv.agent_key} /> : null}
+        profile={route.profile} drafts={studioDrafts} paused={saving} footer={footer} />
     </div>;
   }
   return <div className="contents" inert={saving}>

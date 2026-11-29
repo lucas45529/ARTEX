@@ -28,6 +28,7 @@ const (
 	studioTextTimeout       = 3 * time.Minute
 	studioTextEndpointEnv   = "ARTEX_STUDIO_TEXT_BASE_URL"
 	studioTextKeyDigestEnv  = "ARTEX_STUDIO_TEXT_KEY_SHA256"
+	studioReporterPrompt    = "Draft a factual report from the text supplied in this conversation. Preserve the source facts, distinguish uncertainties, and use the user's requested language. Do not invent findings or claim to have verified them."
 )
 
 type studioTextMessage struct {
@@ -38,6 +39,7 @@ type studioTextMessage struct {
 type studioTextInput struct {
 	ProfileID     int64               `json:"profile_id"`
 	ExpectedModel *string             `json:"expected_model,omitempty"`
+	TextRole      json.RawMessage     `json:"text_role,omitempty"`
 	Messages      []studioTextMessage `json:"messages"`
 }
 
@@ -248,6 +250,15 @@ func (s *Server) serveStudioText(w http.ResponseWriter, r *http.Request, pin stu
 		writeErr(w, http.StatusBadRequest, "Select a Studio profile and send 1 to 256 messages ending in a user message")
 		return
 	}
+	var system []string
+	if in.TextRole != nil {
+		var role string
+		if err := json.Unmarshal(in.TextRole, &role); err != nil || role != "reporter" {
+			writeErr(w, http.StatusBadRequest, "Unsupported Studio text role")
+			return
+		}
+		system = []string{studioReporterPrompt}
+	}
 	messages := make([]llm.Message, 0, len(in.Messages))
 	for _, m := range in.Messages {
 		if (m.Role != llm.RoleUser && m.Role != llm.RoleAssistant) || strings.TrimSpace(m.Text) == "" || len(m.Text) > studioTextMessageLimit {
@@ -304,7 +315,7 @@ func (s *Server) serveStudioText(w http.ResponseWriter, r *http.Request, pin stu
 	if maxTokens <= 0 || maxTokens > 4096 {
 		maxTokens = 4096
 	}
-	reply, stop, _, err := prov.Complete(ctx, llm.CompletionRequest{Messages: messages, MaxTokens: maxTokens})
+	reply, stop, _, err := prov.Complete(ctx, llm.CompletionRequest{Messages: messages, System: system, MaxTokens: maxTokens})
 	if err != nil {
 		var upstream *studioTextUpstreamError
 		switch {
