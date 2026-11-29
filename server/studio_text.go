@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -24,6 +27,7 @@ const (
 	studioTextResponseLimit = 2 << 20
 	studioTextTimeout       = 3 * time.Minute
 	studioTextEndpointEnv   = "ARTEX_STUDIO_TEXT_BASE_URL"
+	studioTextKeyDigestEnv  = "ARTEX_STUDIO_TEXT_KEY_SHA256"
 )
 
 type studioTextMessage struct {
@@ -45,11 +49,33 @@ func studioTextModel(model string) bool {
 	}
 }
 
+type studioTextPin struct {
+	base   string
+	digest []byte
+}
+
+func newStudioTextPin(base, encodedDigest string) studioTextPin {
+	digest, err := hex.DecodeString(strings.TrimSpace(encodedDigest))
+	if err != nil || len(digest) != sha256.Size {
+		digest = nil
+	}
+	return studioTextPin{base: base, digest: digest}
+}
+
+func (pin studioTextPin) acceptsKey(key string) bool {
+	key = strings.TrimSpace(key)
+	if key == "" || len(pin.digest) != sha256.Size {
+		return false
+	}
+	actual := sha256.Sum256([]byte(key))
+	return subtle.ConstantTimeCompare(pin.digest, actual[:]) == 1
+}
+
 // Capture the operator's pin when building the authenticated router.
 func (s *Server) registerStudioTextRoutes(mux *http.ServeMux) {
-	base := s.studioTextBase(os.Getenv(studioTextEndpointEnv))
+	pin := newStudioTextPin(s.studioTextBase(os.Getenv(studioTextEndpointEnv)), os.Getenv(studioTextKeyDigestEnv))
 	mux.HandleFunc("POST /api/studio-text", func(w http.ResponseWriter, r *http.Request) {
-		s.studioText(w, r, base)
+		s.studioText(w, r, pin)
 	})
 	mux.HandleFunc("GET /api/studio-text/profiles", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -62,7 +88,12 @@ func (s *Server) registerStudioTextRoutes(mux *http.ServeMux) {
 			writeErr(w, http.StatusServiceUnavailable, "Studio profile store unavailable")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"profiles": s.studioTextProfileList(base, rows)})
+		options, err := s.studioTextProfileList(pin, rows, pg.ProfileByID)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "Studio profile store unavailable")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"profiles": options})
 	})
 }
 
@@ -104,14 +135,26 @@ type studioTextProfileOption struct {
 	Format string `json:"format"`
 }
 
-func (s *Server) studioTextProfileList(base string, rows []*db.LLMProfile) []studioTextProfileOption {
+func (s *Server) studioTextProfileList(pin studioTextPin, rows []*db.LLMProfile, lookup func(int64) (*db.LLMProfile, error)) ([]studioTextProfileOption, error) {
 	out := make([]studioTextProfileOption, 0, len(rows))
-	for _, p := range rows {
-		if s.studioTextEligible(base, p) && strings.TrimSpace(p.APIKeyHint) != "" {
+	if len(pin.digest) != sha256.Size {
+		return out, nil
+	}
+	for _, row := range rows {
+		if !s.studioTextEligible(pin.base, row) {
+			continue
+		}
+		// Load credentials only for matching Studio candidates, and recheck the
+		// complete row in case a profile has changed since the initial listing.
+		p, err := lookup(row.ID)
+		if err != nil {
+			return nil, err
+		}
+		if s.studioTextEligible(pin.base, p) && pin.acceptsKey(p.APIKey) {
 			out = append(out, studioTextProfileOption{ID: strconv.FormatInt(p.ID, 10), Name: p.Name, Model: p.Model, Format: p.Format})
 		}
 	}
-	return out
+	return out, nil
 }
 
 type studioTextTransport struct{ base http.RoundTripper }
@@ -131,8 +174,8 @@ func (t studioTextTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	return resp, nil
 }
 
-func (s *Server) studioText(w http.ResponseWriter, r *http.Request, base string) {
-	s.serveStudioText(w, r, base, func(id int64) (*db.LLMProfile, error) {
+func (s *Server) studioText(w http.ResponseWriter, r *http.Request, pin studioTextPin) {
+	s.serveStudioText(w, r, pin, func(id int64) (*db.LLMProfile, error) {
 		if s.m == nil || s.m.pg == nil {
 			return nil, errors.New("profile store unavailable")
 		}
@@ -140,7 +183,7 @@ func (s *Server) studioText(w http.ResponseWriter, r *http.Request, base string)
 	})
 }
 
-func (s *Server) serveStudioText(w http.ResponseWriter, r *http.Request, base string, lookup func(int64) (*db.LLMProfile, error)) {
+func (s *Server) serveStudioText(w http.ResponseWriter, r *http.Request, pin studioTextPin, lookup func(int64) (*db.LLMProfile, error)) {
 	w.Header().Set("Cache-Control", "no-store")
 	var in studioTextInput
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, studioTextBodyLimit))
@@ -184,14 +227,14 @@ func (s *Server) serveStudioText(w http.ResponseWriter, r *http.Request, base st
 		writeErr(w, http.StatusNotFound, "Selected Studio profile no longer exists")
 		return
 	}
-	if !s.studioTextEligible(base, p) || strings.TrimSpace(p.APIKey) == "" {
-		writeErr(w, http.StatusBadRequest, "Select an OpenAI-compatible profile for the configured Studio endpoint with a saved API key")
+	if !s.studioTextEligible(pin.base, p) || !pin.acceptsKey(p.APIKey) {
+		writeErr(w, http.StatusBadRequest, "Select an OpenAI-compatible profile with the configured Studio endpoint and credential")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), studioTextTimeout)
 	defer cancel()
 	guard := newModelURLGuard(s)
-	_, err = guard.validateURL(ctx, base, "Studio endpoint")
+	_, err = guard.validateURL(ctx, pin.base, "Studio endpoint")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "The selected profile needs an explicit, permitted Studio endpoint")
 		return
@@ -204,7 +247,7 @@ func (s *Server) serveStudioText(w http.ResponseWriter, r *http.Request, base st
 	transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: guard.blockDial}).DialContext
 	defer transport.CloseIdleConnections()
 	prov, err := llm.NewProvider(llm.Config{
-		Format: llm.FormatOpenAI, Model: p.Model, BaseURL: base, APIKey: strings.TrimSpace(p.APIKey),
+		Format: llm.FormatOpenAI, Model: p.Model, BaseURL: pin.base, APIKey: strings.TrimSpace(p.APIKey),
 		MaxRetries: -1, EmptyResponseRetries: -1, MaxTokensField: p.MaxTokensField,
 		HTTPClient: &http.Client{
 			Transport:     studioTextTransport{base: transport},
