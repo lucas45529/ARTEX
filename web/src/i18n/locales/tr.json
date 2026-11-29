@@ -1,4 +1,7 @@
 {
+  "Type a message, @ to reference records, Ctrl+Enter to send": "Bir mesaj yazın, @ ile kayıtlara başvurun, göndermek için Ctrl+Enter tuşlarına basın",
+  "Choose the conversation group.": "Sohbet grubunu seçin.",
+  "Text replies from the selected model.": "Seçili model metin yanıtları verir.",
   "- removed": "- kaldırıldı",
   "-1 = a broken stream goes straight to the outer intent rerun": "-1 = kopan akış doğrudan dıştaki niyet yeniden çalıştırmasına gider",
   "-1 = hand the empty response through as-is": "-1 = boş yanıtı olduğu gibi ilet",
@@ -2484,6 +2487,10 @@
   "truncated": "kırpıldı",
   "Type": "Tür",
   "Type {type}": "Tür {type}",
+  "References and commands are sent as plain text.": "Referanslar ve komutlar düz metin olarak gönderilir.",
+  "This model accepts text only.": "Bu model yalnızca metin kabul eder.",
+  "Type a message, Ctrl+Enter to send": "Bir mesaj yazın, göndermek için Ctrl+Enter tuşlarına basın",
+  "Type a message, Enter to send": "Bir mesaj yazın, göndermek için Enter tuşuna basın",
   "Type a message, @ to reference records, Enter to send": "Bir mesaj yazın; kayıtlara başvurmak için @, göndermek için Enter",
   "Type a name to search or create a category": "Kategori aramak veya oluşturmak için bir ad yazın",
   "Type a name, address, or ID to search records": "Kayıtlarda aramak için bir ad, adres veya ID yazın",

@@ -4,7 +4,7 @@ import * as React from "react";
 
 import { StudioTurnList } from "@/components/inline-studio-chat";
 import { studioTimeline, type StudioTurn } from "@/lib/studio-text";
-import { Bubble, BubbleContent, BubbleGroup } from "@/components/ui/bubble";
+import { ChatAnswerMessage, ChatUserMessage } from "@/components/chat-bubbles";
 import { Button } from "@/components/ui/button";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
@@ -57,18 +57,14 @@ function PriorMessage({ conversationId, row }: { conversationId: number; row: Ac
     observer.observe(element.current);
     return () => { active = false; observer.disconnect(); };
   }, [conversationId, row]);
-  const human = row.kind === "user";
-  return (
-    <Bubble align={human ? "end" : "start"} variant={human ? "default" : "muted"}>
-      <span className="sr-only">{human ? t("user") : t("Assistant")}</span>
-      <BubbleContent><div ref={element} className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text}</div></BubbleContent>
-    </Bubble>
-  );
+  return row.kind === "user"
+    ? <ChatUserMessage rowRef={element} text={text} timestamp={row.ts} />
+    : <ChatAnswerMessage rowRef={element} text={text} timestamp={row.ts} error={row.is_error} passive />;
 }
 
-type PriorProps = { conversationId: number; turns?: StudioTurn[] };
+type PriorProps = { conversationId: number; turns?: StudioTurn[]; empty?: React.ReactNode };
 
-function PriorHistory({ conversationId, turns = [] }: PriorProps) {
+function PriorHistory({ conversationId, turns = [], empty }: PriorProps) {
   const [rows, setRows] = React.useState<Activity[]>([]);
   const [before, setBefore] = React.useState(0);
   const [nextBefore, setNextBefore] = React.useState(0);
@@ -96,7 +92,7 @@ function PriorHistory({ conversationId, turns = [] }: PriorProps) {
   }, [conversationId, before, attempt]);
 
   const timeline = React.useMemo(() => studioTimeline(rows, turns), [rows, turns]);
-  if (!loading && !error && !nextBefore && timeline.length === 0) return null;
+  if (!loading && !error && !nextBefore && timeline.length === 0) return empty ?? null;
   return (
     <section aria-label={t("History · Read-only")} className="min-w-0 space-y-2">
       {error ? (
@@ -109,15 +105,15 @@ function PriorHistory({ conversationId, turns = [] }: PriorProps) {
       ) : nextBefore > 0 ? (
         <Button type="button" size="sm" variant="ghost" onClick={() => setBefore(nextBefore)}>{t("Load more")}</Button>
       ) : null}
-      <BubbleGroup>
+      <div className="flex flex-col">
         {timeline.flatMap((group) => group.kind === "studio"
           ? [<StudioTurnList key={`studio-${group.items[0].id}`} turns={group.items} />]
           : group.items.map((row) => <PriorMessage key={`ordinary-${row.seq}`} row={row} conversationId={conversationId} />))}
-      </BubbleGroup>
+      </div>
     </section>
   );
 }
 
-export function PriorConversationMessages({ conversationId, turns }: PriorProps) {
-  return <PriorHistory key={conversationId} conversationId={conversationId} turns={turns} />;
+export function PriorConversationMessages({ conversationId, ...props }: PriorProps) {
+  return <PriorHistory key={conversationId} conversationId={conversationId} {...props} />;
 }

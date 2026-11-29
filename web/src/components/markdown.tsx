@@ -47,10 +47,17 @@ const components: Components = {
   td: ({ node, ...p }) => <td className="border border-border px-2 py-1 align-top" {...p} />,
 };
 
-export function Markdown({ text }: { text: string }) {
+// A stored Studio answer can format text without navigating, loading remote media, or rendering HTML.
+const passiveComponents: Components = {
+  ...components,
+  a: ({ children }) => <span>{children}</span>,
+  img: ({ alt }) => <span>{alt}</span>,
+};
+
+export function Markdown({ text, passive = false }: { text: string; passive?: boolean }) {
   return (
     <div className="min-w-0 space-y-1.5 text-sm [&>*:first-child]:mt-0">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml={passive} components={passive ? passiveComponents : components}>
         {text}
       </ReactMarkdown>
     </div>

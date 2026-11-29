@@ -14,6 +14,7 @@ type StudioTextExchange struct {
 	After         int64
 	UserText      string
 	AssistantText string
+	FirstTitle    string
 	Model         string
 }
 
@@ -101,7 +102,10 @@ INSERT INTO conversation_studio_text_exchanges (conversation_id, after_turn, req
 VALUES ($1,$2,$3,$4,$5,$6)`, id, e.After, e.RequestID, e.UserText, e.AssistantText, e.Model); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE conversations SET updated_at=now() WHERE id=$1`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `
+UPDATE conversations
+SET updated_at=now(), title=CASE WHEN $2::bigint=0 AND title='' THEN $3 ELSE title END
+WHERE id=$1`, id, e.After, e.FirstTitle); err != nil {
 		return err
 	}
 	return tx.Commit()

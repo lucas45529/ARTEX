@@ -7,6 +7,7 @@ import { MentionTextarea } from "@/components/mention-textarea";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
+import { activeMention } from "@/lib/chat-mentions";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { formatBytes } from "@/lib/format";
 import { isBtwCommand } from "@/lib/side-questions";
@@ -36,7 +37,7 @@ export function Composer({
   onChange: (v: string) => void;
   onSend: () => void;
   disabled: boolean;
-  placeholder: string;
+  placeholder?: string;
   leftSlot?: React.ReactNode;
   running?: boolean;
   onStop?: () => void;
@@ -52,8 +53,16 @@ export function Composer({
 }) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const atts = attachments ?? [];
+  const [fileHint, setFileHint] = React.useState(false);
+  const textHint = plainText && (isBtwCommand(value) || activeMention(value, value.length))
+    ? t("References and commands are sent as plain text.")
+    : null;
   // The send key binding comes from system settings (localStorage); Enter sends by default.
   const sendMode = useChatSendMode();
+  const defaultHint = plainText
+    ? (sendMode === "enter" ? t("Type a message, Enter to send") : t("Type a message, Ctrl+Enter to send"))
+    : (sendMode === "enter" ? t("Type a message, @ to reference records, Enter to send") : t("Type a message, @ to reference records, Ctrl+Enter to send"));
+  const hint = placeholder ?? defaultHint;
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (!shouldSubmitOnKey(e, sendMode)) return;
     e.preventDefault();
@@ -115,21 +124,37 @@ export function Composer({
           </>
         )}
         {plainText ? (
-          <Textarea
-            className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
-            rows={1}
-            aria-label={t("User message")}
-            placeholder={placeholder}
-            value={value}
-            disabled={disabled}
-            onChange={(event) => onChange(event.target.value)}
-            onKeyDown={onKeyDown}
-          />
+          <>
+            <span className="size-8 shrink-0" aria-hidden="true" />
+            <div className="min-w-0 flex-1 self-stretch">
+              <Textarea
+                className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
+                rows={1}
+                aria-label={t("User message")}
+                placeholder={hint}
+                value={value}
+                disabled={disabled}
+                onChange={(event) => { setFileHint(false); onChange(event.target.value); }}
+                onPaste={(event) => {
+                  if (!event.clipboardData.files.length) return;
+                  setFileHint(true);
+                  if (!event.clipboardData.getData("text/plain")) event.preventDefault();
+                }}
+                onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
+                onDrop={(event) => {
+                  if (!event.dataTransfer.files.length) return;
+                  event.preventDefault();
+                  setFileHint(true);
+                }}
+                onKeyDown={onKeyDown}
+              />
+            </div>
+          </>
         ) : (
           <MentionTextarea
             className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
             rows={1}
-            placeholder={placeholder}
+            placeholder={hint}
             value={value}
             disabled={disabled && !(running && allowBtw)}
             onValueChange={onChange}
@@ -159,6 +184,9 @@ export function Composer({
           </Button>
         )}
       </div>
+      {plainText && (fileHint || textHint) && <p role="status" className="mt-1 text-xs text-muted-foreground">
+        {fileHint ? t("This model accepts text only.") : textHint}
+      </p>}
     </div>
   );
 }

@@ -55,7 +55,7 @@ export function ArchivedStudioTurns({ id, activity, running, empty, renderActivi
       {archive.issue}<Button variant="outline" size="sm" onClick={archive.reload}>{t("Retry")}</Button>
     </div>}
     {groups.map((group) => group.kind === "studio"
-      ? <StudioTurnList key={`s-${group.items[0].id}`} turns={group.items} />
+      ? <div key={`s-${group.items[0].id}`} className="flex flex-col"><StudioTurnList turns={group.items} /></div>
       : <React.Fragment key={`a-${group.items[0].seq}`}>{renderActivity(group.items, running && group === latest)}</React.Fragment>)}
     {running && latest?.kind !== "ordinary" && renderActivity([], true)}
     {!running && !groups.length && archive.turns !== null && empty}
@@ -63,9 +63,11 @@ export function ArchivedStudioTurns({ id, activity, running, empty, renderActivi
 }
 
 type Profile = { id: string; model: string; name: string };
-export function SavedStudioChat({ id, title, profile, drafts, footer, paused }: {
+export function SavedStudioChat({ id, header, empty, profile, drafts, footer, paused, onFirstExchangeSaved }: {
   id: number;
-  title: string;
+  onFirstExchangeSaved: () => void;
+  header: React.ReactNode;
+  empty: React.ReactNode;
   profile: Profile;
   drafts: Drafts;
   paused: boolean;
@@ -96,6 +98,7 @@ export function SavedStudioChat({ id, title, profile, drafts, footer, paused }: 
       const updated = await api.saveStudioPair(id, pair);
       edit({ draft: "" });
       if (mounted.current) archive.setTurns(updated.turns);
+      if (pair.after === 0) onFirstExchangeSaved();
     } catch (reason) {
       if (mounted.current) {
         setConflict(reason instanceof ApiError && reason.status === 409);
@@ -142,6 +145,7 @@ export function SavedStudioChat({ id, title, profile, drafts, footer, paused }: 
     return true;
   }
   if (!current) return <>
+    {header}
     {local.autoSend && <div className="px-4 py-3"><StudioTurnList turns={[{ id: -1, role: "user", text: local.draft }]} /></div>}
     <div className="flex flex-1 items-center justify-center gap-2">
       {archive.issue ? <><p role="alert">{archive.issue}</p><Button variant="outline" onClick={archive.reload}>{t("Retry")}</Button></> :
@@ -152,9 +156,9 @@ export function SavedStudioChat({ id, title, profile, drafts, footer, paused }: 
   const pending = local.unsaved;
   const visible = pending && !archiveContainsPair(current, pending) ? [...current, { id: -2, role: "user" as const, text: pending.user_text },
     { id: -1, role: "assistant" as const, text: pending.assistant_text, model: pending.model }] : current;
-  return <InlineStudioChat profile={profile} title={title} state={{ turns: visible, draft: pending ? "" : local.draft }}
+  return <InlineStudioChat profile={profile} header={header} state={{ turns: visible, draft: pending ? "" : local.draft }}
     onDraftChange={(draft) => edit({ draft })} onSubmit={submit} claim={claim}
-    history={<PriorConversationMessages conversationId={id} turns={visible} />}
+    history={(showPending) => <PriorConversationMessages conversationId={id} turns={visible} empty={showPending ? null : empty} />}
     contextOmitted={omitted} historyIncludesTurns initialEcho={local.autoSend?.model === profile.model ? local.draft : undefined}
     frozen={!!pending || paused} footer={(busy) => footer(busy || saving)}
     saveStatus={pending && <div className="flex flex-wrap items-center gap-2 px-3 py-1">

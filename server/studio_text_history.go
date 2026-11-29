@@ -64,7 +64,13 @@ func (s *Server) pgStudioTextHistory(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "Invalid Studio text exchange")
 			return
 		}
-		err = pg.AppendStudioTextExchange(r.Context(), id, db.StudioTextExchange{RequestID: reqID.String(), After: *in.After, UserText: in.UserText, AssistantText: in.AssistantText, Model: in.Model})
+		exchange := db.StudioTextExchange{
+			RequestID: reqID.String(), After: *in.After, UserText: in.UserText, AssistantText: in.AssistantText, Model: in.Model,
+		}
+		if exchange.After == 0 {
+			exchange.FirstTitle = firstLine(in.UserText, 40)
+		}
+		err = pg.AppendStudioTextExchange(r.Context(), id, exchange)
 		if err != nil {
 			writeStudioHistoryError(w, err)
 			return

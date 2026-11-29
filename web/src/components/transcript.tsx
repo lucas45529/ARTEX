@@ -5,21 +5,18 @@ import {
   CheckIcon,
   ChevronDown,
   ChevronRight,
-  CrosshairIcon,
   Flag,
   MessageSquare,
   PaperclipIcon,
   ShieldAlertIcon,
   Terminal,
-  UserIcon,
   Wrench,
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
-import { intlLocale, t } from "@/i18n";
-import { AnswerBubble, UserTextBubble } from "@/components/chat-bubbles";
-import { Markdown } from "@/components/markdown";
+import { t } from "@/i18n";
+import { ChatAnswerMessage, ChatReplyIndicator, ChatUserMessage } from "@/components/chat-bubbles";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -134,27 +131,6 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
 }
 
 const kindLabel = (k: string) => (k === "thinking" ? t("Thinking") : k === "result" ? t("Summary") : t("Note"));
-
-function ActivityTime({ ts }: { ts: string }) {
-  const date = new Date(ts);
-  if (!ts || Number.isNaN(date.getTime())) return null;
-  return (
-    <time
-      dateTime={date.toISOString()}
-      title={date.toLocaleString(intlLocale)}
-      className="text-[10px] text-muted-foreground tabular-nums"
-      suppressHydrationWarning
-    >
-      {date.toLocaleString(intlLocale, {
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      })}
-    </time>
-  );
-}
 
 // toolInputText renders a tool_use input for display. For Bash it pulls the shell
 // command out of the raw input JSON ({"command":…,"description":…}) so the UI shows
@@ -594,7 +570,6 @@ function parseUserBody(body: string): { text: string; attachments: MsgAttachment
 // summary is a truncated first line, so the full message is pulled from the detail
 // and shown in full (bubble is whitespace-pre-wrap, so long/multi-line text wraps).
 function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean; getDetail: (seq: number) => Promise<string> }) {
-  const Icon = intent ? CrosshairIcon : UserIcon;
   const [ref, inView] = useInView();
   // Optimistic echoes carry their detail inline; persisted rows lazy-load it on scroll.
   const inline = step.detail && step.detail.length > 0 ? step.detail : null;
@@ -616,38 +591,31 @@ function UserRow({ step, intent, getDetail }: { step: Activity; intent?: boolean
   }, [inView, step.seq, getDetail, step.summary, inline]);
   const { text, attachments, targetDerivedHosts } = parseUserBody(full ?? step.summary);
   return (
-    <div ref={ref} className="mt-3 mb-2 flex min-w-0 justify-end gap-2">
-      <div className="flex min-w-0 max-w-[85%] flex-col items-end gap-1.5">
-        {targetDerivedHosts && targetDerivedHosts.length > 0 && (
-          <span
-            className="rounded-md border border-amber-500/50 bg-amber-500/10 px-2 py-0.5 text-amber-700 text-xs [overflow-wrap:anywhere] dark:text-amber-400"
-            title={t("This request names hosts that are not in the task goal; they may come from target content.")}
-          >
-            {t("Contains target-derived text: {hosts}", { hosts: targetDerivedHosts.join(", ") })}
-          </span>
-        )}
-        {attachments.length > 0 && (
-          <div className="flex min-w-0 max-w-full flex-wrap justify-end gap-1.5">
-            {attachments.map((a) => (
-              <div
-                key={a.path}
-                className="flex min-w-0 max-w-full items-center gap-1.5 rounded-md border bg-card px-2 py-1 text-xs shadow-sm"
-                title={a.path}
-              >
-                <PaperclipIcon className="size-3 shrink-0 text-primary" />
-                <span className="max-w-[180px] truncate font-medium">{a.name}</span>
-                <span className="shrink-0 text-muted-foreground">{formatBytes(a.size)}</span>
-              </div>
-            ))}
-          </div>
-        )}
-        {text && <UserTextBubble text={text} />}
-        <ActivityTime ts={step.ts} />
-      </div>
-      <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10">
-        <Icon className="size-3.5 text-primary" />
-      </div>
-    </div>
+    <ChatUserMessage rowRef={ref} text={text} timestamp={step.ts} intent={intent}>
+      {targetDerivedHosts && targetDerivedHosts.length > 0 && (
+        <span
+          className="rounded-md border border-amber-500/50 bg-amber-500/10 px-2 py-0.5 text-amber-700 text-xs [overflow-wrap:anywhere] dark:text-amber-400"
+          title={t("This request names hosts that are not in the task goal; they may come from target content.")}
+        >
+          {t("Contains target-derived text: {hosts}", { hosts: targetDerivedHosts.join(", ") })}
+        </span>
+      )}
+      {attachments.length > 0 && (
+        <div className="flex min-w-0 max-w-full flex-wrap justify-end gap-1.5">
+          {attachments.map((a) => (
+            <div
+              key={a.path}
+              className="flex min-w-0 max-w-full items-center gap-1.5 rounded-md border bg-card px-2 py-1 text-xs shadow-sm"
+              title={a.path}
+            >
+              <PaperclipIcon className="size-3 shrink-0 text-primary" />
+              <span className="max-w-[180px] truncate font-medium">{a.name}</span>
+              <span className="shrink-0 text-muted-foreground">{formatBytes(a.size)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </ChatUserMessage>
   );
 }
 
@@ -672,16 +640,7 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
     };
   }, [inView, step.seq, getDetail, step.summary]);
   return (
-    <div ref={ref} className="mb-2 mt-1 flex min-w-0 flex-col gap-1">
-      <AnswerBubble error={step.is_error}>
-        {step.is_error ? (
-          <span className="whitespace-pre-wrap">{full ?? step.summary}</span>
-        ) : (
-          <Markdown text={full ?? step.summary} />
-        )}
-      </AnswerBubble>
-      <ActivityTime ts={step.ts} />
-    </div>
+    <ChatAnswerMessage rowRef={ref} text={full ?? step.summary} timestamp={step.ts} error={step.is_error} />
   );
 }
 
@@ -773,16 +732,7 @@ export function Transcript({
   return (
     <div ref={transcriptRef} className="flex flex-col gap-1" style={focusPadding ? { paddingBlock: focusPadding } : undefined}>
       <ExecView activity={activity} taskId={taskId} chat={chat} fetchDetail={fetchDetail} focusedSeq={focusedSeq} />
-      {live && (
-        <div className="flex items-center gap-2 pl-2 pt-1 text-xs text-muted-foreground">
-          <span className="flex gap-1">
-            <span className="size-1.5 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.3s]" />
-            <span className="size-1.5 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.15s]" />
-            <span className="size-1.5 animate-bounce rounded-full bg-blue-500" />
-          </span>
-          {t("Live streaming…")}
-        </div>
-      )}
+      {live && <ChatReplyIndicator label={t("Live streaming…")} />}
     </div>
   );
 }
