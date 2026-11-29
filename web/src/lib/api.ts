@@ -5,7 +5,7 @@
 
 import { t } from "@/i18n";
 import type { ChatMention } from "@/lib/chat-mentions";
-import type { StudioMessage, StudioProfile } from "@/lib/studio-text";
+import type { StudioArchivePair, StudioMessage, StudioProfile, StudioTurn } from "@/lib/studio-text";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import { SSEStream } from "@/lib/sse";
@@ -1210,6 +1210,10 @@ export const api = {
       custom_headers,
       max_tokens_field,
     }),
+  studioHistory: (id: number, signal: AbortSignal) =>
+    http<{ turns: StudioTurn[] }>(`/conversations/${id}/studio-history`, { signal }),
+  saveStudioPair: (id: number, pair: StudioArchivePair) =>
+    post<{ turns: StudioTurn[] }>(`/conversations/${id}/studio-history`, pair),
   studioTextProfiles: (signal: AbortSignal) =>
     http<{ profiles: StudioProfile[] }>("/studio-text/profiles", { signal }).then((r) => arr(r.profiles)),
   studioText: (request: { profile_id: number; expected_model?: string; messages: StudioMessage[] }, signal: AbortSignal) =>

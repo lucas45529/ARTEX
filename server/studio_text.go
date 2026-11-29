@@ -158,18 +158,55 @@ func (s *Server) studioTextProfileList(pin studioTextPin, rows []*db.LLMProfile,
 	return out, nil
 }
 
+// Carry only the upstream status and a public message through the protocol adapter.
+type studioTextUpstreamError struct {
+	code    int
+	message string
+}
+
+func (e *studioTextUpstreamError) Error() string { return e.message }
+
+func studioTextHTTPError(status int) *studioTextUpstreamError {
+	switch status {
+	case http.StatusServiceUnavailable:
+		return &studioTextUpstreamError{http.StatusServiceUnavailable, "Der Studio-Dienst ist beschäftigt oder vorübergehend nicht verfügbar (HTTP 503). Bitte versuche es später erneut."}
+	case http.StatusTooManyRequests:
+		return &studioTextUpstreamError{http.StatusTooManyRequests, "Der Studio-Dienst erhält zu viele Anfragen (HTTP 429). Bitte versuche es später erneut."}
+	case http.StatusUnauthorized:
+		// A downstream 401 would incorrectly invalidate the user's ARTEX login.
+		return &studioTextUpstreamError{http.StatusBadGateway, "Der Studio-Dienst hat den Zugangsschlüssel des gewählten Profils abgelehnt (HTTP 401)."}
+	case http.StatusForbidden:
+		return &studioTextUpstreamError{http.StatusBadGateway, "Der Studio-Dienst hat dem gewählten Profil den Zugriff verweigert (HTTP 403)."}
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return &studioTextUpstreamError{http.StatusGatewayTimeout, "Der Studio-Dienst meldet eine Zeitüberschreitung (HTTP " + strconv.Itoa(status) + ")."}
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+		return &studioTextUpstreamError{status, "Der Studio-Dienst hat die Textanfrage abgelehnt (HTTP " + strconv.Itoa(status) + ")."}
+	default:
+		return &studioTextUpstreamError{http.StatusBadGateway, "Der Studio-Dienst meldet einen Fehler (HTTP " + strconv.Itoa(status) + ")."}
+	}
+}
+
 type studioTextTransport struct{ base http.RoundTripper }
 
 func (t studioTextTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(r)
 	if err != nil {
-		return nil, err
+		var networkError net.Error
+		if errors.As(err, &networkError) && networkError.Timeout() {
+			return nil, &studioTextUpstreamError{http.StatusGatewayTimeout, "Die Verbindung zum Studio-Dienst hat das Zeitlimit überschritten."}
+		}
+		return nil, &studioTextUpstreamError{http.StatusBadGateway, "Beim Verbinden mit dem Studio-Dienst oder beim Übertragen der Anfrage ist ein Netzwerkfehler aufgetreten."}
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		// Error bodies may contain private input or credentials. Do not read them.
+		resp.Body.Close()
+		return nil, studioTextHTTPError(resp.StatusCode)
 	}
 	if resp.ContentLength > studioTextResponseLimit {
 		resp.Body.Close()
 		return nil, errors.New("Studio response too large")
 	}
-	// This also bounds chunked, compressed and error bodies before the adapter
+	// This also bounds chunked and compressed response bodies before the adapter
 	// reads them. MaxBytesReader returns an error rather than a truncated success.
 	resp.Body = http.MaxBytesReader(nil, resp.Body, studioTextResponseLimit)
 	return resp, nil
@@ -269,12 +306,16 @@ func (s *Server) serveStudioText(w http.ResponseWriter, r *http.Request, pin stu
 	}
 	reply, stop, _, err := prov.Complete(ctx, llm.CompletionRequest{Messages: messages, MaxTokens: maxTokens})
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		var upstream *studioTextUpstreamError
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			writeErr(w, http.StatusGatewayTimeout, "The Studio endpoint timed out")
-		} else if ctx.Err() != nil {
+		case ctx.Err() != nil:
 			writeErr(w, http.StatusRequestTimeout, "Studio text request canceled")
-		} else {
-			writeErr(w, http.StatusBadGateway, "Studio request failed. Check the selected profile's endpoint and credentials.")
+		case errors.As(err, &upstream):
+			writeErr(w, upstream.code, upstream.message)
+		default:
+			writeErr(w, http.StatusBadGateway, "Der Studio-Dienst hat keine verwertbare Antwort geliefert.")
 		}
 		return
 	}

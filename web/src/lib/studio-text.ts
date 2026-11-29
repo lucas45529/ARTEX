@@ -1,6 +1,52 @@
 export type StudioProfile = { id: string; name: string; model: string; format: "openai" };
 
 export type StudioMessage = { role: "user" | "assistant"; text: string };
+export type StudioTurn = StudioMessage & { id: number; model?: string; created_at?: string };
+export type StudioArchivePair = {
+  request_id: string;
+  after: number;
+  user_text: string;
+  assistant_text: string;
+  model: string;
+};
+
+function utcTimeParts(value: string): [number, number] {
+  const fraction = /\.(\d{1,9})(?=Z$|[+-]\d{2}:\d{2}$)/i.exec(value);
+  if (!fraction) return [Date.parse(value), 0];
+  const nanoseconds = fraction[1].padEnd(9, "0");
+  const milliseconds = Date.parse(value.replace(fraction[0], `.${nanoseconds.slice(0, 3)}`));
+  return [milliseconds, Number(nanoseconds.slice(3))];
+}
+
+export function studioTimeline<T extends { ts: string }>(ordinary: T[], manual: StudioTurn[]) {
+  const groups: ({ kind: "ordinary"; items: T[] } | { kind: "studio"; items: StudioTurn[] })[] = [];
+  let position = 0;
+  function addTurn(turn: StudioTurn) {
+    const last = groups[groups.length - 1];
+    if (last?.kind === "studio") last.items.push(turn);
+    else groups.push({ kind: "studio", items: [turn] });
+  }
+  for (const row of ordinary) {
+    const [rowMs, rowNs] = utcTimeParts(row.ts);
+    while (position < manual.length) {
+      const [turnMs, turnNs] = utcTimeParts(manual[position].created_at ?? "");
+      if (!(turnMs < rowMs || (turnMs === rowMs && turnNs < rowNs))) break;
+      addTurn(manual[position++]);
+    }
+    const last = groups[groups.length - 1];
+    if (last?.kind === "ordinary") last.items.push(row);
+    else groups.push({ kind: "ordinary", items: [row] });
+  }
+  while (position < manual.length) addTurn(manual[position++]);
+  return groups;
+}
+
+export function archiveContainsPair(turns: StudioTurn[], pair: StudioArchivePair) {
+  const user = turns[pair.after];
+  const assistant = turns[pair.after + 1];
+  return user?.role === "user" && user.text === pair.user_text &&
+    assistant?.role === "assistant" && assistant.text === pair.assistant_text && assistant.model === pair.model;
+}
 
 const studioModels = new Set(["deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m"]);
 
@@ -37,8 +83,39 @@ export function preferredStudioProfile(profiles: StudioProfile[]) {
   return profiles.find((profile) => profile.model === "deepseek-studio-1m") ?? profiles[0];
 }
 
+const studioMessageBytes = 8 * 1024 * 1024;
+const studioRequestBytes = 16 * 1024 * 1024;
+const studioMessageCount = 256;
+const studioEncoder = new TextEncoder();
+
+function fitsStudioMessage(text: string) {
+  return text.length <= studioMessageBytes && studioEncoder.encode(text).byteLength <= studioMessageBytes;
+}
+
+export function studioContext(profileId: number, expectedModel: string, previous: StudioMessage[], draft: string) {
+  if (!fitsStudioMessage(draft)) throw new RangeError("Your message exceeds the 8 MiB limit.");
+  const latest: StudioMessage = { role: "user", text: draft };
+  const request = { profile_id: profileId, expected_model: expectedModel, messages: [latest] };
+  let bytes = studioEncoder.encode(JSON.stringify(request)).byteLength;
+  if (bytes > studioRequestBytes) throw new RangeError("Your encoded message exceeds the 16 MiB request limit.");
+
+  let start = previous.length;
+  while (start >= 2 && previous.length - start + 3 <= studioMessageCount) {
+    const user = previous[start - 2];
+    const assistant = previous[start - 1];
+    if (user.role !== "user" || assistant.role !== "assistant" || !fitsStudioMessage(user.text) || !fitsStudioMessage(assistant.text)) break;
+    // Each prefixed message adds its exact JSON object and one ASCII comma.
+    const userBytes = studioEncoder.encode(JSON.stringify({ role: user.role, text: user.text })).byteLength;
+    const assistantBytes = studioEncoder.encode(JSON.stringify({ role: assistant.role, text: assistant.text })).byteLength;
+    if (bytes + userBytes + assistantBytes + 2 > studioRequestBytes) break;
+    bytes += userBytes + assistantBytes + 2;
+    start -= 2;
+  }
+  request.messages = previous.slice(start).map(({ role, text }) => ({ role, text }));
+  request.messages.push(latest);
+  return { request, omitted: start };
+}
+
 export function studioRequest(profileId: number, expectedModel: string, previous: StudioMessage[], draft: string) {
-  const messages: StudioMessage[] = previous.map(({ role, text }) => ({ role, text }));
-  messages.push({ role: "user", text: draft });
-  return { profile_id: profileId, expected_model: expectedModel, messages };
+  return studioContext(profileId, expectedModel, previous, draft).request;
 }

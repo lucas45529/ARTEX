@@ -337,7 +337,7 @@ func (s *Server) pgConversationMessages(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, 500, err.Error())
 			return
 		}
-		writeJSON(w, 200, map[string]any{"items": activityDTOs(items), "cursor": cursor, "running": running, "hasMore": false})
+		writeJSON(w, 200, map[string]any{"items": conversationMessageDTOs(items), "cursor": cursor, "running": running, "hasMore": false})
 		return
 	}
 
@@ -354,7 +354,19 @@ func (s *Server) pgConversationMessages(w http.ResponseWriter, r *http.Request) 
 	if n := len(items); n > 0 {
 		cursor = items[n-1].ID
 	}
-	writeJSON(w, 200, map[string]any{"items": activityDTOs(items), "cursor": cursor, "running": running, "hasMore": hasMore})
+	writeJSON(w, 200, map[string]any{"items": conversationMessageDTOs(items), "cursor": cursor, "running": running, "hasMore": hasMore})
+}
+
+// Conversation history shares a timeline with Studio messages, including within
+// the same second. Preserve the database timestamp precision in both list modes.
+func conversationMessageDTOs(items []db.Activity) []ActivityDTO {
+	out := make([]ActivityDTO, 0, len(items))
+	for _, item := range items {
+		message := activityDTO(item)
+		message.TS = item.CreatedAt.Format(time.RFC3339Nano)
+		out = append(out, message)
+	}
+	return out
 }
 
 // convMessageLimit clamps a page size. Missing or invalid values use def; the

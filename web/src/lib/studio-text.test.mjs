@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chatProfileRoute, preferredStudioProfile, studioProfiles, studioRequest } from "./studio-text.ts";
+import { archiveContainsPair, chatProfileRoute, preferredStudioProfile, studioContext, studioProfiles, studioRequest, studioTimeline } from "./studio-text.ts";
 
 test("inline chat gates missing profiles and separates pinned, explicitly selected and default Studio", () => {
   const general = { id: "11", model: "example", is_default: false };
@@ -53,4 +53,87 @@ test("sending or retrying adds the draft exactly once and sends only role and li
   assert.deepEqual(studioRequest(7, "deepseek-studio-1m", previous, "What about\nthis?"), expected);
   assert.deepEqual(studioRequest(7, "deepseek-studio-1m", previous, "What about\nthis?"), expected);
   assert.equal(previous.length, 2);
+});
+
+test("mixed speaker timeline preserves persisted order, keeps equal-time pairs together, and does not mutate input", () => {
+  const at = (n) => `2026-11-29T00:00:0${n}Z`;
+  const ordinary = [1, 5].map((n) => ({ ts: at(n), detail: `ordinary-${n}` }));
+  const pair = (n) => [
+    { id: n, role: "user", text: "Q", created_at: at(n) },
+    { id: n + 1, role: "assistant", text: "A", model: "s", created_at: at(n) },
+  ];
+  const manual = [...pair(3), ...pair(8)];
+  const before = structuredClone([ordinary, manual]);
+  assert.deepEqual(studioTimeline(ordinary, manual), [
+    { kind: "ordinary", items: [ordinary[0]] }, { kind: "studio", items: manual.slice(0, 2) },
+    { kind: "ordinary", items: [ordinary[1]] }, { kind: "studio", items: manual.slice(2) },
+  ]);
+  assert.deepEqual([ordinary, manual], before);
+  assert.deepEqual(studioTimeline([], []), []);
+  assert.deepEqual(studioTimeline([], manual), [{ kind: "studio", items: manual }]);
+  assert.deepEqual(studioTimeline(ordinary, []), [{ kind: "ordinary", items: ordinary }]);
+});
+
+test("a lost archive acknowledgement is reconciled only against the matching pair at the expected offset", () => {
+  const turns = [{ id: 1, role: "user", text: "Q" }, { id: 2, role: "assistant", text: "A", model: "s" }];
+  const pair = { after: 0, user_text: "Q", assistant_text: "A", model: "s" };
+  assert.equal(archiveContainsPair(turns, pair), true);
+  for (const patch of [{ after: 2 }, { model: "other" }, { user_text: "X" }, { assistant_text: "X" }]) {
+    assert.equal(archiveContainsPair(turns, { ...pair, ...patch }), false);
+  }
+  assert.equal(archiveContainsPair(turns.slice(0, 1), pair), false);
+});
+
+test("timeline compares RFC3339 nanoseconds and keeps existing order on an exact tie", () => {
+  const ordinary = [{ ts: "2026-11-29T14:00:00.000100001+01:00" }];
+  const s = (ns) => ({ id: 1, role: "user", text: "s", created_at: `2026-11-29T13:00:00.000${ns}Z` });
+  for (const [fraction, sequence] of [["100000", ["studio", "ordinary"]], ["100001", ["ordinary", "studio"]], ["100002", ["ordinary", "studio"]]]) {
+    assert.deepEqual(studioTimeline(ordinary, [s(fraction)]).map((group) => group.kind), sequence);
+  }
+});
+
+test("Studio context keeps the newest complete exchanges inside the 256-message limit", () => {
+  const turns = Array.from({ length: 128 }, (_, i) => [
+    { id: 2 * i, role: "user", text: `Q${i}` }, { id: 2 * i + 1, role: "assistant", text: `A${i}`, model: "s" },
+  ]).flat();
+  const snapshot = structuredClone(turns);
+  for (const [count, omitted] of [[0, 0], [2, 0], [254, 0], [256, 2]]) {
+    const previous = turns.slice(0, count);
+    const result = studioContext(1, "s", previous, "  now\n");
+    assert.equal(result.omitted, omitted);
+    assert.deepEqual(result.request.messages, [
+      ...previous.slice(omitted).map(({ role, text }) => ({ role, text })), { role: "user", text: "  now\n" },
+    ]);
+  }
+  assert.deepEqual(turns, snapshot);
+});
+
+test("Studio validates the current message in UTF-8 and enforces the exact JSON envelope size", () => {
+  const mb = 1024 * 1024;
+  const maxPrompt = "🚀".repeat(2 * mb);
+  assert.equal(studioContext(1, "s", [], maxPrompt).request.messages[0].text, maxPrompt);
+  assert.throws(() => studioContext(1, "s", [], maxPrompt + "a"), /8 MiB/);
+  const emptyRequest = { profile_id: 1, expected_model: "s", messages: [{ role: "user", text: "" }] };
+  const escapedBytes = 16 * mb - Buffer.byteLength(JSON.stringify(emptyRequest));
+  const boundary = "\u0001".repeat(Math.floor(escapedBytes / 6)) + "a".repeat(escapedBytes % 6);
+  assert.equal(Buffer.byteLength(JSON.stringify(studioContext(1, "s", [], boundary).request)), 16 * mb);
+  assert.throws(() => studioContext(1, "s", [], boundary + "a"), /16 MiB/);
+});
+
+test("Studio drops a whole oversized pair and every older pair, keeps subsequent pairs, and measures JSON escaping", () => {
+  const mb = 1024 * 1024;
+  const pair = (q, a) => [{ role: "user", text: q }, { role: "assistant", text: a }];
+  const suffix = pair("literal @record", "\n");
+  const prefix = pair("oldest", "oldest answer");
+  const escaped = pair("\u0000".repeat(3 * mb), "too large on wire");
+  const { request, omitted } = studioContext(1, "s", [...prefix, ...escaped, ...suffix], "now");
+  assert.equal(omitted, 4);
+  assert.deepEqual(request.messages, [...suffix, { role: "user", text: "now" }]);
+  const onlyBadPair = studioContext(1, "s", pair("x".repeat(8 * mb + 1), "reply"), "now");
+  assert.deepEqual(onlyBadPair, { omitted: 2, request: { profile_id: 1, expected_model: "s", messages: [{ role: "user", text: "now" }] } });
+  const skeleton = studioContext(1, "s", pair("", "reply"), "now").request;
+  const room = 16 * mb - Buffer.byteLength(JSON.stringify(skeleton));
+  const withQuestion = (n) => pair("\u0000".repeat(Math.floor(n / 6)) + "a".repeat(n % 6), "reply");
+  assert.equal(studioContext(1, "s", withQuestion(room), "now").omitted, 0);
+  assert.equal(studioContext(1, "s", withQuestion(room + 1), "now").omitted, 2);
 });
