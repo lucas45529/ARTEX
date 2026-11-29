@@ -115,6 +115,43 @@ func TestStudioTextHistoryHTTP(t *testing.T) {
 			}
 		}
 	})
+	t.Run("MiMo Auto shells defer titles without changing other roles", func(t *testing.T) {
+		for _, model := range []string{"mimo-studio", "mimo-studio-1m"} {
+			var profileID int64
+			err := pg.QueryRow(`INSERT INTO llm_profiles(name,format,model,api_key) VALUES($1,'openai',$2,'fixture') RETURNING id`, "MiMo title fixture "+uuid.NewString(), model).Scan(&profileID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pg.DeleteProfile(profileID) })
+			for _, key := range []string{"auto", "mainagent"} {
+				body, _ := json.Marshal(map[string]any{"agent_key": key, "llm_profile_id": profileID})
+				rec := call(t.Context(), h, "POST", "/api/conversations", token, body)
+				mustStatus(rec, 200)
+				var shell db.Conversation
+				if err := json.Unmarshal(rec.Body.Bytes(), &shell); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = pg.DeleteConversation(shell.ID) })
+				want := "New conversation"
+				if key == "auto" {
+					want = ""
+				}
+				if shell.Title != want {
+					t.Fatalf("%s/%s title=%q want=%q", key, model, shell.Title, want)
+				}
+				first := exchange(uuid.NewString(), 0, "test", "answer", model)
+				path := fmt.Sprintf("/api/conversations/%d/studio-history", shell.ID)
+				mustStatus(call(t.Context(), h, "POST", path, token, first), 200)
+				got, err := pg.GetConversation(shell.ID)
+				if key == "auto" {
+					want = "test"
+				}
+				if err != nil || got.Title != want || got.LLMProfileID == nil || *got.LLMProfileID != profileID {
+					t.Fatalf("%s/%s saved title/profile changed: %+v err=%v", key, model, got, err)
+				}
+			}
+		}
+	})
 	t.Run("MiMo preserves the exact archived model and existing DeepSeek turns", func(t *testing.T) {
 		thread, err := pg.CreateConversation("auto", "mixed Studio models", nil)
 		if err != nil {

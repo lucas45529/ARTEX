@@ -40,7 +40,7 @@ func runStudioText(t *testing.T, s *Server, body string, lookup func(int64) (*db
 }
 
 func TestStudioTextHTTPWire(t *testing.T) {
-	for _, model := range []string{"deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m"} {
+	for _, model := range []string{"deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m", "mimo-studio", "mimo-studio-1m"} {
 		t.Run(model, func(t *testing.T) {
 			var hits atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -196,8 +196,6 @@ func TestStudioTextRejectsUnsuitableProfiles(t *testing.T) {
 	}{
 		{"format", func(p *db.LLMProfile) { p.Format = "openai-responses" }},
 		{"similar model", func(p *db.LLMProfile) { p.Model = "deepseek-studio-custom" }},
-		{"MiMo model", func(p *db.LLMProfile) { p.Model = "mimo-studio" }},
-		{"MiMo 1M model", func(p *db.LLMProfile) { p.Model = "mimo-studio-1m" }},
 		{"MiMo custom model", func(p *db.LLMProfile) { p.Model = "mimo-studio-custom" }},
 		{"missing key", func(p *db.LLMProfile) { p.APIKey = " " }},
 		{"inherited key belongs to another provider", func(p *db.LLMProfile) { p.APIKey = "other-provider-fixture" }},
@@ -393,6 +391,34 @@ func TestStudioTextProfilesRequireSession(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 		if rec.Code != tc.status {
 			t.Fatal(rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestStudioTextMiMoProfilesAndTitleScope(t *testing.T) {
+	s := &Server{allowLoopbackModels: true}
+	base := s.studioTextBase("http://127.0.0.1:1234/v1")
+	for _, model := range []string{"mimo-studio", "mimo-studio-1m"} {
+		p := studioTextFixture(base)
+		p.Model = model
+		options, err := s.studioTextProfileList(studioTextFixturePin(base), []*db.LLMProfile{p}, func(int64) (*db.LLMProfile, error) { return p, nil })
+		if err != nil || len(options) != 1 || options[0].Model != model {
+			t.Fatalf("manual profile %s: options=%+v err=%v", model, options, err)
+		}
+		for _, key := range []string{"auto", "reporter", "mainagent", "custom"} {
+			if got := studioTextDefersTitle(model, key); got != (key == "auto") {
+				t.Errorf("title deferral %s/%s=%v", key, model, got)
+			}
+		}
+	}
+	for _, model := range []string{"deepseek-studio", "deepseek-studio-1m"} {
+		if !studioTextDefersTitle(model, "mainagent") {
+			t.Errorf("changed existing DeepSeek title policy: %s", model)
+		}
+	}
+	for _, model := range []string{"mimo-studio-custom", "MIMO-STUDIO", "other-provider"} {
+		if studioTextModel(model) || studioTextDefersTitle(model, "auto") {
+			t.Errorf("accepted unknown model: %s", model)
 		}
 	}
 }

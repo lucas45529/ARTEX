@@ -45,11 +45,18 @@ type studioTextInput struct {
 
 func studioTextModel(model string) bool {
 	switch model {
-	case "deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m":
+	case "deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m", "mimo-studio", "mimo-studio-1m":
 		return true
 	default:
 		return false
 	}
+}
+
+func studioTextDefersTitle(model, agentKey string) bool {
+	if model == "mimo-studio" || model == "mimo-studio-1m" {
+		return agentKey == "auto"
+	}
+	return studioTextModel(model)
 }
 
 type studioTextPin struct {

@@ -112,7 +112,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		}
 		// Studio names an empty shell atomically with its first saved exchange.
 		// All manually assigned titles are nonempty.
-		deferTitle = studioTextModel(cfg.Model)
+		deferTitle = studioTextDefersTitle(cfg.Model, req.AgentKey)
 	}
 	title := strings.TrimSpace(req.Title)
 	if title == "" && !deferTitle {

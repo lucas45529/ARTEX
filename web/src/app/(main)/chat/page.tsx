@@ -24,7 +24,7 @@ import { toast } from "sonner";
 import { InlineStudioChat } from "@/components/inline-studio-chat";
 import { ArchivedStudioTurns, SavedStudioChat, type Drafts } from "@/components/saved-studio-chat";
 import { studioChatRole, studioContext, type StudioChatRole, type StudioProfile } from "@/lib/studio-text";
-import { chatProfileRoute, miMoStudioModel, studioSelectionKey } from "@/lib/studio-text";
+import { chatProfileRoute, conversationProfileSelection, miMoStudioModel, studioSelectionKey } from "@/lib/studio-text";
 import { Composer } from "@/components/chat-composer";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -357,12 +357,14 @@ function DraftChat({
 
   function chooseAgent(key: string) {
     const next = chatProfileRoute(profiles, llmProfileId, agents.find((item) => item.key === key));
-    if (route.mode === "studio") {
+    if (route.mode === "studio" && !miMoStudioModel(route.profile.model)) {
       if (!studioChatRole(key)) return;
       // Changing editors must preserve an inherited Studio model as well as an explicit one.
       if (next.mode !== "studio" || next.profile.id !== route.profile.id) setLlmProfileId(Number(route.profile.id));
     } else if (next.mode === "studio" && studioDraft === null) {
       setStudioDraft(input);
+    } else if (route.mode === "studio" && next.mode === "agent" && studioDraft !== null) {
+      setInput(studioDraft);
     }
     setAgentKey(key);
   }
@@ -375,11 +377,11 @@ function DraftChat({
       <SelectContent>
         <SelectGroup>
           {agents.map((a) => (
-            <SelectItem key={a.key} value={a.key} disabled={route.mode === "studio" && !studioChatRole(a.key)}>
+            <SelectItem key={a.key} value={a.key} disabled={route.mode === "studio" && !miMoStudioModel(route.profile.model) && !studioChatRole(a.key)}>
               <span className="flex items-center gap-2">
                 <Bot className="size-3.5" />
                 {a.name}
-                {route.mode === "studio" && !studioChatRole(a.key) &&
+                {route.mode === "studio" && !miMoStudioModel(route.profile.model) && !studioChatRole(a.key) &&
                   <span className="text-xs text-muted-foreground">{t("Unavailable for this model")}</span>}
                 {!a.builtin && (
                   <Badge variant="outline" className="px-1 py-0 text-[9px]">
@@ -837,12 +839,11 @@ function SelectedChat({ retryProfiles, studioDrafts, agentDrafts, profileVersion
   });
   const [saving, setSaving] = React.useState(false);
   const agent = agents.find((item) => item.key === conv.agent_key);
-  const selected = override ?? conv.llm_profile_id ?? null;
+  const selected = conversationProfileSelection(profiles, conv.llm_profile_id, override, conv.agent_key);
   const resolved = chatProfileRoute(profiles, selected, agent);
   const rememberedProfile = override === null ? undefined : profiles.find((p) => Number(p.id) === override);
   // A remembered human-only selection must never become an agent if the saved ID is reassigned.
-  // MiMo selections are the exception: their former text chats now use the regular agent runner.
-  const route = override !== null && resolved.mode !== "studio" && !miMoStudioModel(rememberedProfile?.model ?? "")
+  const route = selected === override && override !== null && resolved.mode !== "studio" && !miMoStudioModel(rememberedProfile?.model ?? "")
     ? { mode: "unavailable" } as const
     : resolved;
   async function changeProfile(id: number | null, draft = "") {

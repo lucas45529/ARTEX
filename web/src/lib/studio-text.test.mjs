@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { archiveContainsPair, chatProfileRoute, preferredStudioProfile, studioContext, studioProfiles, studioRequest, studioTimeline } from "./studio-text.ts";
+import { archiveContainsPair, chatProfileRoute, conversationProfileSelection, preferredStudioProfile, studioContext, studioProfiles, studioRequest, studioTimeline } from "./studio-text.ts";
 
 test("inline chat gates missing profiles and separates pinned, explicitly selected and default Studio", () => {
   const general = { id: "11", model: "example", is_default: false };
@@ -151,12 +151,46 @@ test("the reporter selection adds only its text role and counts the role in the 
   assert.throws(() => studioContext(7, "deepseek-studio", [], text, "reporter"), /16 MiB/);
 });
 
-test("MiMo Studio uses normal agents instead of the manual text chat", () => {
-  const profiles = ["mimo-studio", "mimo-studio-1m", "MIMO-STUDIO-experimental", "mimo-studioish"].map((model, index) => ({
-    id: String(index + 1), model, format: "openai", is_default: false,
-  }));
-  assert.deepEqual(studioProfiles(profiles), []);
-  for (const profile of profiles) {
-    assert.deepEqual(chatProfileRoute(profiles, Number(profile.id), {}), { mode: "agent" });
+test("only exact MiMo IDs route Auto selected, inherited and default profiles to manual text", () => {
+  const general = { id: "9", model: "other-provider", is_default: false };
+  for (const model of ["mimo-studio", "mimo-studio-1m"]) {
+    const mimo = { id: "1", model, format: "openai", is_default: true };
+    const profiles = [mimo, general];
+    assert.deepEqual(studioProfiles(profiles), [mimo]);
+    for (const [selected, agent] of [
+      [1, { key: "auto" }], [null, { key: "auto" }],
+      [null, { key: "auto", llm_profile_id: 1 }],
+      [9, { key: "auto", llm_profile_id: 1 }],
+      [1, { key: "auto", llm_profile_id: 9 }],
+    ]) assert.deepEqual(chatProfileRoute(profiles, selected, agent), { mode: "studio", profile: mimo });
+    for (const key of ["reporter", "mainagent", "custom-role"]) {
+      assert.deepEqual(chatProfileRoute(profiles, 1, { key }), { mode: "agent" });
+      assert.deepEqual(chatProfileRoute(profiles, null, { key, llm_profile_id: 1 }), { mode: "agent" });
+    }
+    assert.deepEqual(chatProfileRoute(profiles, 1, undefined), { mode: "unavailable" });
+    assert.deepEqual(chatProfileRoute(profiles, null, { key: "auto", llm_profile_id: 9 }), { mode: "agent" });
+    assert.deepEqual(chatProfileRoute(profiles, 9, { key: "auto" }), { mode: "agent" });
+    assert.deepEqual(chatProfileRoute(profiles, 99, { key: "auto" }), { mode: "unavailable" });
+    assert.deepEqual(studioRequest(1, model, [], "test"), {
+      profile_id: 1, expected_model: model, messages: [{ role: "user", text: "test" }],
+    });
   }
+  for (const model of ["MIMO-STUDIO", "mimo-studio-custom", "mimo-studioish", "other-provider"]) {
+    const profile = { id: "1", model, format: "openai", is_default: true };
+    assert.deepEqual(studioProfiles([profile]), []);
+    assert.deepEqual(chatProfileRoute([profile], 1, { key: "auto" }), { mode: "agent" });
+  }
+});
+
+
+test("loading an existing Auto MiMo chat preserves its persisted ID without changing other selections", () => {
+ const profiles = ["mimo-studio", "mimo-studio-1m", "regular", "deepseek-studio"].map((model, i) => ({ id: String(i + 1), model, is_default: false }));
+ for (const current of [1, 2]) {
+  assert.equal(conversationProfileSelection(profiles, current, 4, "auto"), current);
+  assert.equal(conversationProfileSelection(profiles, current, null, "auto"), current);
+  assert.equal(conversationProfileSelection(profiles, current, 4, "reporter"), 4);
+ }
+ assert.equal(conversationProfileSelection(profiles, 3, 4, "auto"), 4);
+ assert.equal(conversationProfileSelection(profiles, null, 1, "auto"), 1);
+ assert.equal(conversationProfileSelection(profiles, undefined, null, "auto"), null);
 });
