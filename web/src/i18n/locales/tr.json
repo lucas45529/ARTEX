@@ -1,4 +1,7 @@
 {
+  "Drafts factual reports from the text you provide.": "Sağladığınız metinden olgusal rapor taslakları hazırlar.",
+  "This agent is unavailable for this model.": "Bu ajan bu model için kullanılamaz.",
+  "Unavailable for this model": "Bu model için kullanılamaz",
   "Type a message, @ to reference records, Ctrl+Enter to send": "Bir mesaj yazın, @ ile kayıtlara başvurun, göndermek için Ctrl+Enter tuşlarına basın",
   "Choose the conversation group.": "Sohbet grubunu seçin.",
   "Text replies from the selected model.": "Seçili model metin yanıtları verir.",

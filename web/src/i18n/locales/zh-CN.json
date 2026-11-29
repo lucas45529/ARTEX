@@ -1,4 +1,7 @@
 {
+  "Drafts factual reports from the text you provide.": "根据你提供的文本起草事实报告。",
+  "This agent is unavailable for this model.": "此模型不支持该智能体。",
+  "Unavailable for this model": "此模型不支持",
   "Type a message, @ to reference records, Ctrl+Enter to send": "输入消息，@ 可引用记录，按 Ctrl+Enter 发送",
   "Choose the conversation group.": "选择会话分组。",
   "Text replies from the selected model.": "由所选模型提供文本回复。",

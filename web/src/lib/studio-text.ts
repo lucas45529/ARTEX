@@ -1,6 +1,12 @@
 export type StudioProfile = { id: string; name: string; model: string; format: "openai" };
 
 export type StudioMessage = { role: "user" | "assistant"; text: string };
+export type StudioChatRole = "auto" | "reporter";
+export type StudioTextRequest = { profile_id: number; expected_model?: string; text_role?: "reporter"; messages: StudioMessage[] };
+
+export function studioChatRole(agentKey: string): StudioChatRole | null {
+  return agentKey === "auto" || agentKey === "reporter" ? agentKey : null;
+}
 export type StudioTurn = StudioMessage & { id: number; model?: string; created_at?: string };
 export type StudioArchivePair = {
   request_id: string;
@@ -92,10 +98,10 @@ function fitsStudioMessage(text: string) {
   return text.length <= studioMessageBytes && studioEncoder.encode(text).byteLength <= studioMessageBytes;
 }
 
-export function studioContext(profileId: number, expectedModel: string, previous: StudioMessage[], draft: string) {
+export function studioContext(profileId: number, expectedModel: string, previous: StudioMessage[], draft: string, role: StudioChatRole = "auto") {
   if (!fitsStudioMessage(draft)) throw new RangeError("Your message exceeds the 8 MiB limit.");
   const latest: StudioMessage = { role: "user", text: draft };
-  const request = { profile_id: profileId, expected_model: expectedModel, messages: [latest] };
+  const request = { profile_id: profileId, expected_model: expectedModel, ...(role === "reporter" ? { text_role: role } : {}), messages: [latest] };
   let bytes = studioEncoder.encode(JSON.stringify(request)).byteLength;
   if (bytes > studioRequestBytes) throw new RangeError("Your encoded message exceeds the 16 MiB request limit.");
 

@@ -137,3 +137,16 @@ test("Studio drops a whole oversized pair and every older pair, keeps subsequent
   assert.equal(studioContext(1, "s", withQuestion(room), "now").omitted, 0);
   assert.equal(studioContext(1, "s", withQuestion(room + 1), "now").omitted, 2);
 });
+test("the reporter selection adds only its text role and counts the role in the request limit", () => {
+  const previous = [{ role: "user", text: "Notes" }, { role: "assistant", text: "Draft" }];
+  const manual = studioContext(7, "deepseek-studio", previous, "Revise").request;
+  assert.deepEqual(studioContext(7, "deepseek-studio", previous, "Revise", "reporter").request, {
+    ...manual, text_role: "reporter",
+  });
+  assert.equal("text_role" in manual, false);
+  const mb = 1024 * 1024;
+  const prefix = JSON.stringify(studioContext(7, "deepseek-studio", [], "").request).length;
+  const text = '"'.repeat(Math.floor((16 * mb - prefix) / 2));
+  assert.doesNotThrow(() => studioContext(7, "deepseek-studio", [], text));
+  assert.throws(() => studioContext(7, "deepseek-studio", [], text, "reporter"), /16 MiB/);
+});

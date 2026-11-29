@@ -1,4 +1,7 @@
 {
+  "Drafts factual reports from the text you provide.": "Soạn bản nháp báo cáo dựa trên các thông tin trong văn bản bạn cung cấp.",
+  "This agent is unavailable for this model.": "Tác nhân này không khả dụng với mô hình này.",
+  "Unavailable for this model": "Không khả dụng với mô hình này",
   "Type a message, @ to reference records, Ctrl+Enter to send": "Gõ tin nhắn, @ để tham chiếu bản ghi, Ctrl+Enter để gửi",
   "Choose the conversation group.": "Chọn nhóm hội thoại.",
   "Text replies from the selected model.": "Mô hình đã chọn trả lời bằng văn bản.",
