@@ -1212,7 +1212,7 @@ export const api = {
     }),
   studioTextProfiles: (signal: AbortSignal) =>
     http<{ profiles: StudioProfile[] }>("/studio-text/profiles", { signal }).then((r) => arr(r.profiles)),
-  studioText: (request: { profile_id: number; messages: StudioMessage[] }, signal: AbortSignal) =>
+  studioText: (request: { profile_id: number; expected_model?: string; messages: StudioMessage[] }, signal: AbortSignal) =>
     http<{ text: string; model: string; profile_id: number }>("/studio-text", {
       method: "POST",
       body: JSON.stringify(request),

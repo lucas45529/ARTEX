@@ -438,7 +438,12 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	// conversation's chosen profile before falling back to the global config, so a
 	// conversation that picked a valid LLM is not rejected just because no global
 	// config is active.
-	if s.resolveChatAgent(c) == nil {
+	ca, err := s.normalConversationAgent(c)
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	if ca == nil {
 		writeErr(w, 503, s.chatUnavailableReason())
 		return
 	}
@@ -567,7 +572,12 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		return
 	}
 	// precedence: the conversation agent's own binding → this conversation's pin → global.
-	ca := s.resolveChatAgent(c)
+	ca, resolveErr := s.normalConversationAgent(c)
+	if resolveErr != nil {
+		finishReason = resolveErr.Error()
+		_, _ = s.m.pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true, Summary: finishReason, Detail: finishReason})
+		return
+	}
 	if ca == nil {
 		finishReason = s.chatUnavailableReason()
 		return

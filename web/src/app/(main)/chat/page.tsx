@@ -26,6 +26,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { StudioTextChat, type StudioTranscript } from "@/components/studio-text-chat";
+import { chatProfileRoute, studioSelectionKey } from "@/lib/studio-text";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -353,6 +355,28 @@ function LLMProfileRow({
   );
 }
 
+type AgentComposerState = { input: string; attachments: ChatAttachment[] };
+
+type TextRoute = ReturnType<typeof chatProfileRoute<LLMProfile>>;
+
+function ProfileTextPane({ route, footer, initial, onEdit, retry }: {
+  route: TextRoute;
+  footer: React.ReactNode;
+  initial?: StudioTranscript;
+  onEdit?: (state: StudioTranscript) => void;
+  retry: () => void;
+}) {
+  return <>
+    {route.mode === "studio"
+      ? <StudioTextChat key={route.profile.id} selected={route.profile} initial={initial} onEdit={onEdit} />
+      : <div className="flex flex-1 items-center justify-center gap-3">
+          <p role="status">{t("No matching LLM profiles")}</p>
+          <Button size="sm" variant="outline" onClick={retry}>{t("Retry")}</Button>
+        </div>}
+    {footer}
+  </>;
+}
+
 // DraftChat is the default right-pane view: a fresh chat (agent picker in the
 // header, centered empty state, composer) with NO conversation created yet. The
 // conversation is created lazily on the first send (ChatGPT-style), then the
@@ -360,12 +384,14 @@ function LLMProfileRow({
 function DraftChat({
   agents,
   profiles,
+  retryProfiles,
   defaultAgentKey = null,
   onStarted,
 }: {
   agents: Agent[];
   profiles: LLMProfile[];
   defaultAgentKey?: string | null;
+  retryProfiles: () => void;
   onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
 }) {
   const [agentKey, setAgentKey] = React.useState(() => resolveDraftAgentKey("", agents, defaultAgentKey, true));
@@ -384,6 +410,18 @@ function DraftChat({
   }, [agents, defaultAgentKey]);
 
   const agent = agents.find((a) => a.key === agentKey);
+  const route = chatProfileRoute(profiles, llmProfileId, agent);
+  const textMemory = React.useRef(new Map<string, StudioTranscript>());
+  function selectProfile(id: number | null) {
+    const next = chatProfileRoute(profiles, id, agent);
+    if (route.mode === "agent" && next.mode === "studio" && input && !textMemory.current.has(next.profile.id)) {
+      textMemory.current.set(next.profile.id, { turns: [], draft: input });
+      setInput("");
+    }
+    setLlmProfileId(id);
+  }
+  const footer = <LLMProfileRow profiles={profiles} selected={llmProfileId} onChange={selectProfile} disabled={sending || uploading} />;
+
 
   async function send() {
     const msg = input.trim();
@@ -442,6 +480,15 @@ function DraftChat({
     </Select>
   );
 
+  if (route.mode !== "agent") {
+    const key = route.mode === "studio" ? route.profile.id : "";
+    const textFooter = <div className="flex flex-wrap items-center gap-2 p-2">
+      {route.mode === "unavailable" && agentPicker}
+      {footer}
+    </div>;
+    return <ProfileTextPane route={route} footer={textFooter} initial={textMemory.current.get(key)}
+      onEdit={(value) => textMemory.current.set(key, value)} retry={retryProfiles} />;
+  }
   return (
     <>
       <div className="flex items-center justify-end border-b px-4 py-2.5">
@@ -468,12 +515,7 @@ function DraftChat({
         onPickFiles={pickFiles}
         uploading={uploading}
       />
-      <LLMProfileRow
-        profiles={profiles}
-        selected={llmProfileId}
-        onChange={setLlmProfileId}
-        disabled={sending || uploading}
-      />
+      {footer}
     </>
   );
 }
@@ -487,7 +529,9 @@ function ChatView({
   profiles,
   initial,
   onTitleMaybeChanged,
-  onConvUpdated,
+  onProfileChange,
+  onDraftChange,
+  profileChanging,
 }: {
   conv: Conversation;
   agents: Agent[];
@@ -496,7 +540,9 @@ function ChatView({
   // created this conversation via the paperclip (consumed once, on mount).
   initial?: { input?: string; attachments?: ChatAttachment[] };
   onTitleMaybeChanged: () => void;
-  onConvUpdated: () => void;
+  onProfileChange: (id: number | null, draft: string) => void;
+  onDraftChange: (draft: AgentComposerState) => void;
+  profileChanging: boolean;
 }) {
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
   const [messages, setMessages] = React.useState<Activity[]>([]);
@@ -507,6 +553,9 @@ function ChatView({
   // Upload method 1: already-uploaded attachments (stored under sessions/conv-<id>/uploads/) are sent with the next message.
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
   const [uploading, setUploading] = React.useState(false);
+  React.useLayoutEffect(() => {
+    onDraftChange({ input, attachments });
+  }, [input, attachments, onDraftChange]);
   const cursorRef = React.useRef(0); // newest loaded id — incremental-tail anchor
   const earliestRef = React.useRef(0); // earliest loaded id — reverse-pagination anchor
   const hasMoreRef = React.useRef(false); // older history remains above the loaded window
@@ -516,15 +565,6 @@ function ChatView({
   const agent = agents.find((a) => a.key === conv.agent_key);
   const currentProfileId = conv.llm_profile_id ?? null;
   const side = useSideQuestions(`/api/conversations/${conv.id}`);
-
-  async function changeProfile(id: number | null) {
-    try {
-      await api.updateConversationProfile(conv.id, id);
-      onConvUpdated();
-    } catch (e) {
-      toast.error(t("Failed to switch LLM: {error}", { error: (e as Error).message }));
-    }
-  }
 
   // conversation-scoped detail fetcher for the reused Transcript renderer.
   const fetchDetail = React.useCallback((seq: number) => api.conversationMsgDetail(conv.id, seq), [conv.id]);
@@ -714,7 +754,7 @@ function ChatView({
   // pickFiles uploads into this conversation's session dir (sessions/conv-<id>/
   // uploads/) and queues the returned metadata to send with the next message.
   async function pickFiles(files: File[]) {
-    if (files.length === 0) return;
+    if (profileChanging || files.length === 0) return;
     setUploading(true);
     try {
       const r = await api.chatUpload("session", `conv-${conv.id}`, files);
@@ -728,6 +768,7 @@ function ChatView({
 
   async function send() {
     const msg = input.trim();
+    if (profileChanging) return;
     const atts = attachments;
     if (side.handleCommand(msg, () => setInput(""))) return;
     if ((!msg && atts.length === 0) || sending || running) return;
@@ -823,7 +864,7 @@ function ChatView({
         value={input}
         onChange={setInput}
         onSend={send}
-        disabled={running || sending}
+        disabled={running || sending || profileChanging}
         allowBtw
         placeholder={
           running
@@ -841,12 +882,74 @@ function ChatView({
       <LLMProfileRow
         profiles={profiles}
         selected={currentProfileId}
-        onChange={changeProfile}
-        disabled={running || sending}
+        onChange={(id) => onProfileChange(id, input)}
+        disabled={running || sending || uploading || profileChanging}
         rightSlot={<TodoPopover seq={latestTodoSeq} fetchDetail={fetchDetail} />}
       />
     </SideQuestionWorkspace>
   );
+}
+
+function SelectedChat({ retryProfiles, textMemory, agentDrafts, profileVersions, onProfileSaved, ...props }:
+  Omit<React.ComponentProps<typeof ChatView>, "onProfileChange" | "onDraftChange" | "profileChanging"> & {
+    retryProfiles: () => void;
+    textMemory: Map<string, StudioTranscript>;
+    agentDrafts: Map<number, AgentComposerState>;
+    profileVersions: Map<number, number>;
+    onProfileSaved: (conversationId: number, id: number | null) => void;
+  }) {
+  const { conv, profiles, agents } = props;
+  const rememberDraft = React.useCallback((draft: AgentComposerState) => {
+    agentDrafts.set(conv.id, draft);
+  }, [agentDrafts, conv.id]);
+  const [override, setOverride] = React.useState<number | null>(() => {
+    try {
+      const id = Number(sessionStorage.getItem(studioSelectionKey(conv.id)));
+      return Number.isSafeInteger(id) && id > 0 ? id : null;
+    } catch { return null; }
+  });
+  const [saving, setSaving] = React.useState(false);
+  const agent = agents.find((item) => item.key === conv.agent_key);
+  const selected = override ?? conv.llm_profile_id ?? null;
+  const resolved = chatProfileRoute(profiles, selected, agent);
+  // A remembered human-only selection must never become an agent if the saved ID is reassigned.
+  const route = override !== null && resolved.mode !== "studio" ? { mode: "unavailable" } as const : resolved;
+  async function changeProfile(id: number | null, draft = "") {
+    const next = chatProfileRoute(profiles, id, agent);
+    if (next.mode === "unavailable" || saving) return;
+    const version = (profileVersions.get(conv.id) ?? 0) + 1;
+    profileVersions.set(conv.id, version);
+    if (next.mode === "studio") {
+      const studioId = Number(next.profile.id);
+      const key = `${conv.id}/${studioId}`;
+      if (draft && !textMemory.has(key)) textMemory.set(key, { turns: [], draft });
+      try { sessionStorage.setItem(studioSelectionKey(conv.id), String(studioId)); } catch { /* memory-only */ }
+      setOverride(studioId);
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.updateConversationProfile(conv.id, id);
+      if (profileVersions.get(conv.id) !== version) return;
+      onProfileSaved(conv.id, id);
+      try { sessionStorage.removeItem(studioSelectionKey(conv.id)); } catch { /* memory-only */ }
+      setOverride(null);
+    } catch (e) {
+      toast.error(t("Failed to switch LLM: {error}", { error: (e as Error).message }));
+    } finally {
+      setSaving(false);
+    }
+  }
+  if (route.mode !== "agent") {
+    if (saving) return <p role="status" className="p-4">{t("Loading…")}</p>;
+    const key = route.mode === "studio" ? `${conv.id}/${route.profile.id}` : "";
+    return <ProfileTextPane route={route} initial={textMemory.get(key)} onEdit={(value) => textMemory.set(key, value)}
+      retry={retryProfiles} footer={<LLMProfileRow profiles={profiles} selected={selected} onChange={(id) => { void changeProfile(id); }} />} />;
+  }
+  return <div className="contents" inert={saving}>
+    <ChatView {...props} initial={agentDrafts.get(conv.id) ?? props.initial} onDraftChange={rememberDraft}
+      profileChanging={saving} onProfileChange={(id, draft) => { void changeProfile(id, draft); }} />
+  </div>;
 }
 
 // ConversationItem is one row in the left rail: title, agent subtitle, inline
@@ -1060,6 +1163,19 @@ function AgentGroupHeader({
 export default function ChatPage() {
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profileStatus, setProfileStatus] = React.useState<"loading" | "error" | "ready">("loading");
+  const [draftGeneration, setDraftGeneration] = React.useState(0);
+  const textMemory = React.useRef(new Map<string, StudioTranscript>());
+  const agentDrafts = React.useRef(new Map<number, AgentComposerState>());
+  const profileVersions = React.useRef(new Map<number, number>());
+  const reloadProfiles = React.useCallback(() => {
+    setProfileStatus("loading");
+    void api.agents().then(setAgents).catch(() => { /* Unresolved agent bindings remain disabled. */ });
+    void api.llmProfiles().then((items) => {
+      setProfiles(items);
+      setProfileStatus("ready");
+    }).catch(() => setProfileStatus("error"));
+  }, []);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
   const [agentFilter, setAgentFilter] = React.useState<string | null>(null);
   const [conversationID] = useQueryState("c", "");
@@ -1108,19 +1224,8 @@ export default function ChatPage() {
     }
   }, []);
   React.useEffect(() => {
-    api
-      .agents()
-      .then(setAgents)
-      .catch(() => {
-        /* Agent metadata is optional for rendering an existing conversation. */
-      });
-    api
-      .llmProfiles()
-      .then(setProfiles)
-      .catch(() => {
-        /* The conversation remains usable without profile labels. */
-      });
-  }, []);
+    reloadProfiles();
+  }, [reloadProfiles]);
 
   // One list poll supplies runtime state for all sidebar rows, including the
   // unselected ones. Await completion so slow requests do not overlap.
@@ -1371,7 +1476,7 @@ export default function ChatPage() {
         {/* left: conversation list */}
         <div className="bg-card flex flex-col overflow-hidden rounded-lg border">
           <div className="flex flex-col gap-2 border-b p-2">
-            <Button size="sm" className="w-full" onClick={() => selectConversation(null)}>
+            <Button size="sm" className="w-full" onClick={() => { setDraftGeneration((current) => current + 1); selectConversation(null); }}>
               <PlusIcon /> {t("New conversation")}
             </Button>
             <Select
@@ -1524,22 +1629,37 @@ export default function ChatPage() {
 
         {/* right: chat view */}
         <div className="bg-card flex min-w-0 flex-col overflow-hidden rounded-lg border">
-          {selected ? (
-            <ChatView
+          {profileStatus !== "ready" ? (
+            <div className="flex items-center gap-3 p-4">
+              <p role="status">{profileStatus === "loading" ? t("Loading…") : t("No matching LLM profiles")}</p>
+              {profileStatus === "error" && <Button variant="outline" size="sm" onClick={reloadProfiles}>{t("Retry")}</Button>}
+            </div>
+          ) : selected ? (
+            <SelectedChat
               key={selected.id}
               conv={selected}
               agents={agents}
               profiles={profiles}
               initial={pendingByConv[selected.id]}
               onTitleMaybeChanged={reloadConvs}
-              onConvUpdated={reloadConvs}
+              textMemory={textMemory.current}
+              agentDrafts={agentDrafts.current}
+              profileVersions={profileVersions.current}
+              retryProfiles={reloadProfiles}
+              onProfileSaved={(conversationId, id) => {
+                conversationListSeq.current++;
+                setConvs((items) => items.map((item) => item.id === conversationId ? { ...item, llm_profile_id: id ?? undefined } : item));
+                void reloadConvs();
+              }}
             />
-          ) : sourceRequested ? (
+          ) : sourceRequested || (selectedId !== null && !convsLoaded) ? (
             <div role="status" className="p-6 text-sm text-muted-foreground">
               {convsLoaded ? t("The conversation has been deleted") : t("Loading the conversation…")}
             </div>
           ) : (
             <DraftChat
+              key={draftGeneration}
+              retryProfiles={reloadProfiles}
               agents={chatAgents}
               profiles={profiles}
               defaultAgentKey={agentFilter}
