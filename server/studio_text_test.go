@@ -40,7 +40,7 @@ func runStudioText(t *testing.T, s *Server, body string, lookup func(int64) (*db
 }
 
 func TestStudioTextHTTPWire(t *testing.T) {
-	for _, model := range []string{"deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m", "mimo-studio", "mimo-studio-1m"} {
+	for _, model := range []string{"deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m"} {
 		t.Run(model, func(t *testing.T) {
 			var hits atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -133,7 +133,7 @@ func TestStudioTextRouteValidation(t *testing.T) {
 }
 
 func TestStudioTextReporterWire(t *testing.T) {
-	for _, model := range []string{"deepseek-studio", "mimo-studio", "mimo-studio-1m"} {
+	for _, model := range []string{"deepseek-studio"} {
 		t.Run(model, func(t *testing.T) {
 			var hits atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -196,6 +196,9 @@ func TestStudioTextRejectsUnsuitableProfiles(t *testing.T) {
 	}{
 		{"format", func(p *db.LLMProfile) { p.Format = "openai-responses" }},
 		{"similar model", func(p *db.LLMProfile) { p.Model = "deepseek-studio-custom" }},
+		{"MiMo model", func(p *db.LLMProfile) { p.Model = "mimo-studio" }},
+		{"MiMo 1M model", func(p *db.LLMProfile) { p.Model = "mimo-studio-1m" }},
+		{"MiMo custom model", func(p *db.LLMProfile) { p.Model = "mimo-studio-custom" }},
 		{"missing key", func(p *db.LLMProfile) { p.APIKey = " " }},
 		{"inherited key belongs to another provider", func(p *db.LLMProfile) { p.APIKey = "other-provider-fixture" }},
 		{"missing endpoint", func(p *db.LLMProfile) { p.BaseURL = " " }},

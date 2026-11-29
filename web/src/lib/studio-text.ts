@@ -54,14 +54,22 @@ export function archiveContainsPair(turns: StudioTurn[], pair: StudioArchivePair
     assistant?.role === "assistant" && assistant.text === pair.assistant_text && assistant.model === pair.model;
 }
 
-const studioModels = new Set(["deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m", "mimo-studio", "mimo-studio-1m"]);
+const studioModels = new Set(["deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m"]);
+
+export function miMoStudioModel(model: string) {
+  return /^mimo-studio(?:-|$)/i.test(model.trim());
+}
+
+function studioTextModel(model: string) {
+  return /^deepseek-studio(?:-|$)/i.test(model.trim());
+}
 
 type ChatProfile = { id: string; model: string; is_default: boolean };
 
 export function chatProfileRoute<T extends ChatProfile>(
   profiles: T[], selected: number | null, agent: { llm_profile_id?: number | null } | undefined,
 ) {
-  const isStudio = (profile: T) => /^(?:deepseek|mimo)-studio(?:-|$)/i.test(profile.model.trim());
+  const isStudio = (profile: T) => studioTextModel(profile.model);
   const find = (id: number) => profiles.find((item) => Number(item.id) === id);
   const explicit = selected === null ? undefined : find(selected);
   if (explicit && isStudio(explicit)) return { mode: "studio", profile: explicit } as const;

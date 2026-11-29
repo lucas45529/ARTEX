@@ -14,11 +14,11 @@ import (
 
 var errStudioConversation = errors.New("This Studio model is available only in Studio Text. Select it there to send the message.")
 
-// An unrecognized model in either reserved family must not fall through to an agent.
+// DeepSeek Studio stays on the text-only transport because its endpoint rejects
+// tool declarations. MiMo Studio uses normal agent conversations without this guard.
 func studioConversationModel(model string) bool {
 	name := strings.ToLower(strings.TrimSpace(model))
-	return name == "deepseek-studio" || strings.HasPrefix(name, "deepseek-studio-") ||
-		name == "mimo-studio" || strings.HasPrefix(name, "mimo-studio-")
+	return name == "deepseek-studio" || strings.HasPrefix(name, "deepseek-studio-")
 }
 
 // Use the actual runner for both admission and execution, including the
@@ -31,8 +31,8 @@ func (s *Server) normalConversationAgent(c *db.Conversation) (*agent.ChatAgent, 
 	return ca, nil
 }
 
-// A pool may choose a different concrete provider after admission. Only these
-// reserved Studio families reject conversation runs before invoking their transport.
+// A pool may choose a different concrete provider after admission. Only DeepSeek
+// Studio rejects conversation runs before invoking their transport.
 func restrictStudioConversationProvider(model string, p llm.Provider) llm.Provider {
 	if studioConversationModel(model) {
 		return studioConversationProvider{p}

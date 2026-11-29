@@ -24,7 +24,7 @@ import { toast } from "sonner";
 import { InlineStudioChat } from "@/components/inline-studio-chat";
 import { ArchivedStudioTurns, SavedStudioChat, type Drafts } from "@/components/saved-studio-chat";
 import { studioChatRole, studioContext, type StudioChatRole, type StudioProfile } from "@/lib/studio-text";
-import { chatProfileRoute, studioSelectionKey } from "@/lib/studio-text";
+import { chatProfileRoute, miMoStudioModel, studioSelectionKey } from "@/lib/studio-text";
 import { Composer } from "@/components/chat-composer";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -839,8 +839,12 @@ function SelectedChat({ retryProfiles, studioDrafts, agentDrafts, profileVersion
   const agent = agents.find((item) => item.key === conv.agent_key);
   const selected = override ?? conv.llm_profile_id ?? null;
   const resolved = chatProfileRoute(profiles, selected, agent);
+  const rememberedProfile = override === null ? undefined : profiles.find((p) => Number(p.id) === override);
   // A remembered human-only selection must never become an agent if the saved ID is reassigned.
-  const route = override !== null && resolved.mode !== "studio" ? { mode: "unavailable" } as const : resolved;
+  // MiMo selections are the exception: their former text chats now use the regular agent runner.
+  const route = override !== null && resolved.mode !== "studio" && !miMoStudioModel(rememberedProfile?.model ?? "")
+    ? { mode: "unavailable" } as const
+    : resolved;
   async function changeProfile(id: number | null, draft = "") {
     const next = chatProfileRoute(profiles, id, agent);
     if (next.mode === "unavailable" || saving) return;
