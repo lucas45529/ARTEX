@@ -40,7 +40,7 @@ func runStudioText(t *testing.T, s *Server, body string, lookup func(int64) (*db
 }
 
 func TestStudioTextHTTPWire(t *testing.T) {
-	for _, model := range []string{"deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m"} {
+	for _, model := range []string{"deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m", "mimo-studio", "mimo-studio-1m"} {
 		t.Run(model, func(t *testing.T) {
 			var hits atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -74,7 +74,8 @@ func TestStudioTextHTTPWire(t *testing.T) {
 			if model == "deepseek-studio-1m" {
 				p.MaxTokens = 65536
 			}
-			w := runStudioText(t, &Server{allowLoopbackModels: true}, studioFixtureBody, func(id int64) (*db.LLMProfile, error) {
+			body := strings.Replace(studioFixtureBody, "{", `{"expected_model":"`+model+`",`, 1)
+			w := runStudioText(t, &Server{allowLoopbackModels: true}, body, func(id int64) (*db.LLMProfile, error) {
 				if id != p.ID {
 					t.Fatalf("wrong profile %d", id)
 				}
@@ -132,47 +133,52 @@ func TestStudioTextRouteValidation(t *testing.T) {
 }
 
 func TestStudioTextReporterWire(t *testing.T) {
-	var hits atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		var wire map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
-			t.Error(err)
-			return
-		}
-		want := map[string]any{
-			"model": "deepseek-studio", "stream": false, "max_tokens": float64(4096),
-			"messages": []any{
-				map[string]any{"role": "system", "content": "Draft a factual report from the text supplied in this conversation. Preserve the source facts, distinguish uncertainties, and use the user's requested language. Do not invent findings or claim to have verified them."},
-				map[string]any{"role": "user", "content": "Frage eins"},
-				map[string]any{"role": "assistant", "content": "Antwort eins"},
-				map[string]any{"role": "user", "content": "  Nächste Frage\n"},
-			},
-		}
-		if !reflect.DeepEqual(wire, want) {
-			t.Errorf("reporter upstream request changed: %#v", wire)
-		}
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Report draft"},"finish_reason":"stop"}]}`)
-	}))
-	defer upstream.Close()
-	p := studioTextFixture(upstream.URL)
-	t.Setenv(studioTextEndpointEnv, p.BaseURL)
-	lookup := func(int64) (*db.LLMProfile, error) { return p, nil }
-	s := &Server{allowLoopbackModels: true}
-	body := strings.Replace(studioFixtureBody, "{", `{"text_role":"reporter",`, 1)
-	w := runStudioText(t, s, body, lookup)
-	if w.Code != 200 || hits.Load() != 1 {
-		t.Fatalf("expected one text completion, status=%d hits=%d", w.Code, hits.Load())
-	}
-	for _, role := range []string{`"auto"`, `"worker"`, `"REPORTER"`, `""`, "null", "false", `{"system":"custom"}`} {
-		raw := strings.Replace(studioFixtureBody, "{", `{"text_role":`+role+",", 1)
-		rec := runStudioText(t, s, raw, func(int64) (*db.LLMProfile, error) {
-			t.Fatal("invalid role reached the profile store")
-			return nil, nil
+	for _, model := range []string{"deepseek-studio", "mimo-studio", "mimo-studio-1m"} {
+		t.Run(model, func(t *testing.T) {
+			var hits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				var wire map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+					t.Error(err)
+					return
+				}
+				want := map[string]any{
+					"model": model, "stream": false, "max_tokens": float64(4096),
+					"messages": []any{
+						map[string]any{"role": "system", "content": "Draft a factual report from the text supplied in this conversation. Preserve the source facts, distinguish uncertainties, and use the user's requested language. Do not invent findings or claim to have verified them."},
+						map[string]any{"role": "user", "content": "Frage eins"},
+						map[string]any{"role": "assistant", "content": "Antwort eins"},
+						map[string]any{"role": "user", "content": "  Nächste Frage\n"},
+					},
+				}
+				if !reflect.DeepEqual(wire, want) {
+					t.Errorf("reporter upstream request changed: %#v", wire)
+				}
+				_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Report draft"},"finish_reason":"stop"}]}`)
+			}))
+			defer upstream.Close()
+			p := studioTextFixture(upstream.URL)
+			p.Model = model
+			t.Setenv(studioTextEndpointEnv, p.BaseURL)
+			lookup := func(int64) (*db.LLMProfile, error) { return p, nil }
+			s := &Server{allowLoopbackModels: true}
+			body := strings.Replace(studioFixtureBody, "{", `{"expected_model":"`+model+`","text_role":"reporter",`, 1)
+			w := runStudioText(t, s, body, lookup)
+			if w.Code != 200 || hits.Load() != 1 {
+				t.Fatalf("expected one text completion, status=%d hits=%d", w.Code, hits.Load())
+			}
+			for _, role := range []string{`"auto"`, `"worker"`, `"REPORTER"`, `""`, "null", "false", `{"system":"custom"}`} {
+				raw := strings.Replace(studioFixtureBody, "{", `{"text_role":`+role+",", 1)
+				rec := runStudioText(t, s, raw, func(int64) (*db.LLMProfile, error) {
+					t.Fatal("invalid role reached the profile store")
+					return nil, nil
+				})
+				if rec.Code != 400 || hits.Load() != 1 {
+					t.Fatalf("unsupported role %s: status=%d hits=%d", role, rec.Code, hits.Load())
+				}
+			}
 		})
-		if rec.Code != 400 || hits.Load() != 1 {
-			t.Fatalf("unsupported role %s: status=%d hits=%d", role, rec.Code, hits.Load())
-		}
 	}
 }
 

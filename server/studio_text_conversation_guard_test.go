@@ -14,7 +14,7 @@ func TestStudioTextAgentChatRejectsResolvedStudioModel(t *testing.T) {
 	regular := agent.NewChatAgent(nil, "regular", "", nil, 0)
 	id := int64(9)
 	s := &Server{m: &Manager{}, profChatAgents: map[int64]*agent.ChatAgent{}}
-	for _, model := range []string{"deepseek-studio", "deepseek-studio-1m", "deepseek-studio-turbo"} {
+	for _, model := range []string{"deepseek-studio", "deepseek-studio-1m", "deepseek-studio-turbo", "mimo-studio", "mimo-studio-1m", " MIMO-STUDIO-custom "} {
 		studio := agent.NewChatAgent(nil, model, "", nil, 0)
 		s.chatAgent = studio
 		s.profChatAgents[id] = regular
@@ -35,7 +35,7 @@ func TestStudioTextAgentChatRejectsResolvedStudioModel(t *testing.T) {
 func TestStudioTextAgentChatRejectsStudioBeforeProviderCall(t *testing.T) {
 	// A nil inner provider would panic immediately if either call reached it.
 	ctx := intercept.WithConvID(t.Context(), 42)
-	for _, model := range []string{"deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m"} {
+	for _, model := range []string{"deepseek-studio", "deepseek-studio-turbo", "deepseek-studio-1m", "mimo-studio", "mimo-studio-1m", " MIMO-STUDIO-custom "} {
 		provider := restrictStudioConversationProvider(model, nil)
 		_, _, _, err := provider.Complete(ctx, llm.CompletionRequest{})
 		if !errors.Is(err, errStudioConversation) {
@@ -52,7 +52,7 @@ func TestStudioTextAgentChatRejectsStudioBeforeProviderCall(t *testing.T) {
 			t.Fatal(events)
 		}
 	}
-	if restrictStudioConversationProvider("regular", nil) != nil {
+	if restrictStudioConversationProvider("regular", nil) != nil || restrictStudioConversationProvider("mimo-studioish", nil) != nil {
 		t.Fatal("regular provider was changed")
 	}
 }
