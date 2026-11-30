@@ -136,6 +136,23 @@ function getToken(): string | null {
   return localStorage.getItem("artex_token");
 }
 
+// endSession drops the stored token and has the server expire the HttpOnly
+// session cookie (a script cannot touch it), then goes to the login page. The
+// page leaves only after the request settled, so the cookie is gone by then.
+// It mirrors auth.clearToken: this module is loaded on its own in tests and
+// cannot import auth.ts.
+async function endSession(): Promise<void> {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem("artex_token");
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } catch {
+    // The server is unreachable: the cookie expires on its own, and the next
+    // request with it is rejected and expires it.
+  }
+  window.location.href = "/login";
+}
+
 // ApiError is what http() throws for a non-2xx response: the message is the
 // server's {error} (or "METHOD path: status"), and status lets callers tell
 // failures apart.
@@ -160,11 +177,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (r.status === 401) {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("artex_token");
-      document.cookie = `artex_token=; path=/; max-age=0; SameSite=Lax${window.location.protocol === "https:" ? "; Secure" : ""}`;
-      window.location.href = "/login";
-    }
+    await endSession();
     throw new Error(t("Unauthorized"));
   }
   if (!r.ok) {
@@ -238,9 +251,7 @@ export function sseUrl(path: string): string {
 
 export function openSSE(path: string): SSEStream {
   return new SSEStream(sseUrl(path), getToken, () => {
-    localStorage.removeItem("artex_token");
-    document.cookie = `artex_token=; path=/; max-age=0; SameSite=Lax${window.location.protocol === "https:" ? "; Secure" : ""}`;
-    window.location.href = "/login";
+    void endSession();
   });
 }
 
@@ -986,11 +997,7 @@ export const api = {
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     });
     if (r.status === 401) {
-      if (typeof window !== "undefined") {
-        localStorage.removeItem("artex_token");
-        document.cookie = `artex_token=; path=/; max-age=0; SameSite=Lax${window.location.protocol === "https:" ? "; Secure" : ""}`;
-        window.location.href = "/login";
-      }
+      await endSession();
       throw new Error(t("Unauthorized"));
     }
     if (!r.ok) {

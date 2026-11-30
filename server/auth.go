@@ -273,16 +273,96 @@ func (s *Server) approver(r *http.Request) string {
 	return jwtSubject(tok, s.jwtKey)
 }
 
+// sessionCookieName is the cookie that carries the session token next to the
+// bearer header. The server sets it HttpOnly; a cookie that arrives without the
+// attribute (the launcher app sets its own) is accepted all the same.
+const sessionCookieName = "artex_token"
+
 // extractToken reads the JWT from Authorization: Bearer or the session cookie.
 // URLs must never carry reusable session credentials, including for SSE.
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
 	}
-	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		return c.Value
 	}
 	return ""
+}
+
+// setSessionCookie hands the session token to the browser as a cookie that
+// scripts cannot read. Cookies are shared by every port of a host, so a script
+// cookie would be readable by any page the operator opens on another local
+// port. SameSite=Strict keeps it off requests that start on another site; the
+// lifetime is the token's; Secure follows the request's transport (see isHTTPS).
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		MaxAge:   int(jwtTTL / time.Second),
+		HttpOnly: true,
+		Secure:   s.isHTTPS(r),
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// clearSessionCookie tells the browser to drop the cookie. A script cannot do
+// that to an HttpOnly cookie, so logout and a dead cookie go through here. It
+// repeats the attributes of setSessionCookie so the browser matches the cookie
+// it stored.
+func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0),
+		HttpOnly: true,
+		Secure:   s.isHTTPS(r),
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// clearRejectedCookie is called when the request's token was not a session: if
+// that token came from the cookie, the cookie is dead weight and is expired.
+// A bad bearer token leaves the cookie alone.
+func (s *Server) clearRejectedCookie(w http.ResponseWriter, r *http.Request) {
+	if cookieAuthenticated(r) {
+		s.clearSessionCookie(w, r)
+	}
+}
+
+// POST /api/auth/logout — expires the session cookie. It asks for no token: it
+// has to work when the session is already gone. Like login it refuses a request
+// from another origin, so a foreign page cannot end the operator's session.
+// The bearer token lives in the client's localStorage, which the client removes.
+func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	if refuseCrossSite(w, r) {
+		return
+	}
+	s.clearSessionCookie(w, r)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// POST /api/auth/session — sets the session cookie for the bearer token the
+// request carries. The UI keeps its token in localStorage and sends it as a
+// header, which needs no cookie; the route guard of `next dev` (web/src/proxy.ts)
+// reads the cookie. A client whose token outlived its cookie (expired, cleared,
+// withheld by SameSite=Strict on a link from another site) asks for it here.
+// Only a bearer token counts, not the cookie itself.
+func (s *Server) authSession(w http.ResponseWriter, r *http.Request) {
+	if refuseCrossSite(w, r) {
+		return
+	}
+	h := r.Header.Get("Authorization")
+	tok := strings.TrimPrefix(h, "Bearer ")
+	if !strings.HasPrefix(h, "Bearer ") || !s.sessionOK(tok) {
+		writeErr(w, 401, "token is invalid or expired")
+		return
+	}
+	s.setSessionCookie(w, r, tok)
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // cookieAuthenticated reports whether extractToken takes the session from the
@@ -292,7 +372,7 @@ func cookieAuthenticated(r *http.Request) bool {
 	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 		return false
 	}
-	c, err := r.Cookie("artex_token")
+	c, err := r.Cookie(sessionCookieName)
 	return err == nil && c.Value != ""
 }
 
@@ -410,6 +490,7 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			return
 		}
 		if !s.sessionOK(tok) {
+			s.clearRejectedCookie(w, r)
 			writeErr(w, 401, "token is invalid or expired")
 			return
 		}
@@ -593,6 +674,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "token generation failed")
 		return
 	}
+	s.setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
@@ -608,6 +690,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.sessionOK(extractToken(r)) {
+		s.clearRejectedCookie(w, r)
 		writeErr(w, 401, "Unauthorized")
 		return
 	}
@@ -746,5 +829,6 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		writeErr(w, 500, "token generation failed")
 		return
 	}
+	s.setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }

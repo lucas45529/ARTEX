@@ -45,10 +45,10 @@ export default function LoginPage() {
     // Already signed in — go straight to the main UI (static export has no middleware to do this redirect).
     const token = auth.getToken();
     if (token) {
-      // localStorage may still hold credentials while the cookie is gone. Sync first, then start a fresh request,
-      // so a server-side guard or route cache cannot bounce the redirect back to the login page still in its checking state.
-      auth.setToken(token);
-      window.location.replace("/function/tasks");
+      // localStorage may still hold credentials while the cookie is gone. Have the server set the cookie first, then
+      // start a fresh request, so a server-side guard or route cache cannot bounce the redirect back to the login
+      // page still in its checking state.
+      void auth.syncSession().then(() => window.location.replace("/function/tasks"));
       return;
     }
     api
