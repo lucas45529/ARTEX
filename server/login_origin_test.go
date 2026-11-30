@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -204,5 +205,57 @@ func TestCrossSiteChangePasswordIsRefusedBeforeTheLimiter(t *testing.T) {
 	}
 	if w := send(nil); w.Code != 503 {
 		t.Fatalf("request without browser headers: status=%d want 503 (past the refusal); body=%s", w.Code, w.Body.String())
+	}
+}
+
+// A browser that sends Origin but no fetch metadata, behind a proxy that ends TLS:
+// the request reaches the server over plain http while the page's origin is https.
+// The scheme the trusted proxy reports decides, so the operator can log in; a client
+// that is no trusted proxy cannot claim https for itself, and a foreign origin stays
+// refused whatever the proxy reports.
+func TestBrowserLoginBehindATLSProxyWithoutFetchMetadata(t *testing.T) {
+	const proxy, direct = "198.51.100.7:40000", "192.0.2.24:40000"
+	const host = "console.example.org"
+	https := func(origin string) map[string]string {
+		return map[string]string{"Origin": origin, "X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.9"}
+	}
+	newServer := func(t *testing.T) (*Server, browserLogin) {
+		s, post := newBrowserLogin(t)
+		s.trustedProxies = []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}
+		return s, post
+	}
+
+	t.Run("the console's own origin through the proxy", func(t *testing.T) {
+		s, post := newServer(t)
+		if w := post(host, proxy, "wrong-password", https("https://"+host)); w.Code != 401 {
+			t.Fatalf("wrong password: status=%d want 401 (counted, not refused); body=%s", w.Code, w.Body.String())
+		}
+		if n := limiterEntries(s.loginLimit); n != 1 {
+			t.Fatalf("limiter tracks %d addresses after a counted attempt, want 1", n)
+		}
+		if w := post(host, proxy, oldPassword, https("https://"+host)); w.Code != 200 {
+			t.Fatalf("correct login: status=%d want 200; body=%s", w.Code, w.Body.String())
+		}
+	})
+
+	for name, tc := range map[string]struct {
+		remote string
+		hdr    map[string]string
+	}{
+		"a foreign origin through the proxy":            {proxy, https("https://evil.example")},
+		"another port of the host through the proxy":    {proxy, https("https://" + host + ":8443")},
+		"the http origin while the proxy reports https": {proxy, https("http://" + host)},
+		"https claimed by a client that is no proxy":    {direct, https("https://" + host)},
+		"the proxy without a report of https":           {proxy, map[string]string{"Origin": "https://" + host}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, post := newServer(t)
+			if w := post(host, tc.remote, oldPassword, tc.hdr); w.Code != 403 {
+				t.Fatalf("status=%d want 403; body=%s", w.Code, w.Body.String())
+			}
+			if n := limiterEntries(s.loginLimit); n != 0 {
+				t.Fatalf("limiter tracks %d addresses after a refused request, want 0", n)
+			}
+		})
 	}
 }
