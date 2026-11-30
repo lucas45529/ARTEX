@@ -323,6 +323,38 @@ func originMatchesRequest(r *http.Request) bool {
 	return strings.EqualFold(o.Scheme, scheme) && hostWithPort(o.Host, scheme) == hostWithPort(r.Host, scheme)
 }
 
+// crossSiteBrowserRequest reports whether the browser marks the request as
+// coming from another origin. Sec-Fetch-Site, when present, is the browser's
+// own statement: anything but same-origin (or none, an address typed by the
+// user) is foreign, and same-origin stands even when Origin differs from the
+// Host this server sees, as behind `next dev` (the proxy rewrites Host) or a
+// TLS-terminating proxy. Without it Origin is compared with the request, as
+// in originMatchesRequest. A request with neither header (the launcher's
+// client, curl) is not a browser request and is not foreign. Scripts cannot
+// set either header, so a page cannot present itself as same-origin.
+func crossSiteBrowserRequest(r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" {
+		return site != "same-origin" && site != "none"
+	}
+	if r.Header.Get("Origin") == "" {
+		return false
+	}
+	return !originMatchesRequest(r)
+}
+
+// refuseCrossSite answers 403 and reports true for a request that
+// crossSiteBrowserRequest flags. The auth endpoints that count attempts or
+// change the session call it before anything is counted or changed: every
+// local client shares one address, so a page on another origin could otherwise
+// use up the operator's budget.
+func refuseCrossSite(w http.ResponseWriter, r *http.Request) bool {
+	if !crossSiteBrowserRequest(r) {
+		return false
+	}
+	writeErr(w, 403, "request refused: it comes from another origin than the console")
+	return true
+}
+
 // hostWithPort returns host in lower case with its port, the scheme's default
 // when host names none.
 func hostWithPort(host, scheme string) string {
@@ -568,6 +600,9 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 // token (this route is under /api/auth/* which requireAuth exempts, so the token
 // is validated here) AND the current password.
 func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
+	if refuseCrossSite(w, r) {
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -658,10 +693,14 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 // login is authLogin past the data-source check; getSetting is pg.GetSetting,
-// a parameter so tests can run it without PostgreSQL. Every attempt counts
-// against the caller's IP (s.loginLimit, keyed by clientIP) and a successful
+// a parameter so tests can run it without PostgreSQL. A request the browser
+// marks as coming from another origin is refused first and not counted. Every
+// other attempt counts against the caller's IP (s.loginLimit, keyed by clientIP) and a successful
 // one clears it. There is no per-account lockout and no password length check here.
 func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(string) (string, bool, error)) {
+	if refuseCrossSite(w, r) {
+		return
+	}
 	ip := clientIP(r, s.trustedProxies)
 	if wait := s.loginLimit.allow(ip); wait > 0 {
 		secs := int((wait + time.Second - 1) / time.Second)
