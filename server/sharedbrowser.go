@@ -419,9 +419,10 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	}
 
 	args := sharedBrowserArgs(profileDir, proxy, caSPKI, runtime.GOOS)
-	cmd := exec.Command(exe, args...)
-	cmd.Env = agentProcessEnv(b.cfg.Priv)
-	applyExecCredential(cmd, b.cfg.Priv) // after Env: runs as the executor, HOME in its home
+	cmd, err := sharedBrowserCommand(exe, args, b.cfg.Priv)
+	if err != nil {
+		return fmt.Errorf("browser command: %w", err)
+	}
 	cmd.Stdout = nil
 	stderr, _ := cmd.StderrPipe()
 	if stderr != nil {
@@ -449,6 +450,20 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	go b.captchaLoop(conn)
 	log.Printf("[browser] shared browser up (scope %s, profile %s, pipe=%v)", scope, profileDir, sharedBrowserUsesPipe)
 	return nil
+}
+
+// sharedBrowserCommand builds the Chromium command: the executor's environment, the
+// executor credential, and no_new_privs through the drop shim (viaDropShim). The
+// shim execs Chromium, so cmd.Process is Chromium itself: the kill, the wait, the
+// stderr pipe and the pipe descriptors of startSharedBrowserCDP act on the browser.
+func sharedBrowserCommand(exe string, args []string, priv ExecPrivilege) (*exec.Cmd, error) {
+	cmd := exec.Command(exe, args...)
+	cmd.Env = agentProcessEnv(priv)
+	applyExecCredential(cmd, priv) // after Env: runs as the executor, HOME in its home
+	if err := viaDropShim(cmd, priv); err != nil {
+		return nil, err
+	}
+	return cmd, nil
 }
 
 func drainBrowserLog(r interface{ Read([]byte) (int, error) }) {

@@ -546,6 +546,11 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 		}
 	}
 	applyExecCredential(c, priv) // after c.Env: it sets the executor's HOME there
+	// The credential does not set no_new_privs; the drop shim does, then execs the
+	// interpreter with this environment unchanged (see viaDropShim).
+	if err := viaDropShim(c, priv); err != nil {
+		return "", err
+	}
 	pj, _ := json.Marshal(params)
 	c.Stdin = bytes.NewReader(pj) // parameter JSON goes via stdin
 	out, err := c.CombinedOutput()

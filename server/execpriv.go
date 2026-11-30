@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"strconv"
 	"sync"
 	"time"
@@ -129,4 +130,30 @@ func execDropCommand(p ExecPrivilege, command string, args []string) (string, []
 	}
 	out := []string{execDropArg, execIDString(p.UID), execIDString(p.GID), "--", command}
 	return self, append(out, args...), nil
+}
+
+// viaDropShim rewrites c, which already carries the executor credential
+// (applyExecCredential) and its final environment, so that it starts through the
+// drop shim: the server binary in drop mode sets PR_SET_NO_NEW_PRIVS on its thread
+// and then execs the real program, so the program and everything it forks have the
+// flag. A custom tool or the shared browser cannot be started by the shim alone,
+// because the shim as root would rebuild the environment from the allowlist and
+// lose the session proxy variables and TOOL_<NAME> entries the caller passes on
+// purpose. Here the credential has already switched the identity before the shim
+// starts: dropTo finds the executor identity in place and passes through, the
+// environment is not touched, and only the flag is added. The shim execs, so the
+// PID, the inherited descriptors (ExtraFiles, stderr pipe) and the signals the
+// caller sends to c.Process are those of the real program. It fails closed: when
+// the shim cannot set the flag it exits without starting the program.
+func viaDropShim(c *exec.Cmd, p ExecPrivilege) error {
+	if !p.Enabled || c.Err != nil || len(c.Args) == 0 {
+		return nil // an unresolved command fails in Start as before
+	}
+	self, args, err := execDropCommand(p, c.Path, c.Args[1:])
+	if err != nil {
+		return err
+	}
+	c.Path = self
+	c.Args = append([]string{self}, args...)
+	return nil
 }
