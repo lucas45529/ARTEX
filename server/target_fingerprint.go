@@ -343,8 +343,14 @@ func (s *Server) newTargetProbe(ctx context.Context, root *url.URL) (*targetProb
 	return p, nil
 }
 
-// close drops the connections the client left idle.
-func (p *targetProbe) close() { p.client.CloseIdleConnections() }
+// close drops the connections the client left idle. Without a transport of its
+// own the client uses the default one, which the rest of the server shares: its
+// idle connections are not the probe's to close.
+func (p *targetProbe) close() {
+	if p.client.Transport != nil {
+		p.client.CloseIdleConnections()
+	}
+}
 
 func probeHeadThenGet(ctx context.Context, client *http.Client, target string) int {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)

@@ -3,10 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -230,5 +233,51 @@ func TestTargetFingerprintFactAndWarningsTableDriven(t *testing.T) {
 				t.Fatalf("expected non-error Target fingerprint warning activity")
 			}
 		})
+	}
+}
+
+// A probe without a proxy uses the default transport, which the rest of the server
+// shares: closing the probe must not close the idle connections other callers keep
+// there. A probe with a transport of its own closes what it left idle.
+func TestTargetProbeCloseLeavesTheSharedTransportAlone(t *testing.T) {
+	var opened atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	get := func(c *http.Client) {
+		t.Helper()
+		resp, err := c.Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+
+	shared := &http.Client{} // the default transport, as any other caller in the server
+	defer shared.CloseIdleConnections()
+	get(shared)
+	if n := opened.Load(); n != 1 {
+		t.Fatalf("control: %d connections after the first request, want 1", n)
+	}
+	(&targetProbe{client: &http.Client{}}).close()
+	get(shared)
+	if n := opened.Load(); n != 1 {
+		t.Errorf("closing a probe without a transport of its own closed the shared connection: %d connections, want 1", n)
+	}
+
+	// Control: a transport of its own is closed, so the next request dials again.
+	own := &http.Client{Transport: &http.Transport{}}
+	get(own)
+	before := opened.Load()
+	(&targetProbe{client: own}).close()
+	get(own)
+	if n := opened.Load(); n != before+1 {
+		t.Errorf("closing a probe with its own transport left its connection open: %d connections, want %d", n, before+1)
 	}
 }
