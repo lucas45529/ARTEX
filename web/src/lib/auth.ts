@@ -1,4 +1,12 @@
 const TOKEN_KEY = "artex_token";
+// A logout or cookie request the server does not answer is given up after this
+// long, so the page is not left waiting on it.
+const SESSION_TIMEOUT_MS = 3000;
+
+// What the server said about the stored token: "ok" (a session, the cookie is
+// set), "rejected" (no session: no token, or a 401 for it) or "unreachable" (no
+// answer in time, or one that says nothing about the token).
+export type SessionSync = "ok" | "rejected" | "unreachable";
 
 export interface CurrentUser {
   id: string;
@@ -24,28 +32,52 @@ export const auth = {
 
   // Forget the session: drop the stored token and have the server expire the
   // HttpOnly cookie, which a script cannot remove itself. Settles even when
-  // the server cannot be reached.
+  // the server cannot be reached or does not answer in time.
   async clearToken(): Promise<void> {
     localStorage.removeItem(TOKEN_KEY);
     try {
-      await fetch("/api/auth/logout", { method: "POST" });
+      await fetch("/api/auth/logout", { method: "POST", signal: AbortSignal.timeout(SESSION_TIMEOUT_MS) });
     } catch {
-      // Unreachable server: the cookie expires on its own after seven days, and
-      // the next request that carries it is rejected and expires it.
+      // The server was not reached, so the cookie stays in the browser. After a
+      // sign-out its token is still a session: the cookie stays valid until it
+      // expires (seven days after login) or a later logout reaches the server.
+      // Only a cookie whose token the server no longer accepts is expired by
+      // the next request that relies on it.
     }
   },
 
   // A session that lives only in localStorage (an earlier login, or a cookie the
-  // browser withheld) has no cookie for the route guard. This asks the server to
-  // set it for the stored bearer token; a refusal changes nothing.
-  async syncSession(): Promise<void> {
+  // browser withheld) has no cookie for the route guard, and an earlier login
+  // may have left a cookie that scripts can read. This asks the server to set
+  // the HttpOnly cookie for the stored bearer token and reports its answer; it
+  // changes nothing itself.
+  async syncSession(): Promise<SessionSync> {
+    // Mock demo: there is no server, and the fake token is the session.
+    if (process.env.NEXT_PUBLIC_MOCK === "1") return "ok";
     const token = this.getToken();
-    if (!token) return;
+    if (!token) return "rejected";
     try {
-      await fetch("/api/auth/session", { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+      const r = await fetch("/api/auth/session", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(SESSION_TIMEOUT_MS),
+      });
+      if (r.ok) return "ok";
+      return r.status === 401 ? "rejected" : "unreachable";
     } catch {
       // Not fatal: the bearer token keeps working without the cookie.
+      return "unreachable";
     }
+  },
+
+  // For the places that are about to rely on the stored token (login page, main
+  // layout): syncs the cookie and forgets a token the server refused, as a 401
+  // on any other request does. A server that could not be asked signs nobody
+  // out. Where to go with the answer is the caller's decision.
+  async resumeSession(): Promise<SessionSync> {
+    const result = await this.syncSession();
+    if (result === "rejected") await this.clearToken();
+    return result;
   },
 
   // Parse the current user from the JWT payload's sub field; display only, no signature verification.

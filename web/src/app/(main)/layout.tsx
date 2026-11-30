@@ -33,9 +33,19 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
   // disables. No token → bounce to /login; render nothing until confirmed so no
   // protected UI (or its API calls) flashes for a logged-out visitor.
   const [authed, setAuthed] = React.useState(false);
+  const synced = React.useRef(false);
   React.useEffect(() => {
     if (auth.getToken()) {
       setAuthed(true);
+      // Once per mount (the ref also covers the effect React repeats in development): have the server replace
+      // whatever cookie an earlier login left, one scripts could read, with the HttpOnly one. A token the server
+      // refuses ends the session like a 401 on any API request; a server that cannot be reached changes nothing.
+      if (!synced.current) {
+        synced.current = true;
+        void auth.resumeSession().then((result) => {
+          if (result === "rejected") window.location.href = "/login";
+        });
+      }
     } else {
       // When the client-side guard sees a logged-out state, the cookie must be cleared too: otherwise proxy.ts, going
       // by "cookie exists" alone, would bounce us from /login back to the main UI and ping-pong with this guard

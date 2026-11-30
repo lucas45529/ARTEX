@@ -42,22 +42,37 @@ export default function LoginPage() {
   }, [termsOpen]);
 
   useEffect(() => {
+    const checkBackend = () => {
+      api
+        .authStatus()
+        .then(({ initialized }) => {
+          if (!initialized) router.replace("/setup");
+        })
+        .catch(() => setError(t("Unable to connect to the backend service")))
+        .finally(() => setChecking(false));
+    };
     // Already signed in — go straight to the main UI (static export has no middleware to do this redirect).
     const token = auth.getToken();
     if (token) {
       // localStorage may still hold credentials while the cookie is gone. Have the server set the cookie first, then
       // start a fresh request, so a server-side guard or route cache cannot bounce the redirect back to the login
-      // page still in its checking state.
-      void auth.syncSession().then(() => window.location.replace("/function/tasks"));
+      // page still in its checking state. Only a token the server accepted leads on: without the cookie, proxy.ts
+      // would send the browser straight back here, in a loop.
+      void auth.resumeSession().then((result) => {
+        if (result === "ok") {
+          window.location.replace("/function/tasks");
+        } else if (result === "rejected") {
+          // The refused token is forgotten by now: this is a logged-out visitor.
+          checkBackend();
+        } else {
+          // No usable answer. The token stays (a network error signs nobody out) and the form is shown.
+          setError(t("Unable to connect to the backend service"));
+          setChecking(false);
+        }
+      });
       return;
     }
-    api
-      .authStatus()
-      .then(({ initialized }) => {
-        if (!initialized) router.replace("/setup");
-      })
-      .catch(() => setError(t("Unable to connect to the backend service")))
-      .finally(() => setChecking(false));
+    checkBackend();
   }, [router]);
 
   async function handleSubmit(e: React.FormEvent) {

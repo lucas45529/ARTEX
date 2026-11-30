@@ -138,17 +138,20 @@ function getToken(): string | null {
 
 // endSession drops the stored token and has the server expire the HttpOnly
 // session cookie (a script cannot touch it), then goes to the login page. The
-// page leaves only after the request settled, so the cookie is gone by then.
+// page leaves only after the request settled, so the cookie is gone by then; a
+// request the server does not answer is given up after 3 s.
 // It mirrors auth.clearToken: this module is loaded on its own in tests and
 // cannot import auth.ts.
 async function endSession(): Promise<void> {
   if (typeof window === "undefined") return;
   localStorage.removeItem("artex_token");
   try {
-    await fetch("/api/auth/logout", { method: "POST" });
+    await fetch("/api/auth/logout", { method: "POST", signal: AbortSignal.timeout(3000) });
   } catch {
-    // The server is unreachable: the cookie expires on its own, and the next
-    // request with it is rejected and expires it.
+    // The server was not reached, so the cookie stays in the browser. This is
+    // the 401 path: a cookie that carries the token the server just refused is
+    // refused and expired by the next API request that relies on it; any other
+    // cookie lasts until it expires or a later logout reaches the server.
   }
   window.location.href = "/login";
 }
