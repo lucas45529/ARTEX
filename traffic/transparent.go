@@ -205,6 +205,8 @@ func (t *Traffic) StartTransparentTCP(cfg TransparentTCPConfig) (string, error) 
 		return "", ErrTransparentTCPNotLinux
 	}
 	cfg = cfg.withDefaults()
+	// Never relay to this server's own listeners, whatever dialer is wired in.
+	cfg.DialContext = t.guardDial(cfg.DialContext)
 	host, _, err := net.SplitHostPort(cfg.Addr)
 	if err != nil {
 		return "", fmt.Errorf("invalid transparent TCP listen address %q: %w", cfg.Addr, err)
@@ -233,6 +235,7 @@ func (t *Traffic) StartTransparentTCP(cfg TransparentTCPConfig) (string, error) 
 	}
 	t.transparent = srv
 	t.transparentMu.Unlock()
+	t.own.add(portOfAddr(ln.Addr().String()))
 
 	srv.wg.Add(1)
 	go srv.serve()
@@ -255,6 +258,9 @@ func (s *transparentServer) Close() error {
 	s.stopOnce.Do(func() {
 		close(s.stop)
 		err = s.ln.Close()
+		if s.t != nil {
+			s.t.own.remove(portOfAddr(s.ln.Addr().String()))
+		}
 		s.mu.Lock()
 		for c := range s.active {
 			_ = c.Close()

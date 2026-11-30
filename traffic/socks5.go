@@ -247,6 +247,8 @@ type socks5Server struct {
 // Returns the actual bound address (useful when cfg.Addr uses port 0).
 func (t *Traffic) StartSOCKS5(cfg SOCKS5Config) (string, error) {
 	cfg = cfg.withDefaults()
+	// Never relay to this server's own listeners, whatever dialer is wired in.
+	cfg.DialContext = t.guardDial(cfg.DialContext)
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
 		return "", fmt.Errorf("socks5 listen %s: %w", cfg.Addr, err)
@@ -267,6 +269,7 @@ func (t *Traffic) StartSOCKS5(cfg SOCKS5Config) (string, error) {
 	}
 	t.socks = srv
 	t.socksMu.Unlock()
+	t.own.add(portOfAddr(ln.Addr().String()))
 
 	srv.wg.Add(1)
 	go srv.serve()
@@ -296,6 +299,9 @@ func (s *socks5Server) Close() error {
 	s.once.Do(func() {
 		close(s.stop)
 		closeErr = s.ln.Close()
+		if s.t != nil {
+			s.t.own.remove(portOfAddr(s.ln.Addr().String()))
+		}
 		s.mu.Lock()
 		for c := range s.active {
 			_ = c.Close()
@@ -685,6 +691,9 @@ func (s *socks5Server) dialTarget(host string, port int, targetAddr string) (net
 }
 
 func mapDialErrorToSOCKS5Reply(err error) byte {
+	if errors.Is(err, ErrOwnListener) {
+		return socks5RepNotAllowed
+	}
 	if _, blocked := intercept.IsTargetBlocked(err); blocked {
 		return socks5RepNotAllowed
 	}

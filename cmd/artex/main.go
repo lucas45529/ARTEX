@@ -223,6 +223,11 @@ func run() int {
 		log.Fatalf("open stores: %v", err)
 	}
 	defer mgr.Close()
+	// The recording proxy and the SOCKS5 and transparent front ends take no
+	// credentials: tell them where the console listens so they never relay to it.
+	if tr := mgr.Traffic(); tr != nil {
+		tr.SetOwnListener(*addr)
+	}
 
 	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout))
 	// ReadTimeout bounds how long the request headers and body may take to arrive.

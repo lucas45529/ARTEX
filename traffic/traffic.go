@@ -296,6 +296,9 @@ type Traffic struct {
 	// via StartTransparentTCP (P4.1b).
 	transparentMu sync.Mutex
 	transparent   *transparentServer
+	// own is the set of ports this server listens on; no front end relays to
+	// them (loopguard.go).
+	own ownListeners
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -362,6 +365,10 @@ func Open(dir, addr string) (*Traffic, error) {
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
 	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	// The proxy takes no credentials: refuse a destination that is one of this
+	// server's own listeners before any dial (loopguard.go).
+	t.own.add(portOfAddr(addr))
+	p.SetAuthProxy(t.guardProxyRequest)
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
