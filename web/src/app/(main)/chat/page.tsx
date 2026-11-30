@@ -167,7 +167,8 @@ function LLMProfileRow({
             <ChevronDownIcon className="size-3" />
           </button>
         </PopoverTrigger>
-        <PopoverContent align="start" className="w-64 p-1">
+        {/* A long list stays inside the window and scrolls: the popper only shifts sideways. */}
+        <PopoverContent align="start" collisionPadding={8} className="max-h-(--radix-popover-content-available-height) w-64 overflow-y-auto p-1">
           <p className="text-muted-foreground px-2 py-1 text-[11px] font-medium">{t("Select an LLM profile")}</p>
           {/* default option */}
           <button
@@ -1172,6 +1173,23 @@ export default function ChatPage() {
   React.useEffect(() => {
     reloadProfiles();
   }, [reloadProfiles]);
+  // Profiles are also changed outside this page (settings, API). Coming back to
+  // the window refreshes the list quietly; an unchanged list keeps its identity,
+  // so nothing re-renders, and a failed request keeps what is shown.
+  React.useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      void api.llmProfiles().then((items) => {
+        setProfiles((shown) => (JSON.stringify(shown) === JSON.stringify(items) ? shown : items));
+      }).catch(() => { /* The list on screen stays. */ });
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
 
   // One list poll supplies runtime state for all sidebar rows, including the
   // unselected ones. Await completion so slow requests do not overlap.
