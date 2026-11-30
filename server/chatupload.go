@@ -91,6 +91,9 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		base = agent.EnsureRunDir(s.m.dir, taskID, 0)
 	} else if sub == "sessions" {
 		base = agent.EnsureSessionDir(s.m.dir, id)
+	} else if err := closeDraftListing(filepath.Join(s.m.dir, sub)); err != nil {
+		writeErr(w, 500, "failed to create directory: "+err.Error())
+		return
 	}
 	dir := filepath.Join(base, "uploads")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -140,6 +143,18 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
+}
+
+// closeDraftListing creates the folder that holds the upload drafts and leaves it
+// enterable but not listable for everybody but the server. A staged file has no task
+// yet: the agents of the task created from the draft read it by the path the
+// description carries, so it stays readable by path. The draft ids are random, and
+// without the listing an agent of another task cannot find a draft it was not given.
+func closeDraftListing(dir string) error {
+	if err := os.MkdirAll(dir, 0o711); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o711)
 }
 
 // uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,

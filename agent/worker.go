@@ -268,6 +268,11 @@ func proxyEnv(proxyAddr, caCert string) []string {
 	return env
 }
 
+// ProxyEnv is the proxy and CA trust environment the agents give their shells for
+// this proxy address and CA certificate (proxyEnv). The server records it for the
+// shells that are started without the environment of their run.
+func ProxyEnv(proxyAddr, caCert string) []string { return proxyEnv(proxyAddr, caCert) }
+
 // workerDefaultTmpl is the built-in EDITABLE body (section [A]) of the worker
 // system prompt, seeded into agent_prompts. The trafficTool block and the
 // intermediate artifact output rules are NOT here — they are code-owned and

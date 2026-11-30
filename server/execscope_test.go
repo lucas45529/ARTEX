@@ -48,6 +48,49 @@ func TestScopeGIDForTasksAndSessions(t *testing.T) {
 	}
 }
 
+// An executor gid inside a range takes the id of one task or session. That scope gets
+// the spare id of its kind and shares it with no other: not with its neighbour, whose
+// id it would get by counting on, and not with a scope of the other kind.
+func TestScopeGIDForTheTakenIDIsTheSpareOfItsKind(t *testing.T) {
+	for _, tc := range []struct {
+		execGID            uint32
+		kind, taken, other string
+		neighbours         []string
+		want               uint32
+	}{
+		{20005, "tasks", "5", "sessions", []string{"4", "6", "40004", "40006"}, 65000},
+		{59999, "tasks", "39999", "sessions", []string{"39998", "0", "40000"}, 65000},
+		{60003, "sessions", "conv-3", "tasks", []string{"conv-2", "conv-4", "conv-5002", "conv-5004"}, 65001},
+		{64999, "sessions", "conv-4999", "tasks", []string{"conv-4998", "conv-0", "conv-5000"}, 65001},
+	} {
+		got, err := scopeGIDFor(tc.kind, tc.taken, tc.execGID)
+		if err != nil || got != tc.want {
+			t.Errorf("exec gid %d: %s %s maps to %d, %v; want the spare id %d", tc.execGID, tc.kind, tc.taken, got, err, tc.want)
+		}
+		for _, n := range tc.neighbours {
+			if other, err := scopeGIDFor(tc.kind, n, tc.execGID); err != nil || other == got || other == tc.execGID {
+				t.Errorf("exec gid %d: %s %s maps to %d, %v; %s has %d", tc.execGID, tc.kind, n, other, err, tc.taken, got)
+			}
+		}
+		// The two kinds have two spares: a task and a session never meet there.
+		for _, id := range []string{"0", "3", "5", "4999", "39999"} {
+			name := id
+			if tc.other == "sessions" {
+				name = "conv-" + id
+			}
+			if other, err := scopeGIDFor(tc.other, name, tc.execGID); err != nil || other == got {
+				t.Errorf("exec gid %d: %s %s maps to %d, %v; %s %s has %d", tc.execGID, tc.other, name, other, err, tc.kind, tc.taken, got)
+			}
+		}
+	}
+	// The default executor gid lies in no range: no scope uses a spare id.
+	for _, name := range []string{"0", "1", "39999", "40000"} {
+		if got, _ := scopeGIDFor("tasks", name, DefaultExecGID); got == taskScopeSpare || got == sessionScopeSpare {
+			t.Errorf("task %s maps to the spare id %d with the default executor gid", name, got)
+		}
+	}
+}
+
 // The scope id is never the configured executor gid, whatever that is set to: a run
 // would otherwise share its gid with the unscoped executor.
 func TestScopeGIDForNeverTheExecGID(t *testing.T) {
@@ -63,8 +106,9 @@ func TestScopeGIDForNeverTheExecGID(t *testing.T) {
 			if got == execGID {
 				t.Errorf("exec gid %d: %s %s maps to the executor gid", execGID, tc.kind, tc.name)
 			}
-			inTasks := got >= 20000 && got < 60000
-			inSessions := got >= 60000 && got < 65000
+			// Inside the range of its kind, or its spare id (the test above).
+			inTasks := got >= 20000 && got < 60000 || got == taskScopeSpare
+			inSessions := got >= 60000 && got < 65000 || got == sessionScopeSpare
 			if tc.kind == "tasks" && !inTasks || tc.kind == "sessions" && !inSessions {
 				t.Errorf("exec gid %d: %s %s maps to %d, outside its range", execGID, tc.kind, tc.name, got)
 			}

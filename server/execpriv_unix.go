@@ -30,6 +30,19 @@ const (
 	// scope cannot be determined (execscope_unix.go). The shims refuse to start while it
 	// is set: such a run must not get the shared executor identity.
 	envExecDeny = "ARTEX_EXEC_DENY"
+	// envExecRun marks the environment of a shell that was given the environment of its
+	// run (runScopeEnv). A shell the server starts without it, the library's Monitor
+	// tool for one, is completed by the Bash shim from its working directory
+	// (adoptWorkDirRun).
+	envExecRun = "ARTEX_EXEC_RUN"
+	// envExecScopes tells the Bash shim where the execution scopes lie: the configured
+	// executor gid, a colon, the data directory. Set for the server process by
+	// InstallBashShim; it does not cross to an agent process.
+	envExecScopes = "ARTEX_EXEC_SCOPES"
+	// envExecShellEnv holds the proxy and CA trust entries the agents currently give
+	// their shells, one NAME=VALUE per line (publishShellEnvDefault). It does not cross
+	// to an agent process either; the shim sets the entries themselves.
+	envExecShellEnv = "ARTEX_EXEC_SHELL_ENV"
 )
 
 // execHomeDir is the executor's home under the data directory. The server's HOME
@@ -812,6 +825,17 @@ func InstallBashShim(p ExecPrivilege) error {
 	if err := os.Setenv(envExecGID, execIDString(p.GID)); err != nil {
 		return err
 	}
+	if p.DataDir != "" {
+		// The shim compares this with the working directory the kernel reports, which
+		// has no symlink in it.
+		data := p.DataDir
+		if real, err := filepath.EvalSymlinks(data); err == nil {
+			data = real
+		}
+		if err := os.Setenv(envExecScopes, execIDString(p.GID)+":"+data); err != nil {
+			return err
+		}
+	}
 	return os.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
@@ -839,6 +863,9 @@ func runBashShim(argv []string) {
 	// that execs. The lock is never released: the process is replaced by exec.
 	runtime.LockOSThread()
 	refuseDeniedRun()
+	if err := adoptWorkDirRun(); err != nil {
+		shimFail(err)
+	}
 	uid, gid, err := execIDsFromEnv()
 	if err != nil {
 		shimFail(err)
@@ -847,6 +874,106 @@ func runBashShim(argv []string) {
 		shimFail(err)
 	}
 	shimExec(os.Getenv(envExecBash), argv)
+}
+
+// shellEnvDefaultNames are the variables publishShellEnvDefault records and the shim
+// restores: the proxy and CA trust variables of agent.ProxyEnv, nothing else.
+var shellEnvDefaultNames = nameSet(
+	"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+	"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY",
+	"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
+)
+
+// publishShellEnvDefault records env, the proxy and CA trust entries the agents are
+// given for their shells right now, in the environment of the server process. The Bash
+// shim reads them for a shell that was started without the environment of its run
+// (adoptWorkDirRun). An empty env removes the record: the agents' shells go direct, and
+// so does such a shell. Entries under any other name are not recorded. Without the
+// Bash shim (no privilege drop) nothing is recorded.
+func publishShellEnvDefault(env []string) {
+	if os.Getenv(envExecBash) == "" {
+		return // no shim is installed: nothing reads the record
+	}
+	var keep []string
+	for _, kv := range env {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok || !shellEnvDefaultNames[name] || strings.ContainsAny(kv, "\n\x00") {
+			continue
+		}
+		keep = append(keep, kv)
+	}
+	var err error
+	if len(keep) == 0 {
+		err = os.Unsetenv(envExecShellEnv)
+	} else {
+		err = os.Setenv(envExecShellEnv, strings.Join(keep, "\n"))
+	}
+	if err != nil {
+		log.Printf("[exec] record the shell environment of the agents: %v", err)
+	}
+}
+
+// adoptWorkDirRun completes the environment of a shell the server started without the
+// environment of its run. The agents pass that environment to the Bash tool, to its
+// background tasks and to the interactive shell (agent.scopedBashEnv); the library's
+// Monitor tool starts its command without it, and so does a command tool of a session
+// that has no shell environment. Such a shell would run as the shared executor
+// identity, outside the scope of the run and shut out of its own run directory, and
+// without the proxy variables, so its traffic would leave directly.
+//
+// The working directory, which the server sets, names the run: when it lies in an
+// execution scope the shell gets that scope's gid and home, and when it lies under
+// tasks/ or sessions/ but names no scope the shell does not start. The proxy and CA
+// trust variables the agents' shells currently get are added where the environment has
+// none of that name.
+//
+// Only a shim the server itself started does this: it is root, and its environment
+// lacks the mark of a run (envExecRun). A nested shell is neither, and the agent
+// cannot set its working directory or environment for a root process.
+func adoptWorkDirRun() error {
+	if os.Geteuid() != 0 || os.Getenv(envExecRun) != "" {
+		return nil
+	}
+	if shared, data, ok := strings.Cut(os.Getenv(envExecScopes), ":"); ok && data != "" {
+		execGID, err := strconv.ParseUint(shared, 10, 32)
+		if err != nil {
+			return fmt.Errorf("%s names no executor gid", envExecScopes)
+		}
+		// The kernel's path of the directory, not $PWD: it has no symlink in it.
+		cwd, err := syscall.Getwd()
+		if err != nil {
+			return fmt.Errorf("working directory: %w", err)
+		}
+		gid, scoped, err := execScopeOfPath(data, cwd, uint32(execGID))
+		if err != nil {
+			return fmt.Errorf("the run has no execution scope: %w", err)
+		}
+		if scoped {
+			home, _, err := ensureScopeDirs(data, gid)
+			if err != nil {
+				return fmt.Errorf("directories of execution scope %d: %w", gid, err)
+			}
+			if err := os.Setenv(envExecGID, execIDString(gid)); err != nil {
+				return err
+			}
+			if err := os.Setenv(envExecHome, home); err != nil {
+				return err
+			}
+		}
+	}
+	for _, kv := range strings.Split(os.Getenv(envExecShellEnv), "\n") {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok || !shellEnvDefaultNames[name] {
+			continue
+		}
+		if _, set := os.LookupEnv(name); set {
+			continue
+		}
+		if err := os.Setenv(name, value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // enterExecutor drops to uid and gid. When this call performs the switch (not in a

@@ -660,6 +660,184 @@ grep NoNewPrivs /proc/self/status
 	}
 }
 
+// A shell the library starts without the environment of its run: the Monitor tool
+// always, the Bash tool of a session that has no shell environment (the main agent,
+// a subagent). The shim finds the run in the working directory the server set: the
+// shell runs as the scope of that directory and gets the proxy variables the agents'
+// shells get, so it can use its run directory and its traffic does not leave directly.
+func TestShellWithoutRunEnvGetsTheScopeOfItsWorkingDirectoryAsRoot(t *testing.T) {
+	f := newScopeFixture(t)
+	if err := InstallBashShim(f.priv); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(filepath.SplitList(os.Getenv("PATH"))[0]) })
+	a, b := f.scopes[0], f.scopes[3]
+
+	// What the agents give their shells right now. Only the proxy and CA trust names
+	// are recorded: no other name reaches a shell this way, the shim's own least of all.
+	publishShellEnvDefault([]string{
+		"HTTP_PROXY=http://127.0.0.1:9", "ALL_PROXY=socks5h://127.0.0.1:9",
+		"SECRET_X=1", envExecGID + "=0", envExecHome + "=/", envExecDeny + "=",
+	})
+	if got, want := os.Getenv(envExecShellEnv), "HTTP_PROXY=http://127.0.0.1:9\nALL_PROXY=socks5h://127.0.0.1:9"; got != want {
+		t.Fatalf("recorded shell environment %q, want %q", got, want)
+	}
+
+	probe := fmt.Sprintf(`echo "ids=$(id -u):$(id -g):$(id -G)"
+echo "home=$HOME"
+echo "proxy=$HTTP_PROXY all=$ALL_PROXY secret=${SECRET_X:-unset}"
+touch "$PROBE_FILE" 2>/dev/null && echo wrote=cwd || echo wrote=denied
+cat '%[1]s/known' >/dev/null 2>&1 && echo other-read=yes || echo other-read=no
+grep NoNewPrivs /proc/self/status
+echo end
+`, b.run)
+	wantInScope := []string{
+		fmt.Sprintf("ids=%d:%d:%d\n", DefaultExecUID, a.gid, a.gid),
+		"home=" + a.home + "\n",
+		"proxy=http://127.0.0.1:9 all=socks5h://127.0.0.1:9 secret=unset\n",
+		"wrote=cwd\n", "other-read=no\n", "NoNewPrivs:\t1",
+	}
+	check := func(t *testing.T, what, out, file string) {
+		t.Helper()
+		for _, want := range wantInScope {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: want %q in the output:\n%s", what, want, out)
+			}
+		}
+		if fi, err := os.Stat(filepath.Join(a.run, file)); err != nil || fi.Sys().(*syscall.Stat_t).Gid != a.gid {
+			t.Errorf("%s: the file the shell made in its run directory: %v %v", what, fi, err)
+		}
+	}
+	bash := func(dir, command string, env []string) string {
+		t.Helper()
+		in, _ := json.Marshal(map[string]string{"command": command})
+		res, err := actool.NewBash().Call(context.Background(), in, &actool.ToolContext{WorkingDir: dir, Env: env})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Flatten()
+	}
+
+	t.Run("Monitor", func(t *testing.T) {
+		mgr, err := actool.NewManager("scope-monitor")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { mgr.KillAll() })
+		in, _ := json.Marshal(map[string]string{"command": "PROBE_FILE=monitor-here\n" + probe + "sleep 30\n"})
+		res, err := actool.NewMonitor().Call(context.Background(), in, &actool.ToolContext{WorkingDir: a.run, Tasks: mgr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := res.Flatten()
+		_, rest, ok := strings.Cut(started, "Output file: ")
+		if !ok {
+			t.Fatalf("Monitor did not start: %s", started)
+		}
+		outPath, _, _ := strings.Cut(rest, "\n")
+		var out string
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			raw, _ := os.ReadFile(outPath)
+			if out = string(raw); strings.Contains(out, "end\n") || strings.Contains(out, "agent process not started") {
+				break
+			}
+		}
+		check(t, "Monitor", out, "monitor-here")
+	})
+
+	t.Run("Bash without an environment", func(t *testing.T) {
+		check(t, "Bash", bash(a.run, "PROBE_FILE=bash-here\n"+probe, nil), "bash-here")
+	})
+
+	// The environment of a run stays what the agent made it: a run that goes direct,
+	// or through a proxy of its own, gets nothing from the record.
+	t.Run("the environment of a run wins", func(t *testing.T) {
+		env := append([]string{"HTTP_PROXY=http://127.0.0.1:7"}, f.priv.runScopeEnv(a.run)...)
+		out := bash(a.run, "PROBE_FILE=run-here\n"+probe, env)
+		for _, want := range []string{
+			fmt.Sprintf("ids=%d:%d:%d\n", DefaultExecUID, a.gid, a.gid),
+			"proxy=http://127.0.0.1:7 all= secret=unset\n",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("want %q in the output:\n%s", want, out)
+			}
+		}
+	})
+
+	// The shell the working directory put into a scope cannot use the same way to
+	// reach another one: it is not root, so the shim of a nested shell derives nothing.
+	t.Run("a nested shell stays in its scope", func(t *testing.T) {
+		out := bash(a.run, fmt.Sprintf(`echo "nested=$(cd / && env -u %[1]s bash -c 'id -g')"
+echo "other=$(cd '%[2]s' 2>/dev/null && env -u %[1]s bash -c 'id -g'; echo rc=$?)"
+`, envExecRun, b.run), nil)
+		if !strings.Contains(out, fmt.Sprintf("nested=%d\n", a.gid)) {
+			t.Errorf("a nested shell left its scope:\n%s", out)
+		}
+		if strings.Contains(out, fmt.Sprintf("other=%d", b.gid)) || !strings.Contains(out, "other=rc=1") {
+			t.Errorf("a nested shell reached the other scope:\n%s", out)
+		}
+	})
+
+	// A directory under tasks/ that names no task: nothing starts, with or without
+	// the environment of a run.
+	t.Run("a run without a scope does not start", func(t *testing.T) {
+		bad := filepath.Join(f.data, "tasks", "not-a-task", "main")
+		if err := os.MkdirAll(bad, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ran := filepath.Join(f.tmp, "plain-bash-ran")
+		out := bash(bad, "touch "+ran+"; id -u", nil)
+		if _, err := os.Stat(ran); err == nil {
+			t.Errorf("Bash ran in a run without a scope:\n%s", out)
+		}
+		if !strings.Contains(out, "agent process not started") {
+			t.Errorf("want the shim's refusal in the output:\n%s", out)
+		}
+	})
+
+	// A directory in no scope keeps the configured executor identity, and its shell
+	// gets the proxy variables too.
+	t.Run("an unscoped directory", func(t *testing.T) {
+		out := bash(f.data, `echo "ids=$(id -u):$(id -g):$(id -G) home=$HOME proxy=$HTTP_PROXY"`, nil)
+		if want := fmt.Sprintf("ids=%d:%d:%d home=%s proxy=http://127.0.0.1:9\n", DefaultExecUID, DefaultExecGID, DefaultExecGID, f.home); !strings.Contains(out, want) {
+			t.Errorf("unscoped Bash: want %q in:\n%s", want, out)
+		}
+	})
+
+	// No proxy for the agents: the record is gone and such a shell goes direct as well.
+	t.Run("no proxy", func(t *testing.T) {
+		publishShellEnvDefault(nil)
+		if v, set := os.LookupEnv(envExecShellEnv); set {
+			t.Fatalf("the record is still %q", v)
+		}
+		out := bash(a.run, `echo "ids=$(id -g) proxy=${HTTP_PROXY:-none}"`, nil)
+		if want := fmt.Sprintf("ids=%d proxy=none\n", a.gid); !strings.Contains(out, want) {
+			t.Errorf("want %q in:\n%s", want, out)
+		}
+	})
+}
+
+// A staged upload is read by the path the task description carries. An agent process
+// that was not given the path cannot list the drafts to find it; one that has the path
+// reads the file, and cannot change it.
+func TestStagedUploadIsReachableByItsPathOnlyAsRoot(t *testing.T) {
+	f := newScopeFixture(t)
+	abs := stageUpload(t, f.data, "5f0c1d6e-draft", "brief.txt", "staged brief")
+	drafts := filepath.Join(f.data, "drafts")
+	for _, sc := range f.scopes {
+		out := runAs(t, sc.gid, `if ls "$1" >/dev/null 2>&1; then echo list=ok; else echo list=denied; fi
+echo "read=$(cat "$2" 2>/dev/null)"
+if echo x >> "$2" 2>/dev/null; then echo write=ok; else echo write=denied; fi
+if touch "$1/planted" 2>/dev/null; then echo plant=ok; else echo plant=denied; fi
+`, drafts, abs)
+		for _, want := range []string{"list=denied\n", "read=staged brief\n", "write=denied\n", "plant=denied\n"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: want %q in:\n%s", sc.name, want, out)
+			}
+		}
+	}
+}
+
 // Acceptance 7: a process cannot move into another scope by changing its
 // environment. The shim refuses when it is not root and the identity differs; a
 // nested shell of the same scope still starts.

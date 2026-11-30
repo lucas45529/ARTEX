@@ -44,7 +44,7 @@ func newExecRootFixture(t *testing.T) *execRootFixture {
 	syscall.Umask(old)
 	t.Cleanup(func() { syscall.Umask(old) })
 	// InstallBashShim and PrepareExecPrivilege set these process-wide; restore them.
-	for _, k := range []string{"PATH", envExecBash, envExecUID, envExecGID, envExecHome} {
+	for _, k := range []string{"PATH", envExecBash, envExecUID, envExecGID, envExecHome, envExecScopes, envExecShellEnv} {
 		t.Setenv(k, os.Getenv(k))
 	}
 	// PrepareExecPrivilege and Norma's Bash tool reach <temp>/norma. The temp
@@ -143,6 +143,9 @@ func (f *execRootFixture) checkAs(t *testing.T, path, out string, gid uint32, ho
 }
 
 // Norma's Bash tool runs exec.Command("bash"): the PATH shim drops and execs bash.
+// The call carries no environment of a run, as the library's Monitor tool and the
+// sessions without a shell environment start it: the shim takes the scope from the
+// working directory, here the run directory of task 1.
 func TestExecutorBashShimAsRoot(t *testing.T) {
 	f := newExecRootFixture(t)
 	if err := InstallBashShim(f.priv); err != nil {
@@ -154,7 +157,8 @@ func TestExecutorBashShimAsRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.check(t, "bash shim", res.Flatten())
+	gid, home := f.task1Scope()
+	f.checkAs(t, "bash shim", res.Flatten(), gid, home)
 }
 
 // A custom script tool runs through execPython, which applies the credential.
@@ -858,7 +862,8 @@ func TestExecutorEnvAllowlistAsRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := res.Flatten()
-	checkExecutorEnv(t, "bash shim", out, f.home, "HTTP_PROXY", "PAGER", "NESTED")
+	_, scopeHome := f.task1Scope() // f.work is the run directory of task 1
+	checkExecutorEnv(t, "bash shim", out, scopeHome, "HTTP_PROXY", "PAGER", "NESTED")
 	if !strings.Contains(out, "NESTED=1") {
 		t.Errorf("a nested shell lost the variable the agent set:\n%s", out)
 	}
@@ -874,7 +879,6 @@ for k, v in os.environ.items():
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, scopeHome := f.task1Scope() // f.work is the run directory of task 1
 	checkExecutorEnv(t, "custom tool", out, scopeHome, "HTTP_PROXY", "TOOL_X")
 
 	// MCP stdio: mcp.NewStdioClient sets the server env plus the configured one.

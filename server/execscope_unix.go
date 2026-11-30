@@ -124,11 +124,38 @@ func ensureDirOwned(path string, gid int, mode os.FileMode) error {
 	return setDirOwner(path, gid, mode)
 }
 
+// dropTaskScope removes the directories of the scope of the deleted task id: its home
+// and the scripts of its tools (ensureScopeDirs). They stay while a task that has this
+// scope still has files: the task itself when it was deleted without its files, or,
+// past 40000 tasks, another one with the same gid.
+func (p ExecPrivilege) dropTaskScope(taskID string) error {
+	if !p.Enabled || p.DataDir == "" {
+		return nil
+	}
+	gid, err := scopeGIDFor("tasks", taskID, p.GID)
+	if err != nil {
+		return err
+	}
+	for _, parent := range []string{filepath.Join(p.DataDir, "tasks"), filepath.Dir(agent.TaskSpillDir(p.DataDir, taskID))} {
+		entries, err := os.ReadDir(parent)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		for _, e := range entries {
+			if other, err := scopeGIDFor("tasks", e.Name(), p.GID); err == nil && other == gid {
+				return nil
+			}
+		}
+	}
+	return os.RemoveAll(filepath.Join(p.DataDir, execScopeDir, execIDString(gid)))
+}
+
 // runScopeEnv is the environment entries that put the Bash tool of the run working in
-// dir into its scope: the shim reads the gid and the home from them. A directory in no
-// scope gets none, and its shell keeps the configured executor identity. When the
-// scope cannot be determined the entries mark the run as denied, and the shim
-// refuses to start anything for it.
+// dir into its scope: the shim reads the gid and the home from them, and the mark that
+// this is the environment of a run (envExecRun). A directory in no scope gets none,
+// and its shell keeps the configured executor identity. When the scope cannot be
+// determined the entries mark the run as denied, and the shim refuses to start
+// anything for it.
 func (p ExecPrivilege) runScopeEnv(dir string) []string {
 	if !p.Enabled {
 		return nil
@@ -140,7 +167,7 @@ func (p ExecPrivilege) runScopeEnv(dir string) []string {
 	if sp.Home == "" {
 		return nil
 	}
-	return []string{envExecGID + "=" + execIDString(sp.GID), envExecHome + "=" + sp.Home}
+	return []string{envExecGID + "=" + execIDString(sp.GID), envExecHome + "=" + sp.Home, envExecRun + "=1"}
 }
 
 // withScopeEnv adds the scope of p to the environment entries of an MCP stdio server:

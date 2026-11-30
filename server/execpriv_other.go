@@ -46,5 +46,8 @@ func InstallBashShim(p ExecPrivilege) error {
 	return nil
 }
 
+// publishShellEnvDefault does nothing: no shim reads the record on this platform.
+func publishShellEnvDefault(env []string) {}
+
 // RunExecShimIfRequested does nothing: no shim is ever installed on this platform.
 func RunExecShimIfRequested(argv []string) {}
