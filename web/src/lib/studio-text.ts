@@ -64,15 +64,16 @@ function studioTextModel(model: string) {
   return /^deepseek-studio(?:-|$)/i.test(model.trim());
 }
 
-// The profile list to show after a quiet look at the server: the server's list
-// when it only adds profiles to the shown one, otherwise the shown list itself.
-// An added profile cannot change what an open chat resolves to. A removed or
-// edited one can, and it has to arrive together with agents and conversations,
-// which is what the page's own load does.
+// The profile list to show after a quiet look at the server: the shown profiles
+// as they are, followed by the ones the page does not know yet. Whatever a chat
+// on screen resolves to through a shown profile stays as it is; a removed or
+// edited profile and a moved default arrive with the page's own load, together
+// with agents and conversations. Without additions the shown list is returned
+// itself.
 export function profilesWithAdditions<T extends { id: string | number }>(shown: T[], server: T[]): T[] {
-  if (server.length <= shown.length) return shown;
-  const current = new Map(server.map((item) => [String(item.id), JSON.stringify(item)]));
-  return shown.every((item) => current.get(String(item.id)) === JSON.stringify(item)) ? server : shown;
+  const known = new Set(shown.map((item) => String(item.id)));
+  const added = server.filter((item) => !known.has(String(item.id)));
+  return added.length > 0 ? [...shown, ...added] : shown;
 }
 
 type ChatProfile = { id: string; model: string; is_default: boolean };

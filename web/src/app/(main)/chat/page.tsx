@@ -1116,7 +1116,9 @@ export default function ChatPage() {
   const studioDrafts = React.useRef<Drafts>(new Map());
   const agentDrafts = React.useRef(new Map<number, AgentComposerState>());
   const profileVersions = React.useRef(new Map<number, number>());
+  const profileListSeq = React.useRef(0);
   const reloadProfiles = React.useCallback(() => {
+    profileListSeq.current++;
     setProfileStatus("loading");
     void api.agents().then(setAgents).catch(() => { /* Unresolved agent bindings remain disabled. */ });
     void api.llmProfiles().then((items) => {
@@ -1183,10 +1185,13 @@ export default function ChatPage() {
     reloadProfiles();
   }, [reloadProfiles]);
   // Profiles are also added outside this page. Opening the profile menu looks
-  // for them; a failed request, an unchanged list and anything but additions
-  // leave what is shown as it is.
+  // for them and appends the unknown ones; a failed request and an answer that
+  // a load of the page has overtaken leave what is shown as it is.
   const lookForAddedProfiles = React.useCallback(() => {
-    void api.llmProfiles().then((items) => setProfiles((shown) => profilesWithAdditions(shown, items))).catch(() => { /* The list on screen stays. */ });
+    const seq = ++profileListSeq.current;
+    void api.llmProfiles().then((items) => {
+      if (seq === profileListSeq.current) setProfiles((shown) => profilesWithAdditions(shown, items));
+    }).catch(() => { /* The list on screen stays. */ });
   }, []);
 
   // One list poll supplies runtime state for all sidebar rows, including the

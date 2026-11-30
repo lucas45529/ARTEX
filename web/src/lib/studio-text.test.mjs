@@ -195,40 +195,47 @@ test("loading an existing Auto MiMo chat preserves its persisted ID without chan
  assert.equal(conversationProfileSelection(profiles, undefined, null, "auto"), null);
 });
 
-test("a quiet look at the server takes over added profiles and nothing else", () => {
+test("a quiet look at the server appends unknown profiles and leaves the shown ones alone", () => {
   const profile = (id, extra = {}) => ({ id: String(id), name: `p${id}`, model: "example", is_default: id === 1, ...extra });
   const shown = [profile(1), profile(2), profile(3)];
   const copy = () => shown.map((item) => ({ ...item }));
+  const ids = (list) => list.map((item) => item.id);
 
-  // added at the end, in the middle of the ids, in front, and several at once
-  for (const server of [[...copy(), profile(4)], [profile(1), profile(2), profile(2.5), profile(3)], [profile(0), ...copy()], [...copy(), profile(4), profile(5)]]) {
-    assert.equal(profilesWithAdditions(shown, server), server);
+  // one added, several added, added while nothing was shown
+  for (const [server, want] of [
+    [[...copy(), profile(4)], ["1", "2", "3", "4"]],
+    [[...copy(), profile(4), profile(5)], ["1", "2", "3", "4", "5"]],
+    [[profile(0), ...copy()], ["1", "2", "3", "0"]],
+  ]) {
+    const next = profilesWithAdditions(shown, server);
+    assert.deepEqual(ids(next), want);
+    // the shown entries are the very same objects, in their order
+    for (const [index, item] of shown.entries()) assert.equal(next[index], item);
   }
-  // nothing shown yet: the first profiles are additions
   const first = [profile(1)];
-  assert.equal(profilesWithAdditions([], first), first);
+  assert.deepEqual(profilesWithAdditions([], first), first);
 
-  // the same list keeps its identity
-  assert.equal(profilesWithAdditions(shown, copy()), shown);
-  assert.equal(profilesWithAdditions([], []).length, 0);
-
-  // a removed profile stays on screen: first, middle, last, all of them
-  for (const server of [[profile(2), profile(3)], [profile(1), profile(3)], [profile(1), profile(2)], []]) {
+  // nothing new: the list keeps its identity, whatever else changed on the server
+  for (const server of [copy(), [], [profile(2), profile(3)], [profile(1), profile(3)], [profile(1), profile(2)], [profile(1), profile(2, { model: "other" }), profile(3)]]) {
     assert.equal(profilesWithAdditions(shown, server), shown);
   }
-  // removed and added in one go is not an addition, whatever the count says
-  assert.equal(profilesWithAdditions(shown, [profile(1), profile(3), profile(4)]), shown);
-  assert.equal(profilesWithAdditions(shown, [profile(1), profile(3), profile(4), profile(5)]), shown);
-  // an edited profile or a moved default next to an addition changes nothing either
-  assert.equal(profilesWithAdditions(shown, [profile(1), profile(2, { model: "other" }), profile(3), profile(4)]), shown);
-  assert.equal(profilesWithAdditions(shown, [profile(1, { is_default: false }), profile(2), profile(3), profile(4, { is_default: true })]), shown);
+  assert.equal(profilesWithAdditions([], []).length, 0);
+
+  // an addition arrives although a shown profile was edited, removed or lost the default
+  const edited = profilesWithAdditions(shown, [profile(1, { is_default: false }), profile(2, { model: "other" }), profile(4, { is_default: true })]);
+  assert.deepEqual(ids(edited), ["1", "2", "3", "4"]);
+  assert.equal(edited[1].model, "example");
+  // the default the page works with stays the shown one
+  assert.equal(edited.find((item) => item.is_default).id, "1");
+  // and a first default is taken as the server has it
+  assert.equal(profilesWithAdditions([profile(2)], [profile(2), profile(5, { is_default: true })]).find((item) => item.is_default).id, "5");
 
   // what the open chat resolves to is the same before and after
   const agent = { key: "recon", llm_profile_id: 2 };
-  const after = profilesWithAdditions(shown, [profile(1), profile(3)]);
-  assert.deepEqual(chatProfileRoute(after, null, agent), { mode: "agent" });
-  assert.deepEqual(chatProfileRoute(after, 2, {}), { mode: "agent" });
-  // an answer that is older than the list on screen does not take profiles away
-  const grown = profilesWithAdditions(shown, [...copy(), profile(4)]);
-  assert.equal(profilesWithAdditions(grown, copy()), grown);
+  const after = profilesWithAdditions(shown, [profile(1), profile(3), profile(4)]);
+  assert.deepEqual(chatProfileRoute(after, null, agent), chatProfileRoute(shown, null, agent));
+  assert.deepEqual(chatProfileRoute(after, 2, {}), chatProfileRoute(shown, 2, {}));
+  assert.deepEqual(chatProfileRoute(after, null, {}), chatProfileRoute(shown, null, {}));
+  // ids compare as text, whichever type they come in
+  assert.equal(profilesWithAdditions([{ id: 7 }], [{ id: "7" }]).length, 1);
 });
