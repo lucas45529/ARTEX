@@ -690,6 +690,51 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	return tr
 }
 
+// targetEgressTransport is the transport of a request the server sends to a
+// target itself, as opposed to one an agent process sends: it leaves by the
+// way the agents' traffic leaves (ProxyAddr: the recording proxy while capture
+// is on, which exits through the global proxy, the global proxy itself
+// otherwise). The proxy chooses the address: the name of the target goes to it
+// unresolved (a SOCKS5 proxy is given the name, an HTTP proxy the name in the
+// request or CONNECT line), so this process never looks it up. It returns nil
+// when no proxy is configured (direct, the default transport), and an error
+// when the proxy cannot be used, never a transport that connects directly.
+func (m *Manager) targetEgressTransport() (*http.Transport, error) {
+	addr := m.ProxyAddr()
+	if addr == "" {
+		return nil, nil
+	}
+	// Neither addr nor the parse error is quoted: both can carry credentials.
+	pu, err := url.Parse(proxyURLString(addr))
+	if err != nil || pu.Host == "" {
+		return nil, errors.New("the egress proxy address cannot be parsed")
+	}
+	switch pu.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("the egress proxy scheme %q is not supported", pu.Scheme)
+	}
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		base = &http.Transport{}
+	}
+	tr := base.Clone()
+	tr.Proxy = http.ProxyURL(pu)
+	if caFile := m.ProxyCACert(); caFile != "" {
+		// Capture is on: the recording proxy re-signs the HTTPS it relays.
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, errors.New("the CA of the recording proxy cannot be read")
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, errors.New("the CA of the recording proxy holds no certificate")
+		}
+		tr.TLSClientConfig = &tls.Config{RootCAs: pool}
+	}
+	return tr, nil
+}
+
 // proxyURLString returns a proxy address as a URL: a bare host:port gets
 // "http://", an address that already has a scheme (as ProxyAddr returns it) is
 // kept as is.

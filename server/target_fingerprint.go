@@ -129,31 +129,12 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 	cleanRoot.User = nil
 	sanitizedURL := cleanRoot.String()
 
-	var redirects []string
-	var crossHostRedirect string
-	client := &http.Client{
-		Timeout: 3 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			req.URL.User = nil
-			req.Header.Del("Authorization")
-			req.Header.Del("Cookie")
-			if !sameTargetScope(&cleanRoot, req.URL) {
-				if req.URL.Hostname() != "" {
-					crossHostRedirect = strings.ToLower(req.URL.Host)
-				}
-				redirects = append(redirects, req.URL.String())
-				return http.ErrUseLastResponse
-			}
-			if len(via) >= 4 {
-				return http.ErrUseLastResponse
-			}
-			redirects = append(redirects, req.URL.String())
-			if res := intercept.GateRenderedURL(reqCtx, "target_fingerprint", req.URL.String()); res.Code != "" {
-				return fmt.Errorf("redirect gated: %s", res.Reason)
-			}
-			return nil
-		},
+	probe, err := s.newTargetProbe(reqCtx, &cleanRoot)
+	if err != nil {
+		return nil, 0, err
 	}
+	defer probe.close()
+	client := probe.client
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, sanitizedURL, nil)
 	if err != nil {
@@ -190,7 +171,7 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		seenLinks[l] = true
 		links = append(links, l)
 	}
-	canonicalHost := crossHostRedirect
+	canonicalHost := probe.crossHostRedirect
 	if m := htmlCanonicalLinkRe.FindStringSubmatch(bodyStr); len(m) == 2 {
 		addLink(m[1])
 		if cu, cerr := url.Parse(m[1]); cerr == nil && cu.Hostname() != "" {
@@ -265,7 +246,7 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		ContentType:   ct,
 		Title:         title,
 		Server:        resp.Header.Get("Server"),
-		Redirects:     redirects,
+		Redirects:     probe.redirects,
 		Links:         links,
 		ProbePaths:    probePaths,
 		ProbeExists:   probeExists,
@@ -311,6 +292,59 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 	}
 	return fp, factID, nil
 }
+
+// targetProbe is the HTTP client of one fingerprint run and what its redirect
+// policy recorded.
+type targetProbe struct {
+	client *http.Client
+	// redirects are the Location targets seen, followed or not.
+	redirects []string
+	// crossHostRedirect is the last redirect target outside the scope of the root.
+	crossHostRedirect string
+}
+
+// newTargetProbe builds the client of a fingerprint run for the root URL. ctx
+// carries the target scope the redirect hops are gated under. The client leaves
+// the way the agents' traffic does (targetEgressTransport); when that way
+// cannot be used it returns an error rather than a client that connects
+// directly.
+func (s *Server) newTargetProbe(ctx context.Context, root *url.URL) (*targetProbe, error) {
+	tr, err := s.m.targetEgressTransport()
+	if err != nil {
+		return nil, fmt.Errorf("target_fingerprint: %w", err)
+	}
+	p := &targetProbe{}
+	p.client = &http.Client{
+		Timeout: 3 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			req.URL.User = nil
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			if !sameTargetScope(root, req.URL) {
+				if req.URL.Hostname() != "" {
+					p.crossHostRedirect = strings.ToLower(req.URL.Host)
+				}
+				p.redirects = append(p.redirects, req.URL.String())
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= 4 {
+				return http.ErrUseLastResponse
+			}
+			p.redirects = append(p.redirects, req.URL.String())
+			if res := intercept.GateRenderedURL(ctx, "target_fingerprint", req.URL.String()); res.Code != "" {
+				return fmt.Errorf("redirect gated: %s", res.Reason)
+			}
+			return nil
+		},
+	}
+	if tr != nil { // no proxy configured: the default transport, as before
+		p.client.Transport = tr
+	}
+	return p, nil
+}
+
+// close drops the connections the client left idle.
+func (p *targetProbe) close() { p.client.CloseIdleConnections() }
 
 func probeHeadThenGet(ctx context.Context, client *http.Client, target string) int {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
