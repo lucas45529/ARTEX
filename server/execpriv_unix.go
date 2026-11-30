@@ -794,6 +794,17 @@ func InstallBashShim(p ExecPrivilege) error {
 	if !p.Enabled {
 		return nil
 	}
+	// The shim compares this with the working directory the kernel reports, which
+	// has no symlink in it: unresolved, every working directory would look like one
+	// outside all scopes. Without a data directory there are no scopes.
+	data := ""
+	if p.DataDir != "" {
+		real, err := filepath.EvalSymlinks(p.DataDir)
+		if err != nil {
+			return fmt.Errorf("resolve the data directory: %w", err)
+		}
+		data = real
+	}
 	realBash, err := exec.LookPath("bash")
 	if err != nil {
 		return fmt.Errorf("bash is needed for the agent shell: %w", err)
@@ -825,16 +836,8 @@ func InstallBashShim(p ExecPrivilege) error {
 	if err := os.Setenv(envExecGID, execIDString(p.GID)); err != nil {
 		return err
 	}
-	if p.DataDir != "" {
-		// The shim compares this with the working directory the kernel reports, which
-		// has no symlink in it.
-		data := p.DataDir
-		if real, err := filepath.EvalSymlinks(data); err == nil {
-			data = real
-		}
-		if err := os.Setenv(envExecScopes, execIDString(p.GID)+":"+data); err != nil {
-			return err
-		}
+	if err := os.Setenv(envExecScopes, execIDString(p.GID)+":"+data); err != nil {
+		return err
 	}
 	return os.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
@@ -923,9 +926,10 @@ func publishShellEnvDefault(env []string) {
 //
 // The working directory, which the server sets, names the run: when it lies in an
 // execution scope the shell gets that scope's gid and home, and when it lies under
-// tasks/ or sessions/ but names no scope the shell does not start. The proxy and CA
-// trust variables the agents' shells currently get are added where the environment has
-// none of that name.
+// tasks/ or sessions/ but names no scope the shell does not start, and neither does it
+// without the record of where the scopes lie (envExecScopes). The proxy and CA trust
+// variables the agents' shells currently get are set over what the server's own
+// environment holds under those names, as the environment of a run is.
 //
 // Only a shim the server itself started does this: it is root, and its environment
 // lacks the mark of a run (envExecRun). A nested shell is neither, and the agent
@@ -934,7 +938,12 @@ func adoptWorkDirRun() error {
 	if os.Geteuid() != 0 || os.Getenv(envExecRun) != "" {
 		return nil
 	}
-	if shared, data, ok := strings.Cut(os.Getenv(envExecScopes), ":"); ok && data != "" {
+	shared, data, ok := strings.Cut(os.Getenv(envExecScopes), ":")
+	if !ok {
+		return fmt.Errorf("%s is not set: the execution scope of the run is unknown", envExecScopes)
+	}
+	// An empty data directory part: the server has none, and so no scopes.
+	if data != "" {
 		execGID, err := strconv.ParseUint(shared, 10, 32)
 		if err != nil {
 			return fmt.Errorf("%s names no executor gid", envExecScopes)
@@ -964,9 +973,6 @@ func adoptWorkDirRun() error {
 	for _, kv := range strings.Split(os.Getenv(envExecShellEnv), "\n") {
 		name, value, ok := strings.Cut(kv, "=")
 		if !ok || !shellEnvDefaultNames[name] {
-			continue
-		}
-		if _, set := os.LookupEnv(name); set {
 			continue
 		}
 		if err := os.Setenv(name, value); err != nil {

@@ -660,6 +660,19 @@ grep NoNewPrivs /proc/self/status
 	}
 }
 
+// bashToolIn runs command with the library's Bash tool in dir, with env as the
+// environment of the run (nil: none, the way Monitor and a session without a shell
+// environment start a shell), and returns what the tool hands the model.
+func bashToolIn(t *testing.T, dir, command string, env []string) string {
+	t.Helper()
+	in, _ := json.Marshal(map[string]string{"command": command})
+	res, err := actool.NewBash().Call(context.Background(), in, &actool.ToolContext{WorkingDir: dir, Env: env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.Flatten()
+}
+
 // A shell the library starts without the environment of its run: the Monitor tool
 // always, the Bash tool of a session that has no shell environment (the main agent,
 // a subagent). The shim finds the run in the working directory the server set: the
@@ -710,12 +723,7 @@ echo end
 	}
 	bash := func(dir, command string, env []string) string {
 		t.Helper()
-		in, _ := json.Marshal(map[string]string{"command": command})
-		res, err := actool.NewBash().Call(context.Background(), in, &actool.ToolContext{WorkingDir: dir, Env: env})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return res.Flatten()
+		return bashToolIn(t, dir, command, env)
 	}
 
 	t.Run("Monitor", func(t *testing.T) {
@@ -804,6 +812,57 @@ echo "other=$(cd '%[2]s' 2>/dev/null && env -u %[1]s bash -c 'id -g'; echo rc=$?
 		}
 	})
 
+	// What the server's own environment says about a proxy does not outrank the
+	// record: a run gets its proxy over the server's as well, the Bash tool puts the
+	// environment of the run on top of the server's.
+	t.Run("the record outranks a proxy variable of the server", func(t *testing.T) {
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:5")
+		out := bash(a.run, `echo "proxy=$HTTP_PROXY all=$ALL_PROXY"`, nil)
+		if want := "proxy=http://127.0.0.1:9 all=socks5h://127.0.0.1:9\n"; !strings.Contains(out, want) {
+			t.Errorf("want %q in:\n%s", want, out)
+		}
+	})
+
+	// Without the record of where the scopes lie the shim cannot tell the scope of
+	// the run. Nothing starts then, in a run directory or anywhere else, rather than
+	// a shell with the shared identity.
+	t.Run("without the scope record nothing starts", func(t *testing.T) {
+		record := os.Getenv(envExecScopes)
+		t.Cleanup(func() { os.Setenv(envExecScopes, record) })
+		ran := filepath.Join(f.tmp, "no-record-ran")
+		for _, tc := range []struct {
+			name  string
+			unset bool
+			value string
+		}{
+			{name: "unset", unset: true},
+			{name: "empty", value: ""},
+			{name: "no data directory part", value: fmt.Sprint(DefaultExecGID)},
+			{name: "no executor gid", value: ":" + f.data},
+		} {
+			if tc.unset {
+				os.Unsetenv(envExecScopes)
+			} else {
+				os.Setenv(envExecScopes, tc.value)
+			}
+			for _, dir := range []string{a.run, f.data} {
+				out := bash(dir, "touch "+ran+"; id -g", nil)
+				if _, err := os.Stat(ran); err == nil {
+					os.Remove(ran)
+					t.Errorf("%s: a shell ran in %s:\n%s", tc.name, dir, out)
+				}
+				if !strings.Contains(out, "agent process not started") {
+					t.Errorf("%s: want the shim's refusal for %s in the output:\n%s", tc.name, dir, out)
+				}
+			}
+		}
+		// Control: with the record back the same call starts in its scope.
+		os.Setenv(envExecScopes, record)
+		if out := bash(a.run, "id -g", nil); !strings.Contains(out, fmt.Sprint(a.gid)) {
+			t.Errorf("with the record back: want gid %d in:\n%s", a.gid, out)
+		}
+	})
+
 	// No proxy for the agents: the record is gone and such a shell goes direct as well.
 	t.Run("no proxy", func(t *testing.T) {
 		publishShellEnvDefault(nil)
@@ -815,6 +874,43 @@ echo "other=$(cd '%[2]s' 2>/dev/null && env -u %[1]s bash -c 'id -g'; echo rc=$?
 			t.Errorf("want %q in:\n%s", want, out)
 		}
 	})
+}
+
+// A server without a data directory has no execution scopes: its shim says so, and a
+// shell without the environment of a run keeps the configured executor identity
+// there instead of being refused for a missing record.
+func TestShimWithoutADataDirectoryKeepsTheSharedIdentityAsRoot(t *testing.T) {
+	f := newScopeFixture(t)
+	p := f.priv
+	p.DataDir = ""
+	if err := InstallBashShim(p); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(filepath.SplitList(os.Getenv("PATH"))[0]) })
+	if got, want := os.Getenv(envExecScopes), fmt.Sprint(DefaultExecGID)+":"; got != want {
+		t.Fatalf("scope record %q, want %q", got, want)
+	}
+	out := bashToolIn(t, f.tmp, `echo "ids=$(id -u):$(id -g):$(id -G)"`, nil)
+	if want := fmt.Sprintf("ids=%d:%d:%d\n", DefaultExecUID, DefaultExecGID, DefaultExecGID); !strings.Contains(out, want) {
+		t.Errorf("want %q in:\n%s", want, out)
+	}
+}
+
+// The shim compares the data directory with the path the kernel reports for a working
+// directory. A data directory that cannot be resolved would make every working
+// directory look like one outside all scopes, so the shim is not installed then.
+func TestInstallBashShimNeedsAResolvableDataDirectoryAsRoot(t *testing.T) {
+	f := newScopeFixture(t)
+	p := f.priv
+	p.DataDir = filepath.Join(f.tmp, "no-such-data-directory")
+	path := os.Getenv("PATH")
+	if err := InstallBashShim(p); err == nil {
+		os.RemoveAll(filepath.SplitList(os.Getenv("PATH"))[0])
+		t.Fatal("the shim was installed for a data directory that does not exist")
+	}
+	if got := os.Getenv("PATH"); got != path {
+		t.Errorf("PATH changed to %q although the shim was not installed", got)
+	}
 }
 
 // A staged upload is read by the path the task description carries. An agent process
