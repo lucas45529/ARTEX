@@ -64,6 +64,17 @@ function studioTextModel(model: string) {
   return /^deepseek-studio(?:-|$)/i.test(model.trim());
 }
 
+// The profile list to show after a quiet look at the server: the server's list
+// when it only adds profiles to the shown one, otherwise the shown list itself.
+// An added profile cannot change what an open chat resolves to. A removed or
+// edited one can, and it has to arrive together with agents and conversations,
+// which is what the page's own load does.
+export function profilesWithAdditions<T extends { id: string | number }>(shown: T[], server: T[]): T[] {
+  if (server.length <= shown.length) return shown;
+  const current = new Map(server.map((item) => [String(item.id), JSON.stringify(item)]));
+  return shown.every((item) => current.get(String(item.id)) === JSON.stringify(item)) ? server : shown;
+}
+
 type ChatProfile = { id: string; model: string; is_default: boolean };
 
 export function chatProfileRoute<T extends ChatProfile>(

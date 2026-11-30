@@ -24,7 +24,7 @@ import { toast } from "sonner";
 import { InlineStudioChat } from "@/components/inline-studio-chat";
 import { ArchivedStudioTurns, SavedStudioChat, type Drafts } from "@/components/saved-studio-chat";
 import { studioChatRole, studioContext, type StudioChatRole, type StudioProfile } from "@/lib/studio-text";
-import { chatProfileRoute, conversationProfileSelection, miMoStudioModel, studioSelectionKey } from "@/lib/studio-text";
+import { chatProfileRoute, conversationProfileSelection, miMoStudioModel, profilesWithAdditions, studioSelectionKey } from "@/lib/studio-text";
 import { Composer } from "@/components/chat-composer";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -126,6 +126,10 @@ function LiveBadge() {
   );
 }
 
+// Asks the page to look for profiles added since it loaded (settings in another
+// window, the API). The profile menu calls it when it opens.
+const ProfileAdditions = React.createContext<() => void>(() => undefined);
+
 // LLMProfileRow shows the active LLM config below the composer and lets the user
 // switch it via a Popover. `selected` is the profile id or null for default.
 function LLMProfileRow({
@@ -142,6 +146,11 @@ function LLMProfileRow({
   rightSlot?: React.ReactNode;
 }) {
   const [open, setOpen] = React.useState(false);
+  const lookForAdditions = React.useContext(ProfileAdditions);
+  const openChange = (next: boolean) => {
+    if (next) lookForAdditions();
+    setOpen(next);
+  };
   const activeDefault = profiles.find((p) => p.is_default);
   const current = selected != null ? profiles.find((p) => Number(p.id) === selected) : null;
   const label = current
@@ -156,7 +165,7 @@ function LLMProfileRow({
       <span className="truncate text-muted-foreground/70 text-xs" title={label}>
         {label}
       </span>
-      <Popover open={open} onOpenChange={disabled ? undefined : setOpen}>
+      <Popover open={open} onOpenChange={disabled ? undefined : openChange}>
         <PopoverTrigger asChild>
           <button
             type="button"
@@ -168,7 +177,7 @@ function LLMProfileRow({
           </button>
         </PopoverTrigger>
         {/* A long list stays inside the window and scrolls: the popper only shifts sideways. */}
-        <PopoverContent align="start" collisionPadding={8} className="max-h-(--radix-popover-content-available-height) w-64 overflow-y-auto p-1">
+        <PopoverContent align="start" collisionPadding={8} className="max-h-(--radix-popover-content-available-height) w-64 overflow-y-auto overflow-x-hidden p-1">
           <p className="text-muted-foreground px-2 py-1 text-[11px] font-medium">{t("Select an LLM profile")}</p>
           {/* default option */}
           <button
@@ -1173,22 +1182,11 @@ export default function ChatPage() {
   React.useEffect(() => {
     reloadProfiles();
   }, [reloadProfiles]);
-  // Profiles are also changed outside this page (settings, API). Coming back to
-  // the window refreshes the list quietly; an unchanged list keeps its identity,
-  // so nothing re-renders, and a failed request keeps what is shown.
-  React.useEffect(() => {
-    const refresh = () => {
-      if (document.visibilityState !== "visible") return;
-      void api.llmProfiles().then((items) => {
-        setProfiles((shown) => (JSON.stringify(shown) === JSON.stringify(items) ? shown : items));
-      }).catch(() => { /* The list on screen stays. */ });
-    };
-    window.addEventListener("focus", refresh);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      window.removeEventListener("focus", refresh);
-      document.removeEventListener("visibilitychange", refresh);
-    };
+  // Profiles are also added outside this page. Opening the profile menu looks
+  // for them; a failed request, an unchanged list and anything but additions
+  // leave what is shown as it is.
+  const lookForAddedProfiles = React.useCallback(() => {
+    void api.llmProfiles().then((items) => setProfiles((shown) => profilesWithAdditions(shown, items))).catch(() => { /* The list on screen stays. */ });
   }, []);
 
   // One list poll supplies runtime state for all sidebar rows, including the
@@ -1432,6 +1430,7 @@ export default function ChatPage() {
   const cancelRename = React.useCallback(() => setRenamingId(null), []);
 
   return (
+    <ProfileAdditions value={lookForAddedProfiles}>
     <div
       data-content-padding="false"
       className="flex h-[calc(100svh-3rem)] min-w-0 flex-col overflow-hidden p-3 sm:p-4 md:h-[calc(100svh-4rem)] md:p-6"
@@ -1674,5 +1673,6 @@ export default function ChatPage() {
         </AlertDialogContent>
       </AlertDialog>
     </div>
+    </ProfileAdditions>
   );
 }

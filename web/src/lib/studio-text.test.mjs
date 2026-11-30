@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { archiveContainsPair, chatProfileRoute, conversationProfileSelection, preferredStudioProfile, studioContext, studioProfiles, studioRequest, studioTimeline } from "./studio-text.ts";
+import { archiveContainsPair, chatProfileRoute, conversationProfileSelection, preferredStudioProfile, profilesWithAdditions, studioContext, studioProfiles, studioRequest, studioTimeline } from "./studio-text.ts";
 
 test("inline chat gates missing profiles and separates pinned, explicitly selected and default Studio", () => {
   const general = { id: "11", model: "example", is_default: false };
@@ -193,4 +193,42 @@ test("loading an existing Auto MiMo chat preserves its persisted ID without chan
  assert.equal(conversationProfileSelection(profiles, 3, 4, "auto"), 4);
  assert.equal(conversationProfileSelection(profiles, null, 1, "auto"), 1);
  assert.equal(conversationProfileSelection(profiles, undefined, null, "auto"), null);
+});
+
+test("a quiet look at the server takes over added profiles and nothing else", () => {
+  const profile = (id, extra = {}) => ({ id: String(id), name: `p${id}`, model: "example", is_default: id === 1, ...extra });
+  const shown = [profile(1), profile(2), profile(3)];
+  const copy = () => shown.map((item) => ({ ...item }));
+
+  // added at the end, in the middle of the ids, in front, and several at once
+  for (const server of [[...copy(), profile(4)], [profile(1), profile(2), profile(2.5), profile(3)], [profile(0), ...copy()], [...copy(), profile(4), profile(5)]]) {
+    assert.equal(profilesWithAdditions(shown, server), server);
+  }
+  // nothing shown yet: the first profiles are additions
+  const first = [profile(1)];
+  assert.equal(profilesWithAdditions([], first), first);
+
+  // the same list keeps its identity
+  assert.equal(profilesWithAdditions(shown, copy()), shown);
+  assert.equal(profilesWithAdditions([], []).length, 0);
+
+  // a removed profile stays on screen: first, middle, last, all of them
+  for (const server of [[profile(2), profile(3)], [profile(1), profile(3)], [profile(1), profile(2)], []]) {
+    assert.equal(profilesWithAdditions(shown, server), shown);
+  }
+  // removed and added in one go is not an addition, whatever the count says
+  assert.equal(profilesWithAdditions(shown, [profile(1), profile(3), profile(4)]), shown);
+  assert.equal(profilesWithAdditions(shown, [profile(1), profile(3), profile(4), profile(5)]), shown);
+  // an edited profile or a moved default next to an addition changes nothing either
+  assert.equal(profilesWithAdditions(shown, [profile(1), profile(2, { model: "other" }), profile(3), profile(4)]), shown);
+  assert.equal(profilesWithAdditions(shown, [profile(1, { is_default: false }), profile(2), profile(3), profile(4, { is_default: true })]), shown);
+
+  // what the open chat resolves to is the same before and after
+  const agent = { key: "recon", llm_profile_id: 2 };
+  const after = profilesWithAdditions(shown, [profile(1), profile(3)]);
+  assert.deepEqual(chatProfileRoute(after, null, agent), { mode: "agent" });
+  assert.deepEqual(chatProfileRoute(after, 2, {}), { mode: "agent" });
+  // an answer that is older than the list on screen does not take profiles away
+  const grown = profilesWithAdditions(shown, [...copy(), profile(4)]);
+  assert.equal(profilesWithAdditions(grown, copy()), grown);
 });
