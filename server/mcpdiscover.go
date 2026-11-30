@@ -6,6 +6,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/mcphttp"
 	"github.com/Autumn-27/norma/mcp"
@@ -27,14 +28,13 @@ func connectMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (mcpCl
 		if m.Command == "" {
 			return nil, fmt.Errorf("stdio transport is missing a command")
 		}
-		// The stdio command runs as the executor identity (see execpriv.go).
-		command, args, err := execDropCommand(priv, m.Command, jsonStrSlice(m.Args))
+		// The stdio command runs as the executor identity, in the scope of the run
+		// that connects it (see execpriv.go and mcpStdioLaunch).
+		command, args, env, err := mcpStdioLaunch(ctx, priv, m)
 		if err != nil {
 			return nil, err
 		}
-		// The drop shim rebuilds the environment from the allowlist; the configured
-		// variables of the server are named so it keeps them.
-		return mcp.NewStdioClient(ctx, m.Name, command, withExecKeep(priv, jsonStrMap(m.Env)), args...)
+		return mcp.NewStdioClient(ctx, m.Name, command, env, args...)
 	case "http":
 		if m.URL == "" {
 			return nil, fmt.Errorf("http transport is missing a URL")
@@ -49,6 +49,28 @@ func connectMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (mcpCl
 	default:
 		return nil, fmt.Errorf("unknown transport %q", m.Transport)
 	}
+}
+
+// mcpStdioLaunch is what starts the stdio MCP server m for the run in ctx: the command
+// and arguments (the drop shim around them when agent processes run as the executor)
+// and the environment entries the client adds. The server starts in the execution
+// scope of the run (execscope.go): the scope's gid, and the scope's home passed on to
+// the shim, which rebuilds the rest of the environment from the allowlist and keeps
+// the variables the server is configured with. A connection that belongs to no run
+// (the settings page tests one) keeps the shared executor identity. It fails when
+// the run's scope cannot be determined, and then nothing starts.
+func mcpStdioLaunch(ctx context.Context, priv ExecPrivilege, m *db.MCPServer) (command string, args []string, env map[string]string, err error) {
+	priv, err = priv.forRun(agent.RunInfoFrom(ctx))
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("no execution scope for this run: %w", err)
+	}
+	command, args, err = execDropCommand(priv, m.Command, jsonStrSlice(m.Args))
+	if err != nil {
+		return "", nil, nil, err
+	}
+	// The drop shim rebuilds the environment from the allowlist; the configured
+	// variables of the server are named so it keeps them.
+	return command, args, withScopeEnv(priv, withExecKeep(priv, jsonStrMap(m.Env))), nil
 }
 
 // discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool

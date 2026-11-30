@@ -41,7 +41,17 @@ func checkDir(t *testing.T, path string, gid uint32, mode os.FileMode) {
 
 const (
 	parentDirMode = os.FileMode(0o755)
-	leafDirMode   = 0o775 | os.ModeSetgid
+	leafDirMode   = 0o770 | os.ModeSetgid
+)
+
+// The scope gids of the tasks and sessions these tests use: 20000 plus the task id,
+// 60000 plus the number of the session. They are spelled out, not computed with
+// scopeGIDFor, so what the tests expect does not move with the code they check.
+const (
+	task1GID = 20001
+	task2GID = 20002
+	task3GID = 20003
+	conv3GID = 60003
 )
 
 // PrepareExecPrivilege and ensureRunDir, for a task with a main agent and a worker
@@ -60,9 +70,11 @@ func TestRunDirLayoutAsRoot(t *testing.T) {
 		for _, dir := range []string{filepath.Join(f.data, "tasks"), filepath.Join(f.data, "sessions"), task} {
 			checkDir(t, dir, 0, parentDirMode)
 		}
-		for _, dir := range []string{mainDir, worker, session} {
-			checkDir(t, dir, DefaultExecGID, leafDirMode)
-		}
+		// The main agent and the worker of a task share the gid of the task; the
+		// session has one of its own.
+		checkDir(t, mainDir, task1GID, leafDirMode)
+		checkDir(t, worker, task1GID, leafDirMode)
+		checkDir(t, session, conv3GID, leafDirMode)
 	}
 	check()
 	// A later run of the same agents finds the directories and leaves them so.
@@ -79,13 +91,13 @@ func TestRunDirLayoutAsRoot(t *testing.T) {
 	if err := os.WriteFile(file, []byte("x"), 0o666); err != nil {
 		t.Fatal(err)
 	}
-	checkDir(t, uploads, DefaultExecGID, 0o755|os.ModeSetgid)
+	checkDir(t, uploads, task1GID, 0o755|os.ModeSetgid)
 	fi, err := os.Lstat(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st := fi.Sys().(*syscall.Stat_t); st.Gid != DefaultExecGID || fi.Mode().Perm() != 0o664 {
-		t.Errorf("%s: %v gid %d, want 0664 with gid %d", file, fi.Mode(), st.Gid, DefaultExecGID)
+	if st := fi.Sys().(*syscall.Stat_t); st.Gid != task1GID || fi.Mode().Perm() != 0o664 {
+		t.Errorf("%s: %v gid %d, want 0664 with gid %d", file, fi.Mode(), st.Gid, task1GID)
 	}
 }
 
@@ -136,7 +148,7 @@ attempt("chmod_worker", lambda: os.chmod(worker, 0o777))
 	}
 	t.Logf("executor probe output:\n%s", out)
 	for _, want := range []string{
-		fmt.Sprintf("uid=%d gid=%d\n", DefaultExecUID, DefaultExecGID),
+		fmt.Sprintf("uid=%d gid=%d\n", DefaultExecUID, task1GID),
 		"cwd=" + f.work + "\n",
 		"own_write=done\n",
 		"chmod_task=EPERM\n", "chmod_worker=EPERM\n",
@@ -171,8 +183,8 @@ attempt("chmod_worker", lambda: os.chmod(worker, 0o777))
 		}
 	}
 	checkDir(t, task, 0, parentDirMode)
-	checkDir(t, worker, DefaultExecGID, leafDirMode)
-	checkDir(t, f.work, DefaultExecGID, leafDirMode)
+	checkDir(t, worker, task1GID, leafDirMode)
+	checkDir(t, f.work, task1GID, leafDirMode)
 }
 
 // A data directory written before this layout: the task directory was the main
@@ -228,12 +240,12 @@ func TestRunDirLayoutOnExistingTreeAsRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDir(t, task, 0, parentDirMode)
-	checkDir(t, oldWorker, DefaultExecGID, leafDirMode)
-	checkDir(t, nested, DefaultExecGID, 0o770|os.ModeSetgid)
+	checkDir(t, oldWorker, task2GID, leafDirMode)
+	checkDir(t, nested, task2GID, 0o770|os.ModeSetgid)
 	// The file of the task directory is not moved and is shared like the worker's.
 	for _, file := range []string{workerFile, oldFile} {
-		if mode, g := stat(file); mode.Perm() != 0o660 || g != DefaultExecGID {
-			t.Errorf("%s: %v gid %d, want 0660 with gid %d", file, mode, g, DefaultExecGID)
+		if mode, g := stat(file); mode.Perm() != 0o660 || g != task2GID {
+			t.Errorf("%s: %v gid %d, want 0660 with gid %d", file, mode, g, task2GID)
 		}
 	}
 	// The planted link is still a link; creating the main run directory through it
@@ -313,9 +325,9 @@ func TestTaskArchiveRestoreRunDirOwnershipAsRoot(t *testing.T) {
 
 	checkDir(t, filepath.Join(f.data, "tasks"), 0, parentDirMode)
 	checkDir(t, task, 0, parentDirMode)
-	checkDir(t, f.work, DefaultExecGID, leafDirMode)
-	checkDir(t, worker, DefaultExecGID, leafDirMode)
-	checkDir(t, filepath.Join(f.work, "uploads"), DefaultExecGID, 0o770|os.ModeSetgid)
+	checkDir(t, f.work, task1GID, leafDirMode)
+	checkDir(t, worker, task1GID, leafDirMode)
+	checkDir(t, filepath.Join(f.work, "uploads"), task1GID, 0o770|os.ModeSetgid)
 	for path, want := range files {
 		got, err := os.ReadFile(path)
 		if err != nil || string(got) != want {
@@ -325,22 +337,27 @@ func TestTaskArchiveRestoreRunDirOwnershipAsRoot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st := fi.Sys().(*syscall.Stat_t); st.Gid != DefaultExecGID || fi.Mode().Perm()&0o060 != 0o060 {
-			t.Errorf("%s: %v gid %d, want group read/write with gid %d", path, fi.Mode(), st.Gid, DefaultExecGID)
+		if st := fi.Sys().(*syscall.Stat_t); st.Gid != task1GID || fi.Mode().Perm()&0o060 != 0o060 {
+			t.Errorf("%s: %v gid %d, want group read/write with gid %d", path, fi.Mode(), st.Gid, task1GID)
 		}
 	}
 	// The spill directory is back for the executor to read, and not to write.
 	checkDir(t, filepath.Join(f.data, "spill", "tasks"), 0, parentDirMode)
-	checkDir(t, spillDir, DefaultExecGID, 0o750)
+	checkDir(t, spillDir, task1GID, 0o750)
 	if fi, err := os.Lstat(spillFile); err != nil {
 		t.Fatal(err)
-	} else if st := fi.Sys().(*syscall.Stat_t); fi.Mode() != 0o640 || st.Uid != 0 || st.Gid != DefaultExecGID {
-		t.Errorf("%s: %v uid %d gid %d, want 0640 root:%d", spillFile, fi.Mode(), st.Uid, st.Gid, DefaultExecGID)
+	} else if st := fi.Sys().(*syscall.Stat_t); fi.Mode() != 0o640 || st.Uid != 0 || st.Gid != task1GID {
+		t.Errorf("%s: %v uid %d gid %d, want 0640 root:%d", spillFile, fi.Mode(), st.Uid, st.Gid, task1GID)
 	}
 	// The executor works in the restored run directory again, and reads the spill.
 	c := exec.Command("sh", "-c", "echo more >> uploads/evidence.txt && echo new > after-restore.txt && test \"$(cat '"+spillFile+"')\" = 'spilled output' && ! touch '"+spillDir+"/planted' 2>/dev/null && id -u")
 	c.Dir = f.work
-	applyExecCredential(c, f.priv)
+	// As the scope of task 1, which is the group the restore gave the directories.
+	scope, err := f.priv.forDir(f.work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyExecCredential(c, scope)
 	out, err := c.CombinedOutput()
 	if err != nil || strings.TrimSpace(string(out)) != fmt.Sprint(DefaultExecUID) {
 		t.Fatalf("executor write in the restored run directory: %v\n%s", err, out)
@@ -388,8 +405,8 @@ func TestShareTaskDirLegacyEntriesAsRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDir(t, task, 0, parentDirMode)
-	checkDir(t, worker, DefaultExecGID, leafDirMode)
-	checkDir(t, uploads, DefaultExecGID, 0o770|os.ModeSetgid)
+	checkDir(t, worker, task3GID, leafDirMode)
+	checkDir(t, uploads, task3GID, 0o770|os.ModeSetgid)
 	checkFile := func(path string, gid uint32, mode os.FileMode) {
 		t.Helper()
 		fi, err := os.Lstat(path)
@@ -401,8 +418,8 @@ func TestShareTaskDirLegacyEntriesAsRoot(t *testing.T) {
 			t.Errorf("%s: %v uid %d gid %d, want %v root:%d", path, fi.Mode(), st.Uid, st.Gid, mode, gid)
 		}
 	}
-	checkFile(upload, DefaultExecGID, 0o660)
-	checkFile(notes, DefaultExecGID, 0o660)
+	checkFile(upload, task3GID, 0o660)
+	checkFile(notes, task3GID, 0o660)
 	// The links are still links and what they point to is unchanged.
 	for link := range links {
 		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
@@ -435,13 +452,14 @@ attempt("create_in_task", lambda: open(os.path.join(task, "planted"), "w").close
 attempt("read_trap", lambda: open(os.path.join(task, "old-dir", "inside.txt")).close())
 attempt("read_key", lambda: open(os.path.join(task, "old-key")).close())
 `
-	out, err := execPython(context.Background(), py, "probe", code, nil, f.work, []string{"TASK=" + task}, 30*time.Second, f.priv)
+	// The probe runs as the main agent of task 3, the scope the old entries belong to.
+	out, err := execPython(context.Background(), py, "probe", code, nil, agent.EnsureRunDir(f.data, 3, 0), []string{"TASK=" + task}, 30*time.Second, f.priv)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("executor probe output:\n%s", out)
 	for _, want := range []string{
-		fmt.Sprintf("uid=%d gid=%d\n", DefaultExecUID, DefaultExecGID),
+		fmt.Sprintf("uid=%d gid=%d\n", DefaultExecUID, task3GID),
 		"write_in_uploads=done\n", "append_upload=done\n", "notes=old\n", "read_notes=done\n",
 		"rename_worker=EACCES\n", "rmdir_worker=EACCES\n", "unlink_worker=EACCES\n",
 		"rename_uploads=EACCES\n", "unlink_notes=EACCES\n", "create_in_task=EACCES\n",
@@ -455,5 +473,5 @@ attempt("read_key", lambda: open(os.path.join(task, "old-key")).close())
 		t.Errorf("the probe failed:\n%s", out)
 	}
 	checkDir(t, task, 0, parentDirMode)
-	checkDir(t, worker, DefaultExecGID, leafDirMode)
+	checkDir(t, worker, task3GID, leafDirMode)
 }

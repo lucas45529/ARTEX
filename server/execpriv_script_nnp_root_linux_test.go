@@ -57,7 +57,8 @@ for line in open("/proc/self/status"):
 	}
 	t.Logf("probe output:\n%s", out)
 	for _, want := range []string{
-		fmt.Sprintf("uid=%d gid=%d groups=[%d]\n", DefaultExecUID, DefaultExecGID, DefaultExecGID),
+		// f.work is the run directory of task 1: its scope has the gid 20001.
+		fmt.Sprintf("uid=%d gid=%d groups=[%d]\n", DefaultExecUID, 20001, 20001),
 		"NoNewPrivs:\t1\n",
 	} {
 		if !strings.Contains(out, want) {
@@ -177,7 +178,11 @@ print("ENV=" + json.dumps(dict(os.environ)))
 	want := map[string]string{}
 	build := append(agentProcessEnv(f.priv), session...)
 	build = append(build, "TOOL_TARGET=example.com", "TOOL_PORT=8080")
-	build = append(build, execHomeEnv()...)
+	// f.work is the run directory of task 1: the script has the home of that scope, and
+	// the scope's gid and home for a shell it starts (the shim reads them).
+	gid, home := f.task1Scope()
+	build = append(build, homeEnvOf(home)...)
+	build = append(build, envExecGID+"="+fmt.Sprint(gid), envExecHome+"="+home)
 	for _, kv := range build {
 		k, v, _ := strings.Cut(kv, "=")
 		want[k] = v

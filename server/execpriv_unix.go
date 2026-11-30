@@ -26,6 +26,10 @@ const (
 	envExecUID  = "ARTEX_EXEC_UID"
 	envExecGID  = "ARTEX_EXEC_GID"
 	envExecHome = "ARTEX_EXEC_HOME"
+	// envExecDeny is set, with the reason, in the environment of a run whose execution
+	// scope cannot be determined (execscope_unix.go). The shims refuse to start while it
+	// is set: such a run must not get the shared executor identity.
+	envExecDeny = "ARTEX_EXEC_DENY"
 )
 
 // execHomeDir is the executor's home under the data directory. The server's HOME
@@ -37,9 +41,10 @@ func execPrivilegeSupported() bool { return true }
 
 func serverIsRoot() bool { return os.Geteuid() == 0 }
 
-// applyExecCredential runs c as the executor identity. The server's own children
-// (custom tools) use it directly; the Norma children go through the shims. Call it
-// after c.Env is set: it points HOME and XDG_CACHE_HOME at the executor's home.
+// applyExecCredential runs c as the executor identity p: the uid and gid of p, which
+// is the scope gid when p is a scoped copy (forDir), as its only group. The server's
+// own children (custom tools) use it directly; the Norma children go through the
+// shims. Call it after c.Env is set: it points HOME and XDG_CACHE_HOME at the home of p.
 func applyExecCredential(c *exec.Cmd, p ExecPrivilege) {
 	if !p.Enabled {
 		return
@@ -48,26 +53,49 @@ func applyExecCredential(c *exec.Cmd, p ExecPrivilege) {
 		c.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	c.SysProcAttr.Credential = &syscall.Credential{Uid: p.UID, Gid: p.GID, Groups: []uint32{p.GID}}
-	if home := execHomeEnv(); home != nil {
+	if home := p.homeEnv(); home != nil {
 		if c.Env == nil {
 			c.Env = os.Environ()
 		}
 		c.Env = append(c.Env, home...) // later entries win in exec.Cmd
 	}
+	if p.Home != "" {
+		// A shell the process starts passes through the shim as the identity it has: the
+		// shim has to read that identity, not the shared one, from the environment.
+		c.Env = append(c.Env, envExecGID+"="+execIDString(p.GID), envExecHome+"="+p.Home)
+	}
 }
 
-// execHomeEnv returns HOME and XDG_CACHE_HOME for an executor process, or nil when
-// PrepareExecPrivilege has not set up the home.
+// homeEnv returns HOME and XDG_CACHE_HOME for a process of p: the home of its scope,
+// or the shared executor home when p has none. It is nil when PrepareExecPrivilege
+// has not set up a home.
+func (p ExecPrivilege) homeEnv() []string {
+	if p.Home != "" {
+		return homeEnvOf(p.Home)
+	}
+	return execHomeEnv()
+}
+
+// execHomeEnv returns HOME and XDG_CACHE_HOME for an executor process from the home
+// the shims were given (ARTEX_EXEC_HOME), or nil when there is none.
 func execHomeEnv() []string {
 	home := os.Getenv(envExecHome)
 	if home == "" {
 		return nil
 	}
+	return homeEnvOf(home)
+}
+
+func homeEnvOf(home string) []string {
 	return []string{"HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, ".cache")}
 }
 
-// prepareExecHome creates the executor's home, owned by the executor, and records
-// its path for the shims and applyExecCredential.
+// prepareExecHome creates the shared executor home and records its path for the
+// shims and applyExecCredential. Unscoped agent processes use it (the shared browser,
+// a connection test). It is root:<executor gid> 0770, not the executor's own: every
+// scope runs as the executor uid, so a directory that uid owns is open to all of them
+// whatever its mode, and what an earlier start left in it stays behind this closed
+// directory. Each scope has a home of its own (execscope_unix.go).
 func prepareExecHome(p ExecPrivilege, dataDir string) error {
 	abs, err := filepath.Abs(dataDir)
 	if err != nil {
@@ -84,10 +112,10 @@ func prepareExecHome(p ExecPrivilege, dataDir string) error {
 	if !fi.IsDir() {
 		return fmt.Errorf("%s is not a directory", home)
 	}
-	if err := os.Lchown(home, int(p.UID), int(p.GID)); err != nil {
+	if err := os.Lchown(home, 0, int(p.GID)); err != nil {
 		return err
 	}
-	if err := os.Chmod(home, 0o700); err != nil {
+	if err := os.Chmod(home, 0o770); err != nil {
 		return err
 	}
 	return os.Setenv(envExecHome, home)
@@ -251,15 +279,17 @@ func prepareExecScript(p ExecPrivilege, path string) error {
 }
 
 // PrepareExecPrivilege sets up the state the executor needs before the server opens
-// its stores. Only the run directories are shared with the executor group (setgid,
-// group read/write, umask 002): tasks/<id>/main, tasks/<id>/i<N> and sessions/<id>.
-// Their parents (tasks/, sessions/ and tasks/<id>) are root:root 0755, so the
-// executor cannot create, rename or remove a run directory, and no run directory is
-// an ancestor of another. Inside a run directory new subdirectories inherit the
-// group. The entries a task directory held before this layout are shared with the
-// group too (shareTaskDir). Command-output spills leave the run directories for
-// <data>/spill, which the
-// executor group reads and cannot change (makeSpillDir). The key files and the
+// its stores. Only the run directories are shared, each with the group of its
+// execution scope (execscope.go) and with nobody else (setgid, group read/write,
+// umask 002): tasks/<id>/main, tasks/<id>/i<N> and sessions/<id>. Their parents
+// (tasks/, sessions/ and tasks/<id>) are root:root 0755, so the executor cannot
+// create, rename or remove a run directory, and no run directory is an ancestor of
+// another. Inside a run directory new subdirectories inherit the group. The entries
+// a task directory held before this layout belong to root with the task's group
+// (shareTaskDir). Command-output spills leave the run directories for <data>/spill,
+// which the scope's group reads and cannot change (makeSpillDir). The shared
+// executor home is closed to the scopes (prepareExecHome); each scope has a home of
+// its own (execscope_unix.go). The key files and the
 // config file (which can hold the database DSN) are restricted to root. Nothing
 // else under the data directory changes; directories a
 // root-only path needs are left as they are. It sets p.ScriptDir to the script
@@ -270,22 +300,51 @@ func PrepareExecPrivilege(p *ExecPrivilege, dataDir, keyDir, configPath string) 
 	if !p.Enabled {
 		return nil
 	}
-	gid := int(p.GID)
-	if err := shareRunDirs(dataDir, gid); err != nil {
-		return fmt.Errorf("share the run directories with the executor group: %w", err)
+	abs, err := filepath.Abs(dataDir)
+	if err != nil {
+		return err
 	}
-	agent.SetRunDirMaker(func(base, leaf string) error { return makeRunDir(base, leaf, gid) })
+	p.DataDir = abs
+	gid := int(p.GID)
+	if err := shareRunDirs(abs, gid); err != nil {
+		return fmt.Errorf("share the run directories with their scopes: %w", err)
+	}
+	// What the hooks below need of the privilege: the identity and where the scopes lie.
+	priv := *p
+	agent.SetRunDirMaker(func(base, leaf string) error {
+		scope, err := priv.scopeGIDOf(leaf)
+		if err != nil {
+			return err
+		}
+		return makeRunDir(base, leaf, scope)
+	})
 	agent.SetSpillDirMaker(
-		func(base, dir string) error { return makeSpillDir(base, dir, gid) },
-		func(dir string) error { return shareSpillFiles(dir, gid) },
+		func(base, dir string) error {
+			scope, err := priv.scopeGIDOf(dir)
+			if err != nil {
+				return err
+			}
+			return makeSpillDir(base, dir, scope)
+		},
+		func(dir string) error {
+			scope, err := priv.scopeGIDOf(dir)
+			if err != nil {
+				return err
+			}
+			return shareSpillFiles(dir, scope)
+		},
 	)
 	// The file tools open the paths the agent names inside the server: they do it as
-	// the executor too (agent/filetools_identity.go).
+	// the executor too, as the scope of the run's working directory
+	// (agent/filetools_identity.go). So do the Bash environment of a run and the
+	// agent's other hooks (execscope_unix.go).
 	if agent.FileToolIdentitySupported() {
 		agent.SetFileToolIdentity(&agent.FileToolIdentity{UID: p.UID, GID: p.GID})
+		agent.SetFileToolIdentityFor(priv.fileToolIdentityFor)
 	} else {
 		log.Printf("[exec] the agent's file tools keep the server's identity on this platform: only their path confinement applies")
 	}
+	agent.SetRunScope(priv.runScopeEnv)
 	if err := prepareExecHome(*p, dataDir); err != nil {
 		return fmt.Errorf("prepare the executor home: %w", err)
 	}
@@ -352,9 +411,9 @@ func ownByRoot(path string) error {
 	return nil
 }
 
-// runDirMode is the mode of a run directory: group-writable, and setgid so what is
-// created in it keeps the executor group.
-const runDirMode = 0o775 | os.ModeSetgid
+// runDirMode is the mode of a run directory: group-writable with no access for
+// others, and setgid so what is created in it keeps the scope's group.
+const runDirMode = 0o770 | os.ModeSetgid
 
 // setDirOwner makes dir root:gid with mode. dir is opened without following a
 // symlink and changed through the descriptor, so a planted link is refused and
@@ -372,28 +431,30 @@ func setDirOwner(dir string, gid int, mode os.FileMode) error {
 }
 
 // makeRunDir creates the run directory leaf below base. Every directory between
-// base and the leaf is root:root 0755, and the leaf alone is shared with the
-// executor group. A parent is set before the next level is touched: once it is
-// root-only, the executor cannot swap what is below it.
+// base and the leaf is root:root 0755, and the leaf alone belongs to the group gid,
+// the group of its scope. A parent is set before the next level is touched: once it
+// is root-only, the executor cannot swap what is below it.
 func makeRunDir(base, leaf string, gid int) error {
 	return makeLeafDir(base, leaf, gid, runDirMode)
 }
 
-// spillDirMode is the mode of a command-output spill directory: the executor group
-// reads what the server writes there and cannot create, rename or remove an entry.
+// spillDirMode is the mode of a command-output spill directory: the group of the
+// scope reads what the server writes there and cannot create, rename or remove an
+// entry.
 const spillDirMode = 0o750
 
 // makeSpillDir creates the spill directory dir below base (<base>/spill/tasks/<id>
-// or <base>/spill/sessions/<id>): root-owned with the executor as its group, below
-// root:root 0755 parents.
+// or <base>/spill/sessions/<id>): root-owned with the group gid, the group of its
+// scope, below root:root 0755 parents.
 func makeSpillDir(base, dir string, gid int) error {
 	return makeLeafDir(base, dir, gid, spillDirMode)
 }
 
-// shareSpillFiles lets the executor group read the spill files in dir. Norma writes
-// them 0600 and the agent reads them back with Bash, which runs as the executor:
-// each becomes root:gid 0640. The executor cannot write in dir, so every entry is a
-// file the server wrote; it is still opened without following a symlink.
+// shareSpillFiles lets the group gid, the group of the scope the spill directory dir
+// belongs to, read the spill files in it. Norma writes them 0600 and the agent reads
+// them back with Bash, which runs as the executor: each becomes root:gid 0640. The
+// executor cannot write in dir, so every entry is a file the server wrote; it is
+// still opened without following a symlink.
 func shareSpillFiles(dir string, gid int) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -421,15 +482,26 @@ func shareSpillFiles(dir string, gid int) error {
 
 // shareRestoredSpillDir puts the ownership back on a spill directory that was
 // restored from an archive: the package keeps neither owners nor directory modes.
+// The group is that of the scope the directory is named after.
 func shareRestoredSpillDir(p ExecPrivilege, dir string) error {
 	if !p.Enabled {
 		return nil
 	}
-	gid := int(p.GID)
-	if err := setDirOwner(dir, gid, spillDirMode); err != nil {
+	return shareSpillDir(dir, p.GID)
+}
+
+// shareSpillDir gives the spill directory dir (<spill>/tasks/<id> or
+// <spill>/sessions/<id>) and its files the group of the scope it is named after.
+// execGID is the configured executor gid, which no scope uses.
+func shareSpillDir(dir string, execGID uint32) error {
+	scope, err := scopeGIDFor(filepath.Base(filepath.Dir(dir)), filepath.Base(dir), execGID)
+	if err != nil {
+		return fmt.Errorf("spill directory %s: %w", dir, err)
+	}
+	if err := setDirOwner(dir, int(scope), spillDirMode); err != nil {
 		return err
 	}
-	return shareSpillFiles(dir, gid)
+	return shareSpillFiles(dir, int(scope))
 }
 
 // makeLeafDir creates the directory leaf below base with mode and the group gid.
@@ -458,11 +530,14 @@ func makeLeafDir(base, leaf string, gid int, leafMode os.FileMode) error {
 	return nil
 }
 
-// shareRunDirs applies the run-directory layout to what is on disk: tasks/ and
-// sessions/ become root:root 0755, each task directory too, and each run directory
-// (sessions/<id>, tasks/<id>/main, tasks/<id>/i<N>) is shared with the executor
-// group with what it holds, like the older entries of a task directory.
-func shareRunDirs(dataDir string, gid int) error {
+// shareRunDirs applies the run-directory layout to what is on disk, with execGID the
+// configured executor gid (which no scope uses): tasks/ and sessions/ become
+// root:root 0755, each task directory too, and each run directory (sessions/<id>,
+// tasks/<id>/main, tasks/<id>/i<N>) goes with what it holds to the group of its
+// scope, like the older entries of a task directory; so do the spill directories.
+// Whatever carried the shared executor gid before loses it. A directory whose name is
+// no task and no session has no scope: it becomes root-only and is left at that.
+func shareRunDirs(dataDir string, execGID int) error {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return err
 	}
@@ -483,10 +558,55 @@ func shareRunDirs(dataDir string, gid int) error {
 				continue
 			}
 			dir := filepath.Join(root, e.Name())
-			if sub == "tasks" {
-				err = shareTaskDir(dir, gid)
+			scope, serr := scopeGIDFor(sub, e.Name(), uint32(execGID))
+			switch {
+			case serr != nil:
+				err = setDirOwner(dir, 0, 0o700)
+			case sub == "tasks":
+				err = shareTaskDir(dir, execGID)
+			default:
+				err = shareRunDir(dir, int(scope))
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return shareSpillDirs(filepath.Join(dataDir, "spill"), uint32(execGID))
+}
+
+// shareSpillDirs applies the spill layout to what is on disk: spill/, spill/tasks and
+// spill/sessions that exist are root:root 0755, and each spill directory below them
+// goes to the group of its scope (shareSpillDir), or becomes root-only when its name
+// names none.
+func shareSpillDirs(spill string, execGID uint32) error {
+	if _, err := os.Lstat(spill); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err := setDirOwner(spill, 0, 0o755); err != nil {
+		return err
+	}
+	for _, sub := range []string{"tasks", "sessions"} {
+		root := filepath.Join(spill, sub)
+		if _, err := os.Lstat(root); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err := setDirOwner(root, 0, 0o755); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			dir := filepath.Join(root, e.Name())
+			if _, serr := scopeGIDFor(sub, e.Name(), execGID); serr != nil {
+				err = setDirOwner(dir, 0, 0o700)
 			} else {
-				err = shareRunDir(dir, gid)
+				err = shareSpillDir(dir, execGID)
 			}
 			if err != nil {
 				return err
@@ -496,14 +616,21 @@ func shareRunDirs(dataDir string, gid int) error {
 	return nil
 }
 
-// shareTaskDir makes a task directory root:root 0755 and shares the run directories
-// in it. Its other entries date from before this layout, when the task directory was
-// the main agent's working directory (uploads/, files the agent wrote there): they
-// stay where they are and are shared with the executor group again, as the whole
-// tree was. The task directory itself stays root-only, so the executor can change
-// what is inside such an entry and cannot rename, remove or add one. A symlink
-// among them is not followed.
-func shareTaskDir(taskDir string, gid int) error {
+// shareTaskDir makes a task directory root:root 0755 and moves the run directories in
+// it to the group of the task's scope, execGID being the configured executor gid. Its
+// other entries date from before this layout, when the task directory was the main
+// agent's working directory (uploads/, files the agent wrote there): they stay where
+// they are and go to the task's group too. The task directory itself stays
+// root-only, so the executor can change what is inside such an entry and cannot
+// rename, remove or add one. Every scope has the executor uid, so such an entry
+// would be open to all of them as its owner: it becomes root's, with no access for
+// others (closeToScope). A symlink among them is not followed.
+func shareTaskDir(taskDir string, execGID int) error {
+	scope, err := scopeGIDFor("tasks", filepath.Base(taskDir), uint32(execGID))
+	if err != nil {
+		return fmt.Errorf("task directory %s: %w", taskDir, err)
+	}
+	gid := int(scope)
 	if err := setDirOwner(taskDir, 0, 0o755); err != nil {
 		return err
 	}
@@ -514,7 +641,9 @@ func shareTaskDir(taskDir string, gid int) error {
 	for _, e := range entries {
 		path := filepath.Join(taskDir, e.Name())
 		if !agent.IsRunDirName(e.Name()) {
-			err = shareWithExecGroup(path, gid)
+			if err = shareWithExecGroup(path, gid); err == nil {
+				err = closeToScope(path, gid)
+			}
 		} else if e.IsDir() {
 			err = shareRunDir(path, gid)
 		}
@@ -525,12 +654,39 @@ func shareTaskDir(taskDir string, gid int) error {
 	return nil
 }
 
-// shareRunDir shares one run directory and what it holds with the executor group.
+// shareRunDir moves one run directory and what it holds to the group gid, the group
+// of its scope.
 func shareRunDir(leaf string, gid int) error {
 	if err := setDirOwner(leaf, gid, runDirMode); err != nil {
 		return err
 	}
 	return shareWithExecGroup(leaf, gid)
+}
+
+// closeToScope makes the entry path, which is reachable through a root-owned
+// directory, root's with the group gid and no access for others: the executor uid
+// that owned it is the uid of every scope. A symlink is not followed.
+func closeToScope(path string, gid int) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return os.Lchown(path, 0, gid)
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if err := f.Chown(0, gid); err != nil {
+		return err
+	}
+	mode := info.Mode().Perm() &^ 0o007
+	if info.IsDir() {
+		mode |= os.ModeSetgid
+	}
+	return f.Chmod(mode)
 }
 
 // shareRestoredTaskDir puts the run-directory layout back on a task directory that
@@ -542,7 +698,7 @@ func shareRestoredTaskDir(p ExecPrivilege, taskDir string) error {
 	return shareTaskDir(taskDir, int(p.GID))
 }
 
-// shareWithExecGroup gives the executor group the tree under root: the group owns
+// shareWithExecGroup gives the group gid the tree under root: the group owns
 // each entry and gets read/write (and traverse on directories), and directories set
 // the setgid bit so anything created below them keeps the group. The executor can
 // change entries in a run directory concurrently, so each entry is opened relative
@@ -682,6 +838,7 @@ func runBashShim(argv []string) {
 	// PR_SET_NO_NEW_PRIVS is per thread, so the thread that sets it must be the one
 	// that execs. The lock is never released: the process is replaced by exec.
 	runtime.LockOSThread()
+	refuseDeniedRun()
 	uid, gid, err := execIDsFromEnv()
 	if err != nil {
 		shimFail(err)
@@ -724,6 +881,7 @@ func enterExecutor(uid, gid int) error {
 // runDropShim handles: <uid> <gid> -- <command> <args...>.
 func runDropShim(args []string) {
 	runtime.LockOSThread() // same reason as runBashShim: the flag is per thread
+	refuseDeniedRun()
 	if len(args) < 3 || args[2] != "--" {
 		shimFail(errors.New("drop shim needs <uid> <gid> -- <command> [args]"))
 	}
@@ -745,6 +903,15 @@ func runDropShim(args []string) {
 		shimFail(err)
 	}
 	shimExec(target, args[3:])
+}
+
+// refuseDeniedRun stops a shim whose run has no execution scope: the server marked
+// its environment (envExecDeny) because the scope could not be determined, and the
+// run must not get the shared executor identity instead.
+func refuseDeniedRun() {
+	if why := os.Getenv(envExecDeny); why != "" {
+		shimFail(fmt.Errorf("the run has no execution scope: %s", why))
+	}
 }
 
 func execIDsFromEnv() (int, int, error) {

@@ -509,7 +509,14 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 // When agent processes run as the executor, the script goes to priv.ScriptDir
 // instead: the executor can write workDir, so it could make workDir/.tools a
 // symlink and have the server, which is root, create and chown a file through it.
+// The script runs in the execution scope of workDir (execscope.go): with that scope's
+// gid and home, from that scope's script directory, so no other scope can read it.
+// When the scope of workDir cannot be determined nothing runs.
 func execPython(ctx context.Context, interp, key, code string, params map[string]any, workDir string, sessionEnv []string, timeout time.Duration, priv ExecPrivilege) (string, error) {
+	priv, err := priv.forDir(workDir)
+	if err != nil {
+		return "", fmt.Errorf("no execution scope for %s: %w", workDir, err)
+	}
 	toolsDir := filepath.Join(workDir, ".tools")
 	if priv.Enabled {
 		if priv.ScriptDir == "" {

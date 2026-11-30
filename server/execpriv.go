@@ -43,6 +43,12 @@ type ExecPrivilege struct {
 	// PrepareExecPrivilege creates it and sets it: root-owned, outside the workspace
 	// tree the executor can write.
 	ScriptDir string
+	// DataDir is the absolute data directory. PrepareExecPrivilege sets it: the scope
+	// of a run is derived from where its directory lies below it (execscope.go).
+	DataDir string
+	// Home is the HOME of a scoped copy of the privilege (forDir); empty for the
+	// shared executor home.
+	Home string
 }
 
 // ResolveExecPrivilege turns the -exec-uid and -exec-gid options into an

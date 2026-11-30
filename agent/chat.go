@@ -201,7 +201,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 
 	var bashEnv []string
 	if !isOrchestrationChatAgent(agentKey) {
-		bashEnv = proxyEnv(c.proxyAddr, c.proxyCACert) // Bash subcommands go through the proxy + trust the CA by default
+		bashEnv = proxyEnv(c.proxyAddr, c.proxyCACert)   // Bash subcommands go through the proxy + trust the CA by default
+		bashEnv = scopedBashEnv(bashEnv, sessionWorkDir) // and run in the session's execution scope
 	}
 
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)

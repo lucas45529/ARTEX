@@ -74,7 +74,13 @@ func newExecRootFixture(t *testing.T) *execRootFixture {
 		t.Fatal(err)
 	}
 	// PrepareExecPrivilege sets them process-wide.
-	t.Cleanup(func() { agent.SetRunDirMaker(nil); agent.SetSpillDirMaker(nil, nil); agent.SetFileToolIdentity(nil) })
+	t.Cleanup(func() {
+		agent.SetRunDirMaker(nil)
+		agent.SetSpillDirMaker(nil, nil)
+		agent.SetFileToolIdentity(nil)
+		agent.SetFileToolIdentityFor(nil)
+		agent.SetRunScope(nil)
+	})
 	if err := PrepareExecPrivilege(&priv, dataDir, "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -102,18 +108,31 @@ if mkdir -p "$XDG_CACHE_HOME/probe" && echo ok > "$XDG_CACHE_HOME/probe/x"; then
 
 func (f *execRootFixture) check(t *testing.T, path, out string) {
 	t.Helper()
+	f.checkAs(t, path, out, DefaultExecGID, f.home)
+}
+
+// task1Scope is the scope of the run directory f.work, task 1: the gid and the home
+// its agent processes have. They are spelled out here and not derived with
+// scopeGIDFor, so the expectation does not move with the code it checks.
+func (f *execRootFixture) task1Scope() (gid uint32, home string) {
+	return 20001, filepath.Join(f.data, "exec-scope", "20001", "home")
+}
+
+// checkAs is check for a process with the group gid and the home home.
+func (f *execRootFixture) checkAs(t *testing.T, path, out string, gid uint32, home string) {
+	t.Helper()
 	for _, want := range []string{
-		fmt.Sprintf("uid=%d gid=%d groups=%d", DefaultExecUID, DefaultExecGID, DefaultExecGID),
+		fmt.Sprintf("uid=%d gid=%d groups=%d", DefaultExecUID, gid, gid),
 		"secret=denied",
 		"environ=denied",
-		"home=" + f.home + " cache=" + filepath.Join(f.home, ".cache"),
+		"home=" + home + " cache=" + filepath.Join(home, ".cache"),
 		"cache=written",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%s: want %q in the probe output:\n%s", path, want, out)
 		}
 	}
-	fi, err := os.Stat(filepath.Join(f.home, ".cache", "probe", "x"))
+	fi, err := os.Stat(filepath.Join(home, ".cache", "probe", "x"))
 	if err != nil {
 		t.Fatalf("%s: cache file missing: %v", path, err)
 	}
@@ -151,7 +170,30 @@ print(subprocess.run(["sh", "-c", os.environ["PROBE"]], capture_output=True, tex
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.check(t, "custom tool", out)
+	// The script runs in the working directory of task 1, so as the scope of task 1.
+	gid, home := f.task1Scope()
+	f.checkAs(t, "custom tool", out, gid, home)
+}
+
+// A custom tool that runs in no scope (the console's test run: its working directory is
+// outside tasks/ and sessions/) keeps the configured executor identity and the shared
+// home, and does not get a scope home or script directory made for it.
+func TestExecutorCustomToolWithoutScopeAsRoot(t *testing.T) {
+	f := newExecRootFixture(t)
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("python3 is needed for the custom-tool path: %v", err)
+	}
+	code := `import os, subprocess
+print(subprocess.run(["sh", "-c", os.environ["PROBE"]], capture_output=True, text=True).stdout)`
+	out, err := execPython(context.Background(), py, "probe", code, nil, f.data, []string{"PROBE=" + f.probe()}, 30*time.Second, f.priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "custom tool without scope", out)
+	if _, err := os.Lstat(filepath.Join(f.data, "exec-scope")); err == nil {
+		t.Error("a scope directory was made for a run that has no scope")
+	}
 }
 
 // The script of a custom tool is written to the root-owned script directory, not
@@ -165,22 +207,34 @@ func TestExecPythonScriptDirAsRoot(t *testing.T) {
 		t.Fatalf("python3 is needed for the custom-tool path: %v", err)
 	}
 	dataDir := filepath.Dir(f.secret)
-	dir := f.priv.ScriptDir
-	if dir != filepath.Join(dataDir, execScriptDir) {
-		t.Fatalf("script directory = %q, want %s under the data directory", dir, execScriptDir)
+	// The run directory is task 1's: its scripts go to the script directory of that
+	// scope, exec-scope/<gid>/scripts, which belongs to root:<scope gid>. The shared
+	// directory of the executor stays what it was and stays empty.
+	gid, _ := f.task1Scope()
+	if shared := f.priv.ScriptDir; shared != filepath.Join(dataDir, execScriptDir) {
+		t.Fatalf("script directory = %q, want %s under the data directory", shared, execScriptDir)
 	}
+	if _, err := f.priv.forDir(f.work); err != nil { // as execPython does before it writes
+		t.Fatal(err)
+	}
+	dir := filepath.Join(dataDir, "exec-scope", fmt.Sprint(gid), "scripts")
 	checkDir := func() {
 		t.Helper()
-		fi, err := os.Lstat(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		st := fi.Sys().(*syscall.Stat_t)
-		if !fi.IsDir() || st.Uid != 0 || st.Gid != DefaultExecGID || fi.Mode().Perm() != 0o750 || fi.Mode()&os.ModeSetgid != 0 {
-			t.Fatalf("script directory: mode %v uid %d gid %d, want a directory 0750 root:%d", fi.Mode(), st.Uid, st.Gid, DefaultExecGID)
-		}
-		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-			t.Fatalf("script directory holds %v (%v), want it empty", entries, err)
+		for _, d := range []struct {
+			path string
+			gid  uint32
+		}{{dir, gid}, {f.priv.ScriptDir, DefaultExecGID}} {
+			fi, err := os.Lstat(d.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := fi.Sys().(*syscall.Stat_t)
+			if !fi.IsDir() || st.Uid != 0 || st.Gid != d.gid || fi.Mode().Perm() != 0o750 || fi.Mode()&os.ModeSetgid != 0 {
+				t.Fatalf("script directory %s: mode %v uid %d gid %d, want a directory 0750 root:%d", d.path, fi.Mode(), st.Uid, st.Gid, d.gid)
+			}
+			if entries, err := os.ReadDir(d.path); err != nil || len(entries) != 0 {
+				t.Fatalf("script directory %s holds %v (%v), want it empty", d.path, entries, err)
+			}
 		}
 	}
 	checkDir()
@@ -219,9 +273,9 @@ attempt("chmod", lambda: os.chmod(d, 0o777))
 	}
 	t.Logf("script probe output:\n%s", out)
 	for _, want := range []string{
-		fmt.Sprintf("uid=%d gid=%d\n", DefaultExecUID, DefaultExecGID),
+		fmt.Sprintf("uid=%d gid=%d\n", DefaultExecUID, gid),
 		"script_dir=" + dir + "\n",
-		fmt.Sprintf("script=640 uid=0 gid=%d\n", DefaultExecGID),
+		fmt.Sprintf("script=640 uid=0 gid=%d\n", gid),
 		"create=EACCES\n", "symlink=EACCES\n", "mkdir=EACCES\n", "rename=EACCES\n", "unlink=EACCES\n", "write=EACCES\n",
 		"chmod=EPERM\n",
 	} {
@@ -820,7 +874,8 @@ for k, v in os.environ.items():
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkExecutorEnv(t, "custom tool", out, f.home, "HTTP_PROXY", "TOOL_X")
+	_, scopeHome := f.task1Scope() // f.work is the run directory of task 1
+	checkExecutorEnv(t, "custom tool", out, scopeHome, "HTTP_PROXY", "TOOL_X")
 
 	// MCP stdio: mcp.NewStdioClient sets the server env plus the configured one.
 	command, args, err := execDropCommand(f.priv, "env", nil)

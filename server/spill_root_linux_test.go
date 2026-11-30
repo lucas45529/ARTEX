@@ -58,15 +58,17 @@ func TestSpillDirAsRoot(t *testing.T) {
 		for _, parent := range []string{spillRoot, filepath.Join(spillRoot, "tasks"), filepath.Join(spillRoot, "sessions")} {
 			checkDir(t, parent, 0, parentDirMode)
 		}
-		checkDir(t, dir, DefaultExecGID, 0o750)
-		checkDir(t, session, DefaultExecGID, 0o750)
+		checkDir(t, dir, task1GID, 0o750)
+		checkDir(t, session, conv3GID, 0o750)
 	}
 	checkLayout()
 
 	// One tool call: the tool, then the post-tool hook with the flattened result.
 	const size = 40000
 	ctx := context.Background()
-	tc := &actool.ToolContext{WorkingDir: f.work, OutputDir: dir}
+	// The Env is what the agent's BashEnv carries for the run (agent.SetRunScope): the
+	// shell runs in the scope of task 1, which is the group of its spill directory.
+	tc := &actool.ToolContext{WorkingDir: f.work, OutputDir: dir, Env: f.priv.runScopeEnv(f.work)}
 	in, _ := json.Marshal(map[string]string{"command": fmt.Sprintf("id -u; head -c %d /dev/zero | tr '\\0' x", size)})
 	res, err := actool.NewBash().Call(ctx, in, tc)
 	if err != nil {
@@ -98,8 +100,8 @@ func TestSpillDirAsRoot(t *testing.T) {
 	}
 	raw, _ := json.Marshal(out)
 	hooks.PostToolUse(ctx, "Bash", in, raw, res.IsError)
-	if mode, st := stat(); mode != 0o640 || st.Uid != 0 || st.Gid != DefaultExecGID {
-		t.Fatalf("spill file after the hook: %v uid %d gid %d, want 0640 root:%d", mode, st.Uid, st.Gid, DefaultExecGID)
+	if mode, st := stat(); mode != 0o640 || st.Uid != 0 || st.Gid != task1GID {
+		t.Fatalf("spill file after the hook: %v uid %d gid %d, want 0640 root:%d", mode, st.Uid, st.Gid, task1GID)
 	}
 	want := fmt.Sprintf("%d\n%s", DefaultExecUID, strings.Repeat("x", size))
 	if got, err := os.ReadFile(file); err != nil || string(got) != want {
@@ -160,8 +162,8 @@ attempt("chmod_file", lambda: os.chmod(f, 0o666))
 	}
 	t.Logf("executor probe output:\n%s", probe)
 	for _, want := range []string{
-		fmt.Sprintf("uid=%d gid=%d\n", DefaultExecUID, DefaultExecGID),
-		fmt.Sprintf("file=640 uid=0 gid=%d\n", DefaultExecGID),
+		fmt.Sprintf("uid=%d gid=%d\n", DefaultExecUID, task1GID),
+		fmt.Sprintf("file=640 uid=0 gid=%d\n", task1GID),
 		"read=done\n", "list=done\n",
 		"chmod_dir=EPERM\n", "chmod_file=EPERM\n",
 	} {

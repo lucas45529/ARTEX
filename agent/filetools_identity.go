@@ -34,3 +34,35 @@ func RunAsFileToolIdentity(fn func()) error {
 	}
 	return runWithFileIdentity(*id, fn)
 }
+
+var fileToolIdentityFor atomic.Pointer[func(dir string) (*FileToolIdentity, error)]
+
+// SetFileToolIdentityFor sets the function that names the identity the file tools use
+// for a run whose working directory is dir: the execution scope of the run
+// (server/execscope.go). It returns nil for a directory that has no scope, which keeps
+// the identity of SetFileToolIdentity, and an error for one whose scope cannot be
+// determined. nil removes the hook.
+func SetFileToolIdentityFor(f func(dir string) (*FileToolIdentity, error)) {
+	if f == nil {
+		fileToolIdentityFor.Store(nil)
+		return
+	}
+	fileToolIdentityFor.Store(&f)
+}
+
+// RunAsFileToolIdentityIn is RunAsFileToolIdentity for a run whose working directory
+// is dir: the file tools of a session reach the file system as that session's
+// scope. When the scope cannot be determined it returns the error and fn does not
+// run, so a run never gets the shared identity by mistake.
+func RunAsFileToolIdentityIn(dir string, fn func()) error {
+	if hook := fileToolIdentityFor.Load(); hook != nil {
+		id, err := (*hook)(dir)
+		if err != nil {
+			return err
+		}
+		if id != nil {
+			return runWithFileIdentity(*id, fn)
+		}
+	}
+	return RunAsFileToolIdentity(fn)
+}
