@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -28,6 +30,32 @@ func TestRenderTemplateCommand(t *testing.T) {
 	}
 	if strings.Contains(got, "{target}") || strings.Contains(got, "{ports}") {
 		t.Fatalf("placeholders not replaced: %q", got)
+	}
+}
+
+func TestRenderCommandTemplateArgv(t *testing.T) {
+	got := renderCommandTemplate("nxc {argv}", map[string]any{
+		"argv": []any{"smb", "dc 01", "-u", "a'b"},
+	}, shellQuoteArgv, shellQuote)
+	want := `nxc 'smb' 'dc 01' '-u' 'a'\''b'`
+	if got != want {
+		t.Fatalf("renderCommandTemplate = %q, want %q", got, want)
+	}
+}
+
+func TestRunCommandToolArgv(t *testing.T) {
+	s := &Server{}
+	raw, _ := json.Marshal(map[string]any{
+		"command": "python3 -c 'import sys,json; print(json.dumps(sys.argv[1:]))' {argv}",
+	})
+	res, err := s.runCommandTool(context.Background(), "argv", raw, map[string]any{
+		"argv": []any{"smb", "dc 01", "-u", "a'b"},
+	}, &actool.ToolContext{WorkingDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(res.Flatten()); got != `["smb", "dc 01", "-u", "a'b"]` {
+		t.Fatalf("argv = %q", got)
 	}
 }
 

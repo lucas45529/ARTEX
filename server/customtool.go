@@ -447,10 +447,10 @@ func (s *Server) runCommandTool(ctx context.Context, key string, execRaw json.Ra
 	if strings.TrimSpace(spec.Command) == "" {
 		return actool.Errorf("command is empty"), nil
 	}
-	cmd := renderTemplate(spec.Command, params, shellQuote)
+	cmd := renderCommandTemplate(spec.Command, params, shellQuoteArgv, shellQuote)
 	// The hook saw the parameters, not the command they render: the target gate
 	// reads the rendered command here, also without the quoting of the parameters.
-	if res := intercept.GateRenderedCommand(ctx, key, cmd, renderTemplate(spec.Command, params, identity)); res.Code != "" {
+	if res := intercept.GateRenderedCommand(ctx, key, cmd, renderCommandTemplate(spec.Command, params, rawArgv, identity)); res.Code != "" {
 		return actool.Errorf(guard.TargetBlockMessage(res)), nil
 	}
 	if err := intercept.CheckStatefulTool(ctx, key, nil, cmd, ""); err != nil {
@@ -765,9 +765,33 @@ func identity(s string) string { return s }
 // shellQuote single-quotes a value for safe shell interpolation.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// renderTemplate replaces each {name} in the original template. The inserted
-// text is not scanned again, so a value that contains {other} stays literal.
-func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
+func rawArgv(v any) string {
+	items, ok := v.([]any)
+	if !ok {
+		return valToStr(v)
+	}
+	parts := make([]string, 0, len(items))
+	for _, item := range items {
+		parts = append(parts, valToStr(item))
+	}
+	return strings.Join(parts, " ")
+}
+
+// shellQuoteArgv turns an argument array into shell words, quoting each item separately.
+func shellQuoteArgv(v any) string {
+	items, ok := v.([]any)
+	if !ok {
+		return shellQuote(valToStr(v))
+	}
+	parts := make([]string, 0, len(items))
+	for _, item := range items {
+		parts = append(parts, shellQuote(valToStr(item)))
+	}
+	return strings.Join(parts, " ")
+}
+
+// renderTemplateValues replaces each {name} without rescanning the inserted text.
+func renderTemplateValues(tmpl string, params map[string]any, quote func(string, any) string) string {
 	var b strings.Builder
 	b.Grow(len(tmpl))
 	for i := 0; i < len(tmpl); {
@@ -786,7 +810,7 @@ func renderTemplate(tmpl string, params map[string]any, quote func(string) strin
 		end += start + 1
 		name := tmpl[start+1 : end]
 		if v, ok := params[name]; ok {
-			b.WriteString(quote(valToStr(v)))
+			b.WriteString(quote(name, v))
 			i = end + 1
 			continue
 		}
@@ -794,6 +818,22 @@ func renderTemplate(tmpl string, params map[string]any, quote func(string) strin
 		i = start + 1
 	}
 	return b.String()
+}
+
+// renderTemplate replaces each {name} in the original template. The inserted
+// text is not scanned again, so a value that contains {other} stays literal.
+func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
+	return renderTemplateValues(tmpl, params, func(_ string, v any) string { return quote(valToStr(v)) })
+}
+
+// renderCommandTemplate gives the reserved {argv} array one shell word per item.
+func renderCommandTemplate(tmpl string, params map[string]any, quoteArgv func(any) string, quoteOther func(string) string) string {
+	return renderTemplateValues(tmpl, params, func(name string, v any) string {
+		if name == "argv" {
+			return quoteArgv(v)
+		}
+		return quoteOther(valToStr(v))
+	})
 }
 
 // valToStr renders a param value: scalars as-is, arrays/objects as compact JSON.
