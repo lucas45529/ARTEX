@@ -59,8 +59,10 @@ func GateRenderedCommand(ctx context.Context, toolName, command string, readings
 	}
 	var l targetList
 	l.scan(command)
+	l.scanCommandFlags(command)
 	for _, r := range readings {
 		l.scan(r)
+		l.scanCommandFlags(r)
 	}
 	return gateRendered(ctx, scope, toolName, renderedInput("command", command), l.targets, l.urls)
 }

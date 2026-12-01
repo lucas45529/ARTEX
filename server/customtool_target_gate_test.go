@@ -207,7 +207,10 @@ func TestCustomCommandRenderedTargetGated(t *testing.T) {
 	on := true
 	task := g.newTask(t, db.TaskCreateOptions{TargetGate: &on})
 	pg := g.m.pg
-	res := &countingResolver{answers: map[string][]string{"api.example.com": {"198.51.100.7"}}}
+	res := &countingResolver{answers: map[string][]string{
+		"api.example.com": {"198.51.100.7"},
+		"dc01.corp.local": {"198.51.100.8"},
+	}}
 	g.m.interceptor.SetResolver(res)
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "marker")
@@ -234,6 +237,9 @@ func TestCustomCommandRenderedTargetGated(t *testing.T) {
 	}{
 		{"template", fixed, `{}`, "198.51.100.7:8080"},
 		{"parameter inside the host", glued, `{"sub":"api"}`, "api.example.com:8080"},
+		{"directory-layer program target", g.s.buildCustomTool(&db.Tool{Key: "probe_nxc", Kind: "command",
+			Exec: execJSON(t, map[string]any{"command": "echo reached > '" + marker + "' && nxc smb dc01.corp.local || true"})}),
+			`{}`, "dc01.corp.local:0"},
 	} {
 		out, isErr := callTool(t, c.tool, gatedCtx(task, 0), c.input, tc)
 		if !isErr || !strings.Contains(out, "TARGET_APPROVAL_PENDING") || ran() {
