@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"os"
+	"strings"
 
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
@@ -16,18 +18,37 @@ import (
 // (intercept.RedirectCheck), and every connection through the pinned dialer
 // (intercept.PinnedDialer), on the client that uses proxy and on the direct
 // retry client alike. ctx is the context of the run: when it carries a target
-// scope the dialer never connects without one, and when that scope's gate is
-// on the direct retry is turned off for the run, since it would leave without
-// the proxy. The tool is added after the session's own tools, where agentcore
+// scope the dialer never connects without one, and direct retry is disabled
+// whenever a proxy is configured, ARTEX_PRIVATE_MODE=1 is set, or that scope's
+// gate is on (fail-closed: never leak direct egress around a dead/refusing
+// proxy). The tool is added after the session's own tools, where agentcore
 // adds it, so the tool list keeps its order. caCert is the recording proxy's
 // CA, trusted to verify the HTTPS it re-signs. Each call goes through the shared
 // egress governor (see governedFetch). tools is not modified.
 func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert string) []actool.CoreTool {
+	webFetch := actool.NewWebFetch(webFetchConfig(ctx, proxy, caCert))
+	return append(tools[:len(tools):len(tools)], governedFetch{webFetch})
+}
+
+func webFetchConfig(ctx context.Context, proxy, caCert string) actool.WebFetchConfig {
 	scope, scoped := intercept.TargetScopeFromContext(ctx)
 	gated := scoped && scope.Enabled != nil && scope.Enabled()
-	webFetch := actool.NewWebFetch(actool.WebFetchConfig{Proxy: proxy, CACert: caCert, CheckRedirect: intercept.RedirectCheck("WebFetch"),
-		DialContext: intercept.PinnedDialer("WebFetch", scoped), DisableDirectRetry: gated})
-	return append(tools[:len(tools):len(tools)], governedFetch{webFetch})
+	return actool.WebFetchConfig{
+		Proxy:              proxy,
+		CACert:             caCert,
+		CheckRedirect:      intercept.RedirectCheck("WebFetch"),
+		DialContext:        intercept.PinnedDialer("WebFetch", scoped),
+		DisableDirectRetry: strings.TrimSpace(proxy) != "" || privateModeEnabled() || gated,
+	}
+}
+
+func privateModeEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_PRIVATE_MODE"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // egressGovernor resolves the governor of a WebFetch call, once per call so a
