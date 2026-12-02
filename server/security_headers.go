@@ -3,7 +3,12 @@ package server
 import (
 	"net/http"
 	"net/netip"
+	"os"
+	"strconv"
+	"strings"
 )
+
+const noStoreCacheControl = "no-store, no-cache, must-revalidate"
 
 // Security headers are split in two layers so the API and the operator console
 // each get what applies to them.
@@ -26,8 +31,76 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 			// the TLS-terminating proxy this deployment is documented to use.
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
+		private := s.isPrivateHeaders()
+		if private || isAPIRoute(r.URL.Path) {
+			cw := &cacheHeaderWriter{ResponseWriter: w, force: private}
+			next.ServeHTTP(cw, r)
+			if !cw.wroteHeader {
+				cw.apply()
+			}
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) isPrivateHeaders() bool {
+	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_EPHEMERAL_JWT")
+}
+
+func envBool(name string) bool {
+	v, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(name)))
+	return err == nil && v
+}
+
+func isAPIRoute(path string) bool {
+	return path == "/api" || strings.HasPrefix(path, "/api/")
+}
+
+type cacheHeaderWriter struct {
+	http.ResponseWriter
+	force       bool
+	wroteHeader bool
+}
+
+func (cw *cacheHeaderWriter) apply() {
+	h := cw.ResponseWriter.Header()
+	if !cw.force && h.Get("Cache-Control") != "" {
+		return
+	}
+	h.Set("Cache-Control", noStoreCacheControl)
+	h.Set("Pragma", "no-cache")
+	h.Set("Expires", "0")
+}
+
+func (cw *cacheHeaderWriter) WriteHeader(code int) {
+	if !cw.wroteHeader {
+		cw.apply()
+		cw.wroteHeader = true
+	}
+	cw.ResponseWriter.WriteHeader(code)
+}
+
+func (cw *cacheHeaderWriter) Write(p []byte) (int, error) {
+	if !cw.wroteHeader {
+		cw.apply()
+		cw.wroteHeader = true
+	}
+	return cw.ResponseWriter.Write(p)
+}
+
+func (cw *cacheHeaderWriter) Flush() {
+	if !cw.wroteHeader {
+		cw.apply()
+		cw.wroteHeader = true
+	}
+	if f, ok := cw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (cw *cacheHeaderWriter) Unwrap() http.ResponseWriter {
+	return cw.ResponseWriter
 }
 
 // consoleHeaders applies the headers that only make sense on documents, on top of
