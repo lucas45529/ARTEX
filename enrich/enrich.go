@@ -9,11 +9,14 @@ package enrich
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"html"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -101,6 +104,15 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 // on the target and connects only to the addresses a pin covers. Every request
 // goes through the egress governor current at that request (the noise profile;
 // off by default), so a changed profile applies without rebuilding the client.
+func envBool(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on")
+}
+
+func isStrictPrivateEgress() bool {
+	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
+}
+
 func buildClient(proxy func() string) *http.Client {
 	tr := &http.Transport{
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
@@ -108,17 +120,40 @@ func buildClient(proxy func() string) *http.Client {
 		TLSHandshakeTimeout: httpTimeout,
 		DialContext:         intercept.PinnedDialer("enrich", true),
 	}
-	if proxy != nil {
-		tr.Proxy = func(req *http.Request) (*url.URL, error) {
-			if intercept.GateOn(req.Context()) {
-				return nil, nil // direct: the dialer decides on the target
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		if isStrictPrivateEgress() {
+			if proxy == nil {
+				return nil, errors.New("enrich: egress proxy required in private mode")
 			}
-			p := proxy()
+			p := strings.TrimSpace(proxy())
 			if p == "" {
-				return nil, nil // direct
+				return nil, errors.New("enrich: egress proxy required in private mode")
 			}
-			return url.Parse(p)
+			if !strings.Contains(p, "://") {
+				p = "http://" + p
+			}
+			u, err := url.Parse(p)
+			if err != nil || u.Host == "" {
+				return nil, errors.New("enrich: invalid egress proxy in private mode")
+			}
+			switch strings.ToLower(u.Scheme) {
+			case "http", "https", "socks5", "socks5h":
+				return u, nil
+			default:
+				return nil, fmt.Errorf("enrich: unsupported egress proxy scheme %q in private mode", u.Scheme)
+			}
 		}
+		if proxy == nil {
+			return nil, nil // direct
+		}
+		if intercept.GateOn(req.Context()) {
+			return nil, nil // direct: the dialer decides on the target
+		}
+		p := proxy()
+		if p == "" {
+			return nil, nil // direct
+		}
+		return url.Parse(p)
 	}
 	return &http.Client{
 		Transport: egress.Dynamic("enrich", tr),
@@ -196,7 +231,7 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 // ---- DNS ----
 
 func (e *Engine) doDNS(id int64, host string) {
-	if e.resolv == nil {
+	if e.resolv == nil || isStrictPrivateEgress() {
 		return
 	}
 	data, err := e.resolv.QueryMultiple(host)

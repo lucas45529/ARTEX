@@ -1,6 +1,7 @@
 package mcphttp
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -71,6 +72,20 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
+func isPrivateMode() bool {
+	v := strings.TrimSpace(os.Getenv("ARTEX_PRIVATE_MODE"))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on")
+}
+
+func isLoopbackDialAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // mcpTransport is shared by the Streamable HTTP and legacy SSE clients. The
 // proxy is cleared deliberately: with a proxy the dial hook would see the
 // proxy's address, not the MCP endpoint, and could not enforce the guard.
@@ -82,7 +97,13 @@ func mcpTransport(insecure bool) *http.Transport {
 		t = t.Clone()
 	}
 	t.Proxy = nil
-	t.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
+	baseDial := (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
+	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if isPrivateMode() && t.Proxy == nil && !isLoopbackDialAddr(addr) {
+			return nil, fmt.Errorf("mcp: proxy required in private mode (refusing direct dial to %s)", addr)
+		}
+		return baseDial(ctx, network, addr)
+	}
 	if insecure {
 		tc := &tls.Config{}
 		if t.TLSClientConfig != nil {

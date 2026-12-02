@@ -303,6 +303,11 @@ type targetProbe struct {
 	crossHostRedirect string
 }
 
+func isPrivateMode() bool {
+	v := strings.TrimSpace(os.Getenv("ARTEX_PRIVATE_MODE"))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on")
+}
+
 // newTargetProbe builds the client of a fingerprint run for the root URL. ctx
 // carries the target scope the redirect hops are gated under. The client leaves
 // the way the agents' traffic does (targetEgressTransport); when that way
@@ -312,6 +317,9 @@ func (s *Server) newTargetProbe(ctx context.Context, root *url.URL) (*targetProb
 	tr, err := s.m.targetEgressTransport()
 	if err != nil {
 		return nil, fmt.Errorf("target_fingerprint: %w", err)
+	}
+	if tr == nil && isPrivateMode() {
+		return nil, fmt.Errorf("target_fingerprint: egress proxy required in private mode")
 	}
 	p := &targetProbe{}
 	p.client = &http.Client{
