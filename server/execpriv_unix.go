@@ -370,19 +370,8 @@ func PrepareExecPrivilege(p *ExecPrivilege, dataDir, keyDir, configPath string) 
 		return fmt.Errorf("prepare the background-task output directory: %w", err)
 	}
 	tasks := filepath.Join(dataDir, "tasks")
-	for _, name := range []string{"jwt.key", "secret.key"} {
-		if keyDir == "" {
-			break
-		}
-		path := filepath.Join(keyDir, name)
-		if _, err := os.Stat(path); err == nil {
-			if err := ownByRoot(path); err != nil {
-				return fmt.Errorf("restrict %s to root: %w", path, err)
-			}
-			if err := os.Chmod(path, 0o600); err != nil {
-				return fmt.Errorf("restrict %s to root: %w", path, err)
-			}
-		}
+	if err := restrictKeyFiles(keyDir, defaultKeyFileOps()); err != nil {
+		return err
 	}
 	if configPath != "" {
 		if _, err := os.Stat(configPath); err == nil {
@@ -422,6 +411,75 @@ func ownByRoot(path string) error {
 	}
 	log.Printf("[exec] %s was owned by uid %d; it is now owned by root", path, st.Uid)
 	return nil
+}
+
+type keyFileOps struct {
+	expectedUID uint32
+	chown       func(path string) error
+	chmod       func(path string, mode os.FileMode) error
+}
+
+func defaultKeyFileOps() keyFileOps {
+	return keyFileOps{
+		expectedUID: 0,
+		chown:       ownByRoot,
+		chmod:       os.Chmod,
+	}
+}
+
+// execPrivilegeKeyNames lists the key files under keyDir that must be restricted to
+// root. Private/ephemeral-JWT modes do not persist jwt.key, so only secret.key is
+// checked there.
+func execPrivilegeKeyNames() []string {
+	if os.Getenv("ARTEX_EPHEMERAL_JWT") == "1" || os.Getenv("ARTEX_PRIVATE_MODE") == "1" {
+		return []string{"secret.key"}
+	}
+	return []string{"jwt.key", "secret.key"}
+}
+
+func restrictKeyFiles(keyDir string, ops keyFileOps) error {
+	if keyDir == "" {
+		return nil
+	}
+	for _, name := range execPrivilegeKeyNames() {
+		path := filepath.Join(keyDir, name)
+		if err := restrictKeyFile(path, ops); err != nil {
+			return fmt.Errorf("restrict %s to root: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// restrictKeyFile ensures a key file is owned by root and unreadable by others.
+// On a read-only filesystem (EROFS), an existing key file is accepted only if its
+// ownership and permissions are already strict; non-EROFS errors and loose modes
+// remain fatal.
+func restrictKeyFile(path string, ops keyFileOps) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := ops.chown(path); err != nil && !isStrictReadOnlyKey(fi, ops.expectedUID, err) {
+		return err
+	}
+	if err := ops.chmod(path, 0o600); err != nil && !isStrictReadOnlyKey(fi, ops.expectedUID, err) {
+		return err
+	}
+	return nil
+}
+
+func isStrictReadOnlyKey(fi os.FileInfo, expectedUID uint32, err error) bool {
+	if !errors.Is(err, syscall.EROFS) {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != expectedUID {
+		return false
+	}
+	return fi.Mode().Perm()&0o077 == 0
 }
 
 // runDirMode is the mode of a run directory: group-writable with no access for
