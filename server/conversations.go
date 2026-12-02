@@ -229,7 +229,7 @@ func (s *Server) pgDeleteConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	s.removeConversationSpill(c.ID)
+	s.removeConversationFiles(c.ID)
 	s.kickScopeReaper() // a deleted chat keeps no process running
 	writeJSON(w, 200, map[string]any{"deleted": c.ID})
 }
@@ -240,6 +240,27 @@ func (s *Server) removeConversationSpill(id int64) {
 	dir := agent.SessionSpillDir(s.m.dir, s.convBusyKey(id))
 	if err := os.RemoveAll(dir); err != nil {
 		log.Printf("[conv %d] remove the spill directory %s: %v", id, dir, err)
+	}
+}
+
+// removeConversationFiles removes all on-disk files owned by a deleted
+// conversation: its spill directory, session working directory (including
+// uploads), transcripts, and noa compression archives.
+func (s *Server) removeConversationFiles(id int64) {
+	if s.m == nil || s.m.dir == "" {
+		return
+	}
+	key := s.convBusyKey(id)
+	s.removeConversationSpill(id)
+	for _, target := range []string{
+		filepath.Join(s.m.dir, "sessions", key),
+		filepath.Join(s.m.dir, "transcripts", key+".jsonl"),
+		filepath.Join(s.m.dir, "transcripts", key),
+		filepath.Join(s.m.dir, "noa", "chat-"+key),
+	} {
+		if err := os.RemoveAll(target); err != nil {
+			log.Printf("[conv %d] remove %s: %v", id, target, err)
+		}
 	}
 }
 
@@ -304,7 +325,7 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 	deletedSet := make(map[int64]struct{}, len(deleted))
 	for _, id := range deleted {
 		deletedSet[id] = struct{}{}
-		s.removeConversationSpill(id)
+		s.removeConversationFiles(id)
 	}
 	s.kickScopeReaper()
 	items := make([]conversationDeleteItem, 0, len(ids))
@@ -522,7 +543,11 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMe
 	if len(userMessage) == 1 {
 		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage[0]})
 	}
-	go s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+	s.chatWG.Add(1)
+	go func() {
+		defer s.chatWG.Done()
+		s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+	}()
 }
 
 // runConversationSync runs ONE agent turn on a conversation and BLOCKS until the
@@ -708,7 +733,11 @@ func (s *Server) pumpLocked(agentKey string) {
 	for s.triggerActive[agentKey] < limit && len(s.triggerQ[agentKey]) > 0 {
 		item := s.nextTriggerRun(agentKey, cfg)
 		s.triggerActive[agentKey]++
-		go s.runAndPump(agentKey, item)
+		s.chatWG.Add(1)
+		go func(item triggeredRun) {
+			defer s.chatWG.Done()
+			s.runAndPump(agentKey, item)
+		}(item)
 	}
 }
 
