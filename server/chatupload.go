@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -55,47 +56,107 @@ type chatAttachment struct {
 //	scope=session → <workDir>/sessions/<id>/uploads/
 //	scope=staging → <workDir>/drafts/<id>/uploads/   (pre-task staging: the task has no ID yet;
 //	                files land here first and the frontend writes their abs paths into the task description)
-func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
-	var sub string
-	taskScoped := false
-	switch r.URL.Query().Get("scope") {
-	case "task":
-		sub = "tasks"
-		taskScoped = true
-	case "session":
-		sub = "sessions"
-	case "staging":
-		sub = "drafts"
-	default:
-		writeErr(w, 400, "scope must be task / session / staging")
-		return
+func parseSessionConvID(id string) (int64, bool) {
+	rest, ok := strings.CutPrefix(id, sessionScopePrefix)
+	if !ok {
+		return 0, false
 	}
+	n, ok := decimalID(rest)
+	if !ok || n == 0 || n > math.MaxInt64 {
+		return 0, false
+	}
+	convID := int64(n)
+	if id != sessionScopePrefix+strconv.FormatInt(convID, 10) {
+		return 0, false
+	}
+	return convID, true
+}
+
+func validUploadFilename(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, '\x00') {
+		return false
+	}
+	return filepath.Base(name) == name && filepath.Clean(name) == name
+}
+
+func (s *Server) resolveUploadDir(w http.ResponseWriter, r *http.Request, create bool) (dir string, cleanup func(), ok bool) {
+	scope := r.URL.Query().Get("scope")
 	id := r.URL.Query().Get("id")
+	if scope != "task" && scope != "session" && scope != "staging" {
+		writeErr(w, 400, "scope must be task / session / staging")
+		return "", nil, false
+	}
 	if !safeChatID.MatchString(id) {
 		writeErr(w, 400, "invalid id")
-		return
+		return "", nil, false
 	}
-	base := filepath.Join(s.m.dir, sub, id) // the directory uploads/ goes in
-	if taskScoped {
+	switch scope {
+	case "task":
 		t := s.m.ResolveTask(id)
 		if t == nil {
 			writeErr(w, 404, "task not found")
-			return
+			return "", nil, false
 		}
 		if !s.engine.beginTaskOperation(id) {
 			writeErr(w, http.StatusConflict, "Task is being deleted; cannot upload attachments")
-			return
+			return "", nil, false
 		}
-		defer s.engine.decInflight(id)
 		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		base = agent.EnsureRunDir(s.m.dir, taskID, 0)
-	} else if sub == "sessions" {
-		base = agent.EnsureSessionDir(s.m.dir, id)
-	} else if err := closeDraftListing(filepath.Join(s.m.dir, sub)); err != nil {
-		writeErr(w, 500, "failed to create directory: "+err.Error())
+		var base string
+		if create {
+			base = agent.EnsureRunDir(s.m.dir, taskID, 0)
+		} else {
+			base = filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10), "main")
+		}
+		return filepath.Join(base, "uploads"), func() { s.engine.decInflight(id) }, true
+	case "session":
+		convID, valid := parseSessionConvID(id)
+		if !valid {
+			writeErr(w, 400, "invalid conversation id")
+			return "", nil, false
+		}
+		pg := s.pg(w)
+		if pg == nil {
+			return "", nil, false
+		}
+		c, err := pg.GetConversation(convID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return "", nil, false
+		}
+		if c == nil {
+			writeErr(w, 404, "conversation not found")
+			return "", nil, false
+		}
+		var base string
+		if create {
+			base = agent.EnsureSessionDir(s.m.dir, id)
+		} else {
+			base = filepath.Join(s.m.dir, "sessions", id)
+		}
+		return filepath.Join(base, "uploads"), nil, true
+	default: // staging
+		if create {
+			if err := closeDraftListing(filepath.Join(s.m.dir, "drafts")); err != nil {
+				writeErr(w, 500, "failed to create directory: "+err.Error())
+				return "", nil, false
+			}
+		}
+		return filepath.Join(s.m.dir, "drafts", id, "uploads"), nil, true
+	}
+}
+
+func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
+	dir, cleanup, ok := s.resolveUploadDir(w, r, true)
+	if !ok {
 		return
 	}
-	dir := filepath.Join(base, "uploads")
+	if cleanup != nil {
+		defer cleanup()
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
@@ -143,6 +204,59 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
+}
+
+// DELETE /api/chat/upload?scope=task|session|staging&id=<id>&name=<filename>
+// deletes a previously uploaded attachment inside that scope's uploads directory.
+func (s *Server) chatUploadDelete(w http.ResponseWriter, r *http.Request) {
+	dir, cleanup, ok := s.resolveUploadDir(w, r, false)
+	if !ok {
+		return
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	name := r.URL.Query().Get("name")
+	if !validUploadFilename(name) {
+		writeErr(w, 400, "invalid file name")
+		return
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeErr(w, 404, "file not found")
+			return
+		}
+		writeErr(w, 500, "failed to open upload directory: "+err.Error())
+		return
+	}
+	defer root.Close()
+	info, err := root.Lstat(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeErr(w, 404, "file not found")
+			return
+		}
+		writeErr(w, 500, "failed to inspect file: "+err.Error())
+		return
+	}
+	if info.IsDir() {
+		writeErr(w, 400, "cannot delete a directory")
+		return
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		writeErr(w, 400, "refusing to delete a symlink")
+		return
+	}
+	if err := root.Remove(name); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeErr(w, 404, "file not found")
+			return
+		}
+		writeErr(w, 500, "failed to delete file: "+err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": name})
 }
 
 // closeDraftListing creates the folder that holds the upload drafts and leaves it
