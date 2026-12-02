@@ -296,6 +296,10 @@ type Traffic struct {
 	// via StartTransparentTCP (P4.1b).
 	transparentMu sync.Mutex
 	transparent   *transparentServer
+	// bridge is the internal loopback HTTP-to-SOCKS5 forwarder used when the
+	// global upstream proxy is socks5:// or socks5h:// (upstream_bridge.go).
+	bridgeMu sync.Mutex
+	bridge   *upstreamBridge
 	// own is the set of ports this server listens on; no front end relays to
 	// them (loopguard.go).
 	own ownListeners
@@ -364,7 +368,9 @@ func Open(dir, addr string) (*Traffic, error) {
 	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	// socks5:// and socks5h:// route via our internal loopback bridge so
+	// go-mitmproxy neither panics on a dead upstream nor mishandles socks5h://.
+	p.SetUpstreamProxy(t.upstreamProxyForMitm)
 	// The proxy takes no credentials: refuse a destination that is one of this
 	// server's own listeners before any dial (loopguard.go).
 	t.own.add(portOfAddr(addr))
@@ -520,10 +526,9 @@ func (t *Traffic) ProxyAddr() string {
 }
 
 // SetUpstreamProxy points every captured request at a global egress proxy
-// (http/https/socks5, optional user:pass in the URL). An empty raw string clears
-// it, restoring direct dialing. The change is atomic and takes effect on the next
-// connection — no restart, no proxy rebuild. go-mitmproxy dials all three schemes
-// itself, so socks5 works uniformly here regardless of the target tool.
+// (http/https/socks5/socks5h, optional user:pass in the URL). An empty raw
+// string clears it, restoring direct dialing. The change is atomic and takes
+// effect on the next connection — no restart, no proxy rebuild.
 func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		t.upstream.Store(nil)
@@ -545,9 +550,9 @@ func (t *Traffic) SetRewriteRules(s *rewrite.Set) { t.rewriteRules.Store(s) }
 // RewriteRules returns the snapshot last published, nil when there is none.
 func (t *Traffic) RewriteRules() *rewrite.Set { return t.rewriteRules.Load() }
 
-// ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
-// user:pass), returning the parsed URL. Exposed so callers can validate a global
-// proxy before persisting it even when the traffic proxy itself is disabled.
+// ValidateProxyURL parses and checks a proxy URL (http/https/socks5/socks5h,
+// optional user:pass), returning the parsed URL. Exposed so callers can validate
+// a global proxy before persisting it even when the traffic proxy itself is disabled.
 func ValidateProxyURL(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
@@ -555,11 +560,11 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("parse proxy address %q: %w", raw, err)
 	}
 	switch u.Scheme {
-	case "http", "https", "socks5":
+	case "http", "https", "socks5", "socks5h":
 	case "":
-		return nil, fmt.Errorf("proxy %q is missing a scheme (use http://, https://, or socks5://)", raw)
+		return nil, fmt.Errorf("proxy %q is missing a scheme (use http://, https://, socks5://, or socks5h://)", raw)
 	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q (use http, https, or socks5)", u.Scheme)
+		return nil, fmt.Errorf("unsupported proxy scheme %q (use http, https, socks5, or socks5h)", u.Scheme)
 	}
 	if u.Host == "" {
 		return nil, fmt.Errorf("proxy %q is missing a host", raw)
@@ -598,6 +603,13 @@ func (t *Traffic) Close() error {
 	t.transparentMu.Unlock()
 	if tsrv != nil {
 		_ = tsrv.Close()
+	}
+	t.bridgeMu.Lock()
+	bridge := t.bridge
+	t.bridge = nil
+	t.bridgeMu.Unlock()
+	if bridge != nil {
+		_ = bridge.Close()
 	}
 	t.reaping.Wait()
 	t.sweeping.Wait()

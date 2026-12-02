@@ -205,13 +205,14 @@ func TestWebFetchRedirectGateOffUnchanged(t *testing.T) {
 			WaitBound: time.Minute, Interceptor: intercept.New(nil)}),
 	} {
 		pair := newRedirectPair(t)
-		for _, proxy := range []string{"", "http://127.0.0.1:1"} {
-			if out, isErr := callWebFetch(t, ctx, proxy, pair.start); isErr || !strings.Contains(out, "redirect-target-reached") {
-				t.Fatalf("%s, proxy %q: error=%v out=%q", name, proxy, isErr, out)
-			}
+		if out, isErr := callWebFetch(t, ctx, "", pair.start); isErr || !strings.Contains(out, "redirect-target-reached") {
+			t.Fatalf("%s, direct: error=%v out=%q", name, isErr, out)
 		}
-		if pair.finalHits.Load() != 2 {
-			t.Fatalf("%s: %d hits on the redirect target, want 2", name, pair.finalHits.Load())
+		if out, isErr := callWebFetch(t, ctx, "http://127.0.0.1:1", pair.start); !isErr {
+			t.Fatalf("%s, dead proxy: expected error (no direct retry), got out=%q", name, out)
+		}
+		if pair.finalHits.Load() != 1 {
+			t.Fatalf("%s: %d hits on the redirect target, want 1", name, pair.finalHits.Load())
 		}
 		got, _ := callWebFetch(t, ctx, "", loop.URL+"/l")
 		want := actool.NewWebFetch(actool.WebFetchConfig{}).Call
