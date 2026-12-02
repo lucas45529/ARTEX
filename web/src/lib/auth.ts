@@ -1,4 +1,5 @@
 const TOKEN_KEY = "artex_token";
+const LOGGED_OUT_KEY = "artex_logged_out";
 // A logout or cookie request the server does not answer is given up after this
 // long, so the page is not left waiting on it.
 const SESSION_TIMEOUT_MS = 3000;
@@ -7,6 +8,12 @@ const SESSION_TIMEOUT_MS = 3000;
 // set), "rejected" (no session: no token, or a 401 for it) or "unreachable" (no
 // answer in time, or one that says nothing about the token).
 export type SessionSync = "ok" | "rejected" | "unreachable";
+
+export interface AuthStatus {
+  initialized?: boolean;
+  private_mode?: boolean;
+  session_id?: string;
+}
 
 export interface CurrentUser {
   id: string;
@@ -26,8 +33,17 @@ export const auth = {
 
   // The session cookie (for the Next.js route guard and plain navigations) is
   // set by the server as HttpOnly on login and init; a script never writes it.
-  setToken(token: string): void {
+  // Only explicit interactive form login/setup clears the logged-out flag so
+  // external auto-login scripts (e.g. WKWebView) cannot override an explicit logout.
+  setToken(token: string, options?: { explicit?: boolean }): void {
     localStorage.setItem(TOKEN_KEY, token);
+    if (options?.explicit) {
+      try {
+        sessionStorage.removeItem(LOGGED_OUT_KEY);
+      } catch {
+        // sessionStorage may be unavailable in test or restricted contexts.
+      }
+    }
   },
 
   // Forget the session: drop the stored token and have the server expire the
@@ -36,6 +52,11 @@ export const auth = {
   async clearToken(): Promise<void> {
     localStorage.removeItem(TOKEN_KEY);
     try {
+      sessionStorage.setItem(LOGGED_OUT_KEY, "1");
+    } catch {
+      // sessionStorage may be unavailable in test or restricted contexts.
+    }
+    try {
       await fetch("/api/auth/logout", { method: "POST", signal: AbortSignal.timeout(SESSION_TIMEOUT_MS) });
     } catch {
       // The server was not reached, so the cookie stays in the browser. After a
@@ -43,6 +64,28 @@ export const auth = {
       // expires (seven days after login) or a later logout reaches the server.
       // Only a cookie whose token the server no longer accepts is expired by
       // the next request that relies on it.
+    }
+  },
+
+  // Query backend auth/session mode status (including RAM-only private mode and
+  // current ephemeral session_id). Returns null when unreachable or invalid.
+  async getAuthStatus(): Promise<AuthStatus | null> {
+    if (process.env.NEXT_PUBLIC_MOCK === "1") {
+      return { initialized: true, private_mode: false };
+    }
+    const token = this.getToken();
+    try {
+      const r = await fetch("/api/auth/status", {
+        cache: "no-store",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        signal: AbortSignal.timeout(SESSION_TIMEOUT_MS),
+      });
+      if (!r.ok) return null;
+      const data: unknown = await r.json();
+      if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+      return data as AuthStatus;
+    } catch {
+      return null;
     }
   },
 

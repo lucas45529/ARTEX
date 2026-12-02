@@ -136,6 +136,28 @@ function getToken(): string | null {
   return localStorage.getItem("artex_token");
 }
 
+const unauthorizedListeners = new Set<() => void>();
+
+// Register a callback invoked synchronously as soon as any API call or SSE
+// stream receives HTTP 401, before logout finishes, so callers can wipe
+// sensitive in-memory UI state immediately.
+export function onUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+function notifyUnauthorized(): void {
+  for (const listener of unauthorizedListeners) {
+    try {
+      listener();
+    } catch {
+      // Never block session teardown if a UI listener throws.
+    }
+  }
+}
+
 // endSession drops the stored token and has the server expire the HttpOnly
 // session cookie (a script cannot touch it), then goes to the login page. The
 // page leaves only after the request settled, so the cookie is gone by then; a
@@ -144,7 +166,13 @@ function getToken(): string | null {
 // cannot import auth.ts.
 async function endSession(): Promise<void> {
   if (typeof window === "undefined") return;
+  notifyUnauthorized();
   localStorage.removeItem("artex_token");
+  try {
+    sessionStorage.setItem("artex_logged_out", "1");
+  } catch {
+    // sessionStorage may be unavailable in test or restricted contexts.
+  }
   try {
     await fetch("/api/auth/logout", { method: "POST", signal: AbortSignal.timeout(3000) });
   } catch {
@@ -181,7 +209,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (r.status === 401) {
     await endSession();
-    throw new Error(t("Unauthorized"));
+    throw new ApiError(t("Unauthorized"), 401);
   }
   if (!r.ok) {
     const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
@@ -319,7 +347,7 @@ export const api = {
     }>("/health"),
 
   // ---- auth ----
-  authStatus: () => get<{ initialized: boolean }>("/auth/status"),
+  authStatus: () => get<{ initialized: boolean; private_mode?: boolean; session_id?: string }>("/auth/status"),
   login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
   initPassword: (password: string, setupToken: string) =>
     post<{ token: string }>("/auth/init", { password, setup_token: setupToken }),
@@ -1001,7 +1029,7 @@ export const api = {
     });
     if (r.status === 401) {
       await endSession();
-      throw new Error(t("Unauthorized"));
+      throw new ApiError(t("Unauthorized"), 401);
     }
     if (!r.ok) {
       let msg = String(r.status);
@@ -1158,8 +1186,17 @@ export const api = {
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: fd,
     });
+    if (r.status === 401) {
+      await endSession();
+      throw new ApiError(t("Unauthorized"), 401);
+    }
     if (!r.ok) throw new Error(t("Upload failed: {error}", { error: `${r.status} ${await r.text()}` }));
     return r.json() as Promise<{ attachments: ChatAttachment[] }>;
+  },
+  deleteChatUpload: (scope: "task" | "session" | "staging", id: string, name: string) => {
+    if (MOCK) return Promise.resolve({ deleted: true });
+    const q = new URLSearchParams({ scope, id, name });
+    return del<{ deleted?: boolean; ok?: boolean }>(`/chat/upload?${q.toString()}`);
   },
   stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${taskId}/chat/stop`, {}),
   gc: (ttl = 86400) => post<{ removed: number }>(`/gc?ttl=${ttl}`, {}),

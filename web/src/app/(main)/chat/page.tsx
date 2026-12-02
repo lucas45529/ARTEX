@@ -6,6 +6,7 @@ import { updateQuery } from "@/lib/navigation";
 import * as React from "react";
 
 import {
+  AlertTriangle,
   Bot,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -16,6 +17,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlusIcon,
+  ShieldAlert,
   Trash2Icon,
   ZapIcon,
 } from "lucide-react";
@@ -58,9 +60,22 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Spinner } from "@/components/ui/spinner";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
+import { auth } from "@/lib/auth";
 import { formatTokens } from "@/lib/format";
 import { getLocalStorageValue, removeLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import {
+  conversationReactKey,
+  hasSessionChanged,
+  INITIAL_POLL_STATE,
+  isUnauthorizedError,
+  type PollConnectionState,
+  parseAuthStatus,
+  recordPollFailure,
+  recordPollSuccess,
+  shouldHidePrivateContent,
+} from "@/lib/private-session";
+import { usePrivateSession, usePrivateSessionUpdater } from "@/lib/private-session-context";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { intlLocale, t } from "@/i18n";
@@ -113,6 +128,24 @@ function groupByAgent(conversations: Conversation[], agentByKey: Map<string, Age
     if (conversation.running) group.runningCount++;
   }
   return [...groups.values()];
+}
+
+const DISCONNECT_BANNER_TEXT = "Verbindung zur ARTEX-Sitzung unterbrochen — angezeigter Stand ggf. veraltet";
+
+function PrivateDisconnectOverlay() {
+  return (
+    <div
+      role="status"
+      data-testid="private-disconnect-overlay"
+      className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-background p-6 text-center"
+    >
+      <ShieldAlert className="size-8 text-destructive" aria-hidden="true" />
+      <p className="font-medium text-sm">{DISCONNECT_BANNER_TEXT}</p>
+      <p className="max-w-sm text-muted-foreground text-xs">
+        Transkript im Privatmodus verborgen, bis die Verbindung wiederhergestellt ist.
+      </p>
+    </div>
+  );
 }
 
 // LiveBadge is the small pulsing "live" chip reused from the task's main-agent
@@ -489,6 +522,11 @@ function ChatView({
   onProfileChange,
   onDraftChange,
   profileChanging,
+  privateMode,
+  disconnected,
+  onConnectionLost,
+  onPollSuccess,
+  onWipeAndLogout,
 }: {
   conv: Conversation;
   agents: Agent[];
@@ -500,6 +538,11 @@ function ChatView({
   onProfileChange: (id: number | null, draft: string) => void;
   onDraftChange: (draft: AgentComposerState) => void;
   profileChanging: boolean;
+  privateMode: boolean;
+  disconnected: boolean;
+  onConnectionLost: () => void;
+  onPollSuccess: () => void;
+  onWipeAndLogout: () => void;
 }) {
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
   const [messages, setMessages] = React.useState<Activity[]>([]);
@@ -517,11 +560,24 @@ function ChatView({
   const earliestRef = React.useRef(0); // earliest loaded id — reverse-pagination anchor
   const hasMoreRef = React.useRef(false); // older history remains above the loaded window
   const loadingMoreRef = React.useRef(false); // guard: one scroll-up load at a time
+  const pollStateRef = React.useRef<PollConnectionState>(INITIAL_POLL_STATE);
+  const wasDisconnectedRef = React.useRef(false);
   const [historyLoaded, setHistoryLoaded] = React.useState(false);
   const [hasMore, setHasMore] = React.useState(false); // drives the "load earlier" hint
   const agent = agents.find((a) => a.key === conv.agent_key);
   const currentProfileId = conv.llm_profile_id ?? null;
   const side = useSideQuestions(`/api/conversations/${conv.id}`);
+
+  const clearLocalViewState = React.useCallback(() => {
+    setMessages([]);
+    setInput("");
+    setAttachments([]);
+    setRunning(false);
+  }, []);
+
+  React.useEffect(() => {
+    return onUnauthorized(clearLocalViewState);
+  }, [clearLocalViewState]);
 
   // conversation-scoped detail fetcher for the reused Transcript renderer.
   const fetchDetail = React.useCallback((seq: number) => api.conversationMsgDetail(conv.id, seq), [conv.id]);
@@ -544,6 +600,8 @@ function ChatView({
     cursorRef.current = 0;
     earliestRef.current = 0;
     hasMoreRef.current = false;
+    pollStateRef.current = INITIAL_POLL_STATE;
+    wasDisconnectedRef.current = false;
     setHasMore(false);
     setMessages([]);
     setHistoryLoaded(false);
@@ -553,6 +611,8 @@ function ChatView({
       .conversationHistory(conv.id, 0, HISTORY_PAGE)
       .then((r) => {
         if (!live) return;
+        pollStateRef.current = recordPollSuccess();
+        onPollSuccess();
         setMessages((current) => mergeActivities(r.items, current));
         cursorRef.current = Math.max(cursorRef.current, r.cursor);
         earliestRef.current = r.items.length ? r.items[0].seq : 0;
@@ -561,21 +621,63 @@ function ChatView({
         setRunning((current) => current || r.running);
         setHistoryLoaded(true);
       })
-      .catch(() => {
+      .catch((error) => {
+        if (!live) return;
+        if (isUnauthorizedError(error)) {
+          clearLocalViewState();
+          onWipeAndLogout();
+          return;
+        }
         // A source link can retry history through its locator; ordinary chats
         // retain the existing usable empty state on a transient failure.
-        if (live) setHistoryLoaded(true);
+        setHistoryLoaded(true);
       });
     return () => {
       live = false;
     };
-  }, [conv.id]);
+  }, [conv.id, clearLocalViewState, onPollSuccess, onWipeAndLogout]);
 
   // A trigger or another tab may start a turn while this conversation is open.
   // A false list snapshot must not stop the tail before its final messages load.
   React.useEffect(() => {
-    if (conv.running) setRunning(true);
-  }, [conv.running]);
+    if (conv.running && !disconnected) setRunning(true);
+  }, [conv.running, disconnected]);
+
+  // When connection recovers after an outage, pull missed messages and resume live polling if still running.
+  React.useEffect(() => {
+    if (disconnected) {
+      wasDisconnectedRef.current = true;
+      return;
+    }
+    if (!wasDisconnectedRef.current) return;
+    wasDisconnectedRef.current = false;
+    pollStateRef.current = recordPollSuccess();
+    let live = true;
+    void api
+      .conversationMessages(conv.id, cursorRef.current)
+      .then((r) => {
+        if (!live) return;
+        if (r.items.length) {
+          setMessages((prev) => mergeActivities(prev, r.items));
+        }
+        cursorRef.current = Math.max(cursorRef.current, r.cursor);
+        if (r.running || conv.running) {
+          setRunning(true);
+        } else {
+          onTitleMaybeChanged();
+        }
+      })
+      .catch((error) => {
+        if (!live) return;
+        if (isUnauthorizedError(error)) {
+          clearLocalViewState();
+          onWipeAndLogout();
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, [disconnected, conv.id, conv.running, clearLocalViewState, onTitleMaybeChanged, onWipeAndLogout]);
 
   // poll while a turn is running: pull new steps after the cursor.
   React.useEffect(() => {
@@ -587,6 +689,8 @@ function ChatView({
       try {
         const r = await api.conversationMessages(conv.id, cursorRef.current);
         if (!live) return;
+        pollStateRef.current = recordPollSuccess();
+        onPollSuccess();
         if (r.items.length) {
           setMessages((prev) => mergeActivities(prev, r.items));
         }
@@ -594,8 +698,21 @@ function ChatView({
         keepPolling = r.running;
         setRunning(r.running);
         if (!r.running) onTitleMaybeChanged(); // first-turn auto-title landed
-      } catch {
-        /* transient — keep polling */
+      } catch (error) {
+        if (!live) return;
+        const transition = recordPollFailure(pollStateRef.current, error, privateMode);
+        pollStateRef.current = transition.state;
+        if (transition.shouldWipeAndLogout) {
+          keepPolling = false;
+          clearLocalViewState();
+          onWipeAndLogout();
+          return;
+        }
+        if (transition.shouldStopLive) {
+          keepPolling = false;
+          setRunning(false);
+          onConnectionLost();
+        }
       } finally {
         // Slow responses must not overlap another poll with the same cursor.
         if (live && keepPolling) timer = setTimeout(() => void tick(), 1000);
@@ -606,7 +723,7 @@ function ChatView({
       live = false;
       clearTimeout(timer);
     };
-  }, [running, conv.id, onTitleMaybeChanged]);
+  }, [running, conv.id, privateMode, clearLocalViewState, onConnectionLost, onPollSuccess, onTitleMaybeChanged, onWipeAndLogout]);
 
   const loadFocusPage = React.useCallback((before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE), [conv.id]);
   const mergeFocusPage = React.useCallback((page: { items: Activity[]; hasMore: boolean }) => {
@@ -761,10 +878,12 @@ function ChatView({
     }
   }
 
+  const hideTranscript = shouldHidePrivateContent(privateMode, disconnected);
+
   return (
     <SideQuestionWorkspace side={side} label={agent?.name ?? conv.agent_key} composerLayout="inline">
       <ConversationHeader agent={agent} agentKey={conv.agent_key}>
-        {running && <LiveBadge />}
+        {running && !disconnected && <LiveBadge />}
         <SideQuestionButton side={side} />
         <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
           {tokenTotal.turns > 0 && (
@@ -787,17 +906,27 @@ function ChatView({
       <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
 
       {/* messages */}
-      <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
-        <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
-          {hasMore && (
-            <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">{t("Scroll up to load earlier messages…")}</div>
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <ScrollArea
+          type="auto"
+          aria-hidden={hideTranscript || undefined}
+          className={cn(
+            "min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!",
+            hideTranscript && "invisible select-none",
           )}
-          <ArchivedStudioTurns id={conv.id} activity={messages} running={running}
-            empty={<ConversationEmpty name={agent?.name ?? conv.agent_key} />}
-            renderActivity={(items, live) => <Transcript activity={items} live={live} chat fetchDetail={fetchDetail}
-              focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined} />} />
-        </div>
-      </ScrollArea>
+        >
+          <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
+            {hasMore && (
+              <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">{t("Scroll up to load earlier messages…")}</div>
+            )}
+            <ArchivedStudioTurns id={conv.id} activity={messages} running={running}
+              empty={<ConversationEmpty name={agent?.name ?? conv.agent_key} />}
+              renderActivity={(items, live) => <Transcript activity={items} live={live} chat fetchDetail={fetchDetail}
+                focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined} />} />
+          </div>
+        </ScrollArea>
+        {hideTranscript && <PrivateDisconnectOverlay />}
+      </div>
 
       <Composer
         value={input}
@@ -815,7 +944,16 @@ function ChatView({
         stopDisabled={stopping}
         attachments={attachments}
         onPickFiles={pickFiles}
-        onRemoveAttachment={(path) => setAttachments((p) => p.filter((x) => x.path !== path))}
+        onRemoveAttachment={(path) => {
+          const removed = attachments.find((x) => x.path === path);
+          setAttachments((p) => p.filter((x) => x.path !== path));
+          const uploadName = removed?.name ?? path.split("/").pop() ?? "";
+          if (uploadName) {
+            void api.deleteChatUpload("session", `conv-${conv.id}`, uploadName).catch(() => {
+              // Best-effort cleanup of orphaned tmpfs uploads.
+            });
+          }
+        }}
         uploading={uploading}
       />
       <LLMProfileRow
@@ -887,11 +1025,15 @@ function SelectedChat({ retryProfiles, studioDrafts, agentDrafts, profileVersion
       onChange={(id) => { void changeProfile(id); }} />;
     if (route.mode === "unavailable") return <UnavailableProfile footer={footer(false)} retry={retryProfiles} />;
     const role = studioChatRole(conv.agent_key);
-    return <div className="contents" inert={saving}>
-      <SavedStudioChat id={conv.id} role={role} onFirstExchangeSaved={props.onTitleMaybeChanged}
-        header={<ConversationHeader agent={agent} agentKey={conv.agent_key} description={studioRoleDescription(role)} />}
-        empty={role ? <ConversationEmpty name={agent?.name ?? conv.agent_key} /> : null}
-        profile={route.profile} drafts={studioDrafts} paused={saving} footer={footer} />
+    const hideStudioTranscript = shouldHidePrivateContent(props.privateMode, props.disconnected);
+    return <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" inert={saving}>
+      <div className={cn("contents", hideStudioTranscript && "invisible select-none")} aria-hidden={hideStudioTranscript || undefined}>
+        <SavedStudioChat id={conv.id} role={role} onFirstExchangeSaved={props.onTitleMaybeChanged}
+          header={<ConversationHeader agent={agent} agentKey={conv.agent_key} description={studioRoleDescription(role)} />}
+          empty={role ? <ConversationEmpty name={agent?.name ?? conv.agent_key} /> : null}
+          profile={route.profile} drafts={studioDrafts} paused={saving} footer={footer} />
+      </div>
+      {hideStudioTranscript && <PrivateDisconnectOverlay />}
     </div>;
   }
   return <div className="contents" inert={saving}>
@@ -1109,6 +1251,15 @@ function AgentGroupHeader({
 }
 
 export default function ChatPage() {
+  const { privateMode, sessionId } = usePrivateSession();
+  const updatePrivateSession = usePrivateSessionUpdater();
+  const knownSessionIdRef = React.useRef<string | null>(sessionId);
+  const wipingRef = React.useRef(false);
+  const listPollRef = React.useRef<PollConnectionState>(INITIAL_POLL_STATE);
+  const [listDisconnected, setListDisconnected] = React.useState(false);
+  const [chatDisconnected, setChatDisconnected] = React.useState(false);
+  const disconnected = listDisconnected || chatDisconnected;
+
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [profileStatus, setProfileStatus] = React.useState<"loading" | "error" | "ready">("loading");
@@ -1171,16 +1322,86 @@ export default function ChatPage() {
     Record<number, { input?: string; attachments?: ChatAttachment[] }>
   >({});
 
+  const clearAllChatState = React.useCallback(() => {
+    setConvs([]);
+    setConvsLoaded(false);
+    setPendingByConv({});
+    setSelectedConversationIds(new Set());
+    agentDrafts.current.clear();
+    studioDrafts.current.clear();
+    profileVersions.current.clear();
+    removeLocalStorageValue(LAST_CONVERSATION_KEY);
+  }, []);
+
+  const wipeAndLogout = React.useCallback(async () => {
+    if (wipingRef.current) return;
+    wipingRef.current = true;
+    clearAllChatState();
+    await auth.clearToken();
+    window.location.href = "/login";
+  }, [clearAllChatState]);
+
+  const handleWipeAndLogout = React.useCallback(() => {
+    void wipeAndLogout();
+  }, [wipeAndLogout]);
+
+  React.useEffect(() => {
+    return onUnauthorized(clearAllChatState);
+  }, [clearAllChatState]);
+
+  React.useEffect(() => {
+    if (knownSessionIdRef.current === null && sessionId !== null) {
+      knownSessionIdRef.current = sessionId;
+      return;
+    }
+    if (hasSessionChanged(knownSessionIdRef.current, sessionId)) {
+      void wipeAndLogout();
+    }
+  }, [sessionId, wipeAndLogout]);
+
+  const handleChatConnectionLost = React.useCallback(() => {
+    setChatDisconnected(true);
+  }, []);
+
+  const handleChatPollSuccess = React.useCallback(() => {
+    setChatDisconnected(false);
+  }, []);
+
   const conversationListSeq = React.useRef(0);
   const reloadConvs = React.useCallback(async () => {
     const seq = ++conversationListSeq.current;
     try {
-      const items = await api.conversations();
-      if (seq === conversationListSeq.current) { setConvs(items); setConvsLoaded(true); }
-    } catch {
-      // Preserve the selected transcript and list on a transient poll failure.
+      const [items, status] = await Promise.all([api.conversations(), auth.getAuthStatus()]);
+      if (seq !== conversationListSeq.current) return;
+      if (status) {
+        const parsed = parseAuthStatus(status);
+        const prevSessionId = knownSessionIdRef.current ?? sessionId;
+        if (prevSessionId === null && parsed.sessionId !== null) {
+          knownSessionIdRef.current = parsed.sessionId;
+        } else if (hasSessionChanged(prevSessionId, parsed.sessionId)) {
+          await wipeAndLogout();
+          return;
+        }
+        updatePrivateSession(parsed);
+      }
+      listPollRef.current = recordPollSuccess();
+      setListDisconnected(false);
+      setChatDisconnected(false);
+      setConvs(items);
+      setConvsLoaded(true);
+    } catch (error) {
+      if (seq !== conversationListSeq.current) return;
+      const transition = recordPollFailure(listPollRef.current, error, privateMode);
+      listPollRef.current = transition.state;
+      if (transition.shouldWipeAndLogout) {
+        await wipeAndLogout();
+        return;
+      }
+      if (transition.state.disconnected) {
+        setListDisconnected(true);
+      }
     }
-  }, []);
+  }, [privateMode, sessionId, updatePrivateSession, wipeAndLogout]);
   React.useEffect(() => {
     reloadProfiles();
   }, [reloadProfiles]);
@@ -1440,6 +1661,16 @@ export default function ChatPage() {
       data-content-padding="false"
       className="flex h-[calc(100svh-3rem)] min-w-0 flex-col overflow-hidden p-3 sm:p-4 md:h-[calc(100svh-4rem)] md:p-6"
     >
+      {disconnected && (
+        <div
+          role="alert"
+          data-testid="chat-disconnect-banner"
+          className="mb-3 flex shrink-0 items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs font-medium"
+        >
+          <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
+          <span>{DISCONNECT_BANNER_TEXT}</span>
+        </div>
+      )}
       <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 grid-rows-[minmax(10rem,15rem)_minmax(0,1fr)] gap-3 md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:gap-4">
         {/* left: conversation list */}
         <div className="bg-card flex flex-col overflow-hidden rounded-lg border">
@@ -1604,7 +1835,7 @@ export default function ChatPage() {
             </div>
           ) : selected ? (
             <SelectedChat
-              key={selected.id}
+              key={conversationReactKey(sessionId, selected.id)}
               conv={selected}
               agents={agents}
               profiles={profiles}
@@ -1614,6 +1845,11 @@ export default function ChatPage() {
               agentDrafts={agentDrafts.current}
               profileVersions={profileVersions.current}
               retryProfiles={reloadProfiles}
+              privateMode={privateMode}
+              disconnected={disconnected}
+              onConnectionLost={handleChatConnectionLost}
+              onPollSuccess={handleChatPollSuccess}
+              onWipeAndLogout={handleWipeAndLogout}
               onProfileSaved={(conversationId, id) => {
                 conversationListSeq.current++;
                 setConvs((items) => items.map((item) => item.id === conversationId ? { ...item, llm_profile_id: id ?? undefined } : item));
