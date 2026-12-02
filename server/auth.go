@@ -71,6 +71,54 @@ func validatePassword(pw string) string {
 // at a temp dir.
 var jwtLegacyBaseDir = config.BaseDir
 
+func envBool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
+func isPrivateMode() bool {
+	return envBool("ARTEX_PRIVATE_MODE")
+}
+
+func isEphemeralJWT() bool {
+	return isPrivateMode() || envBool("ARTEX_EPHEMERAL_JWT")
+}
+
+func generateEphemeralJWTKey() ([]byte, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return nil, fmt.Errorf("generate ephemeral jwt key: %w", err)
+	}
+	return buf, nil
+}
+
+func generateSessionID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate session id: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func resolveAuthRuntime(keyDir, dataDir string) (jwtKey []byte, privateMode bool, sessionID string, err error) {
+	privateMode = isPrivateMode()
+	jwtKey, err = loadOrCreateJWTKey(keyDir, dataDir)
+	if err != nil {
+		return nil, false, "", err
+	}
+	sessionID = strings.TrimSpace(os.Getenv("ARTEX_SESSION_ID"))
+	if privateMode && sessionID == "" {
+		sessionID, err = generateSessionID()
+		if err != nil {
+			return nil, false, "", err
+		}
+	}
+	return jwtKey, privateMode, sessionID, nil
+}
+
 // loadOrCreateJWTKey reads the 32-byte signing key from keyDir/jwt.key. keyDir is
 // ARTEX_JWT_KEY_DIR (the /app/keys volume in Docker) or the project base dir, NOT
 // the browsable workspace root (dataDir) — the signing key must never be
@@ -78,7 +126,13 @@ var jwtLegacyBaseDir = config.BaseDir
 // at dataDir/jwt.key, then at BaseDir()/jwt.key, is migrated (key preserved, so
 // sessions stay valid) and the old file removed. Otherwise a random key is
 // generated. An existing key file is never overwritten.
+//
+// When ARTEX_PRIVATE_MODE=1 or ARTEX_EPHEMERAL_JWT=1, a fresh 32-byte key is
+// generated in process RAM and jwt.key on disk is never read or written.
 func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
+	if isEphemeralJWT() {
+		return generateEphemeralJWTKey()
+	}
 	if err := os.MkdirAll(keyDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create jwt key dir: %w", err)
 	}
@@ -172,11 +226,14 @@ func samePath(a, b string) bool {
 	return a == b
 }
 
-// sessionClaims carries the password version the token was signed under.
+// sessionClaims carries the password version, optional session binding ID,
+// and server-side logout generation counter the token was signed under.
 // Two changes in the same second get different versions, so a cutoff based on
 // the issued-at second cannot leave the older token valid.
 type sessionClaims struct {
-	Pwd int64 `json:"pwd"`
+	Pwd int64  `json:"pwd"`
+	SID string `json:"sid,omitempty"`
+	Gen int64  `json:"gen,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -187,8 +244,16 @@ func signJWT(key []byte) (string, error) {
 
 // signJWTVersion issues a 7-day HS256 token bound to a password version.
 func signJWTVersion(key []byte, version int64) (string, error) {
+	return signJWTSession(key, version, "", 0)
+}
+
+// signJWTSession issues a 7-day HS256 token bound to password version, session ID,
+// and server-side session generation.
+func signJWTSession(key []byte, version int64, sid string, gen int64) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, sessionClaims{
 		Pwd: version,
+		SID: sid,
+		Gen: gen,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   "ARTEX",
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
@@ -197,10 +262,20 @@ func signJWTVersion(key []byte, version int64) (string, error) {
 	}).SignedString(key)
 }
 
+func (s *Server) signSessionToken(version int64) (string, error) {
+	return signJWTSession(s.jwtKey, version, s.sessionID, s.sessionGen.Load())
+}
+
 // verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
 // version 0 means no password change is stored yet, and any valid token is
 // accepted. A later version requires the token's pwd claim to equal it.
 func verifyJWT(tokenStr string, key []byte, version int64) bool {
+	return verifyJWTSession(tokenStr, key, version, "", 0)
+}
+
+// verifyJWTSession validates signature, expiry, password version, optional
+// session ID binding, and server-side session generation.
+func verifyJWTSession(tokenStr string, key []byte, version int64, expectedSID string, expectedGen int64) bool {
 	claims := &sessionClaims{}
 	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
@@ -214,17 +289,23 @@ func verifyJWT(tokenStr string, key []byte, version int64) bool {
 	if version > 0 && claims.Pwd != version {
 		return false
 	}
+	if expectedSID != "" && subtle.ConstantTimeCompare([]byte(claims.SID), []byte(expectedSID)) != 1 {
+		return false
+	}
+	if claims.Gen != expectedGen {
+		return false
+	}
 	return true
 }
 
-// sessionOK reports whether token is still a session for the password version
-// this process has loaded. A failed version read rejects every token until
-// login reads the counter again.
+// sessionOK reports whether token is still a session for the password version,
+// session ID, and logout generation this process currently holds. A failed version
+// read rejects every token until login reads the counter again.
 func (s *Server) sessionOK(token string) bool {
 	if s.pwdState.Load() == pwdUnreadable {
 		return false
 	}
-	return verifyJWT(token, s.jwtKey, s.pwdVersion.Load())
+	return verifyJWTSession(token, s.jwtKey, s.pwdVersion.Load(), s.sessionID, s.sessionGen.Load())
 }
 
 func (s *Server) passwordHashKey() string {
@@ -333,14 +414,15 @@ func (s *Server) clearRejectedCookie(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// POST /api/auth/logout — expires the session cookie. It asks for no token: it
-// has to work when the session is already gone. Like login it refuses a request
-// from another origin, so a foreign page cannot end the operator's session.
-// The bearer token lives in the client's localStorage, which the client removes.
+// POST /api/auth/logout — increments server-side session generation and expires
+// the session cookie. It asks for no token: it has to work when the session is
+// already gone. Like login it refuses a request from another origin, so a
+// foreign page cannot end the operator's session.
 func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	if s.refuseCrossSite(w, r) {
 		return
 	}
+	s.sessionGen.Add(1)
 	s.clearSessionCookie(w, r)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -528,7 +610,14 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
+	out := map[string]any{
+		"initialized":  hash != "",
+		"private_mode": s.privateMode,
+	}
+	if s.privateMode || s.sessionID != "" {
+		out["session_id"] = s.sessionID
+	}
+	writeJSON(w, 200, out)
 }
 
 // setupTokenOut is where the setup token is printed: the stderr of the process.
@@ -678,7 +767,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	s.setupToken = ""
 	s.setupMu.Unlock()
 	s.applyPasswordVersion(version)
-	tok, err := signJWTVersion(s.jwtKey, version)
+	tok, err := s.signSessionToken(version)
 	if err != nil {
 		writeErr(w, 500, "token generation failed")
 		return
@@ -833,7 +922,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	tok, err := signJWTVersion(s.jwtKey, s.pwdVersion.Load())
+	tok, err := s.signSessionToken(s.pwdVersion.Load())
 	if err != nil {
 		writeErr(w, 500, "token generation failed")
 		return

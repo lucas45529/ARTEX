@@ -51,8 +51,11 @@ type Server struct {
 	engine *Engine
 	ctx    context.Context
 
-	skillDir string // root directory for skill subdirectories
-	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
+	skillDir    string       // root directory for skill subdirectories
+	jwtKey      []byte       // HS256 signing key loaded from / generated into keyDir/jwt.key (or RAM in private/ephemeral mode)
+	privateMode bool         // ARTEX_PRIVATE_MODE=1: ephemeral RAM JWT key + session_id binding
+	sessionID   string       // ARTEX_SESSION_ID (or random 16-byte hex in private mode)
+	sessionGen  atomic.Int64 // incremented on POST /api/auth/logout to invalidate issued tokens server-side
 
 	scrubSecrets bool // drop ARTEX_PG_DSN and the API keys from the environment once read (binary only)
 
@@ -202,11 +205,11 @@ type triggeredRun struct {
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string, opts ...Option) *Server {
-	key, err := loadOrCreateJWTKey(keyDir, dataDir)
+	key, privateMode, sessionID, err := resolveAuthRuntime(keyDir, dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, privateMode: privateMode, sessionID: sessionID, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -1165,7 +1168,16 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
-	out := map[string]any{"ok": true, "service": "artex", "version": BuildVersion, "build": currentBuildInfo(BuildVersion, BuildCommit)}
+	out := map[string]any{
+		"ok":           true,
+		"service":      "artex",
+		"version":      BuildVersion,
+		"build":        currentBuildInfo(BuildVersion, BuildCommit),
+		"private_mode": s.privateMode,
+	}
+	if s.privateMode || s.sessionID != "" {
+		out["session_id"] = s.sessionID
+	}
 	// The web UI shows a banner on every page for a degraded isolation (isolation.go).
 	if s.isolation.Mode != "" {
 		out["isolation"] = s.isolation
