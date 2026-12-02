@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -279,5 +280,41 @@ func TestTargetProbeCloseLeavesTheSharedTransportAlone(t *testing.T) {
 	get(own)
 	if n := opened.Load(); n != before+1 {
 		t.Errorf("closing a probe with its own transport left its connection open: %d connections, want %d", n, before+1)
+	}
+}
+
+func TestTargetFingerprintPrivateModeFailsClosedWithoutProxy(t *testing.T) {
+	t.Setenv("ARTEX_PRIVATE_MODE", "1")
+
+	root, err := url.Parse("http://target.invalid/")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) targetEgressTransport() returns (nil, nil): must fail closed, never fall back to http.DefaultTransport.
+	target := newStubLocalTarget(t)
+	if _, err := probeServer("").newTargetProbe(context.Background(), root); err == nil || !strings.Contains(err.Error(), "private mode") {
+		t.Fatalf("newTargetProbe without proxy in private mode = %v, want private mode error", err)
+	}
+	if _, _, err := runProbe(t, probeServer(""), target.url()); err == nil {
+		t.Fatal("runProbe without proxy succeeded in private mode")
+	}
+	if n := target.connections(); n != 0 {
+		t.Fatalf("target received %d direct connection(s), want 0", n)
+	}
+
+	// (b) targetEgressTransport() returns an error: must fail closed.
+	if _, err := probeServer("ftp://127.0.0.1:9999").newTargetProbe(context.Background(), root); err == nil {
+		t.Fatal("newTargetProbe with unsupported proxy scheme succeeded in private mode")
+	}
+
+	// (c) Valid egress proxy configured: probe succeeds through the proxy.
+	stub := newStubSOCKS5(t)
+	_, resp, err := runProbe(t, probeServer("socks5://"+stub.addr()), "http://"+probeTargetHost+":8080/")
+	if err != nil {
+		t.Fatalf("probe through SOCKS5 proxy in private mode: %v", err)
+	}
+	if resp.StatusCode != 200 {
+		t.Fatalf("unexpected status %d", resp.StatusCode)
 	}
 }

@@ -45,6 +45,15 @@ func allowLocalTargets() bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
+func envBool(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on")
+}
+
+func privateModeNotifyBlocked() bool {
+	return envBool("ARTEX_PRIVATE_MODE") && !envBool("ARTEX_PRIVATE_ALLOW_NOTIFY")
+}
+
 // isBlockedDialIP reports whether the target IP belongs to the ranges "not
 // allowed for delivery by default".
 //
@@ -108,7 +117,13 @@ var notifyTransport = func() *http.Transport {
 	// blockInternalDial would see the proxy address and a link-local target
 	// could still be reached through it. Notifications go direct.
 	clone.Proxy = nil
-	clone.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
+	baseDial := (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
+	clone.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if privateModeNotifyBlocked() {
+			return nil, errors.New("outbound notifications disabled in private mode (set ARTEX_PRIVATE_ALLOW_NOTIFY=1 to allow)")
+		}
+		return baseDial(ctx, network, addr)
+	}
 	return clone
 }()
 
@@ -155,6 +170,9 @@ const respBodyLimit = 8 << 10
 // failures and 5xx/408/429 are "retryable"; the remaining 4xx are "permanent
 // failures" — retrying a 403 just logs the same error 3 times.
 func doJSON(ctx context.Context, method, url string, headers map[string]string, payload any) ([]byte, error) {
+	if privateModeNotifyBlocked() {
+		return nil, Permanent(errors.New("outbound notifications disabled in private mode (set ARTEX_PRIVATE_ALLOW_NOTIFY=1 to allow)"))
+	}
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
