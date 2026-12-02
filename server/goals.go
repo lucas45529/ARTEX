@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmpool"
 )
 
 type goalSpec struct {
@@ -48,9 +51,28 @@ func (s *Server) startTaskEngine(t *Task) {
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: "round 0 goal decomposition"})
-	goals, err := s.createGoals(ctx, t, func(r db.Activity) {
-		s.engine.emitActivity(t, r)
-	})
+	emit := func(r db.Activity) { s.engine.emitActivity(t, r) }
+	goals, err := s.createGoals(ctx, t, emit)
+	// No LLM answered (credit, key, overload, network): that is an outage, not a
+	// verdict on the task. Wait and decompose again instead of failing the task;
+	// the operator's constraints and scope are only registered by this step, so it
+	// is never skipped. Pausing or deleting the task cancels ctx and ends the wait.
+	for attempt := 0; err != nil && ctx.Err() == nil && !s.engine.IsDeleting(t.ID) && goalDecompositionCanWait(err); attempt++ {
+		delay := goalDecompositionRetryDelay(attempt)
+		log.Printf("[goals] task %s: no LLM answered goal decomposition, retrying in %v: %v", t.ID, delay, err)
+		if goalDecompositionAnnounces(attempt) {
+			s.engine.emitActivity(t, db.Activity{
+				Worker:  "planner",
+				Kind:    "text",
+				Summary: fmt.Sprintf("Goal decomposition is waiting for a working LLM (retrying every %v at most): %s", goalDecompositionMaxDelay, firstLine(err.Error(), 300)),
+				Detail:  err.Error(),
+			})
+		}
+		if sleepCtx(ctx, delay) {
+			return
+		}
+		goals, err = s.createGoals(ctx, t, emit)
+	}
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
@@ -82,6 +104,56 @@ func (s *Server) startTaskEngine(t *Task) {
 	}
 	s.engine.Run(s.ctx, t)
 }
+
+// goalDecompositionMaxDelay caps the wait between two goal-decomposition
+// attempts while no LLM answers.
+const goalDecompositionMaxDelay = 5 * time.Minute
+
+// goalDecompositionRetryDelay is the wait before retry number attempt (0-based):
+// 15s doubling up to goalDecompositionMaxDelay. A variable so tests can shorten it.
+var goalDecompositionRetryDelay = func(attempt int) time.Duration {
+	delay := 15 * time.Second
+	for i := 0; i < attempt && delay < goalDecompositionMaxDelay; i++ {
+		delay *= 2
+	}
+	return min(delay, goalDecompositionMaxDelay)
+}
+
+// goalDecompositionAnnounces limits the "waiting for an LLM" note in the task
+// stream to the first wait and then one per hour of waiting at the capped delay.
+func goalDecompositionAnnounces(attempt int) bool {
+	return attempt == 0 || attempt%12 == 0
+}
+
+// goalDecompositionCanWait reports whether a failed goal decomposition is an LLM
+// outage that may clear by itself or by an operator fixing a profile (no credit,
+// rejected key, exhausted chain or failover pool, rate limit, overload, broken
+// connection). A model that answered but broke the contract, a rejected request
+// (400, too long) and every non-LLM error stay failures.
+func goalDecompositionCanWait(err error) bool {
+	if err == nil || errors.Is(err, agent.ErrGoalDecompositionContract) ||
+		errors.Is(err, agent.ErrGoalDecompositionEmptyInput) || errors.Is(err, agent.ErrGoalDecompositionNoProvider) {
+		return false
+	}
+	if isTaskLLMChainExhausted(err) || errors.Is(err, llmpool.ErrExhausted) || isQuotaExhaustedError(err) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if !providerErrorText.MatchString(msg) {
+		return false // not an error from an LLM call
+	}
+	for _, code := range []string{"status 401", "status 403", "status 404"} {
+		if strings.Contains(msg, code) {
+			return true // a rejected key or model: fixed by the operator, then it works
+		}
+	}
+	return isRetryableStreamError(err)
+}
+
+// providerErrorText recognises an error raised by an LLM call: the SDK formats
+// them as "<format>: status <code>: <body>", and transport failures name the
+// HTTP round trip.
+var providerErrorText = regexp.MustCompile(`status \d{3}|\b(?:dial tcp|connection reset|connection refused|unexpected eof|\beof\b|timeout|deadline exceeded|no such host|tls handshake|overloaded|rate limit|too many requests)`)
 
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {
 	if t == nil {

@@ -172,7 +172,7 @@ func plannerRoundInputWithClock(lead, situational, todos, goal, constraints stri
 }
 
 func plannerRoundInput(lead, situational, todos, goal, constraints string) string {
-	return lead + situational + "\n\nJudge the goals from the situation above. When a goal is [truly met] (the goal's deliverable obtained / the goal's vulnerability confirmed), mark each with prove_goal. **Hard floor: as long as the goal is unmet and there are currently no open or running intents (frontier_open=0 and running_intents is empty), this round must produce at least one intent advancing toward the goal — at that point there is no running work to wait for and no queued direction, so producing 0 intents = the task stalls. Only when open/running intents are already advancing, or the goal is met, may this round produce no new intents.** Never generate variants of a hypothesis listed in closed_hypotheses unless new evidence justifies reopening it. Plan from capability gaps (goal -> capabilities_required vs capabilities_held -> intent with gains/consumes); never assume a capability in capabilities_closed. A capability here is an exploitation capability: a power obtained over the target (actor can do action on object), not a permission granted to this agent. After a gate_constant fact, never brute-force or sweep more values on that route; switch hypothesis class (source the identity or credential elsewhere) and cite the gate_constant fact id. In strict mode, add_intent requires hypothesis_id or reopen_reason. Never declare a route space exhausted from shallow 404s; require a complete 5-part record_coverage discovery_artifact first (skills/api-recon/wordlists/api.txt, nested_paths, parameters_tested, method_matrix, static_docs_js_reviewed). Before adding a mutating intent on a host that already has an active lease (mutation_leases in graph_overview or lease_status), either pick a read-only direction on that host, skip adding a competing mutating intent until the holder finishes, or call kill_work on the holder if lease_status reports it stale." +
+	return lead + situational + "\n\nJudge the goals from the situation above. When a goal is [truly met] (the goal's deliverable obtained / the goal's vulnerability confirmed), mark each with prove_goal. **Hard floor: as long as the goal is unmet and there are currently no open or running intents (frontier_open=0 and running_intents is empty), this round must produce at least one intent advancing toward the goal — at that point there is no running work to wait for and no queued direction, so producing 0 intents = the task stalls. Only when open/running intents are already advancing, or the goal is met, may this round produce no new intents. Exception: an intent in paused_intents with waiting_for=operator_reply is parked work that continues when the operator answers; never dispatch its direction again, and when no genuinely different direction exists, 0 intents is the right outcome.** Never generate variants of a hypothesis listed in closed_hypotheses unless new evidence justifies reopening it. Plan from capability gaps (goal -> capabilities_required vs capabilities_held -> intent with gains/consumes); never assume a capability in capabilities_closed. A capability here is an exploitation capability: a power obtained over the target (actor can do action on object), not a permission granted to this agent. After a gate_constant fact, never brute-force or sweep more values on that route; switch hypothesis class (source the identity or credential elsewhere) and cite the gate_constant fact id. In strict mode, add_intent requires hypothesis_id or reopen_reason. Never declare a route space exhausted from shallow 404s; require a complete 5-part record_coverage discovery_artifact first (skills/api-recon/wordlists/api.txt, nested_paths, parameters_tested, method_matrix, static_docs_js_reviewed). Before adding a mutating intent on a host that already has an active lease (mutation_leases in graph_overview or lease_status), either pick a read-only direction on that host, skip adding a competing mutating intent until the holder finishes, or call kill_work on the holder if lease_status reports it stale." +
 		todos + plannerGoalAnchor(goal, constraints)
 }
 
@@ -712,14 +712,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// changed"; instead prompt to review running intents in passing.
 	lead := "There were concrete changes just now (see [The actual changes that triggered this round] below); plan the next steps accordingly:"
 	if len(triggers) == 0 {
-		lead = "This round is a **scheduled patrol (heartbeat) / no concrete change signal** wake-up — the graph may not have anything new. Review running intents in passing: steer_work the long-stalled or off-track ones to correct course, kill_work the ones whose whole direction is wrong to cut losses; then judge the goals and decide whether to add directions:"
-		// On a heartbeat/no-change wake-up, if the whole graph has no open or running
-		// intent at all → exploration has stalled (no worker running, no queued
-		// direction). Tell the planner explicitly and force it to add new directions
-		// this round, rather than spinning a round after only reviewing running intents.
-		if active, err := ts.HasActiveIntent(); err == nil && !active {
-			lead = "This round is a **scheduled patrol (heartbeat)** wake-up, and there are currently **no open or running intents at all** — no worker is running and no direction is queued; exploration has stalled. You **must** produce one or more new intents this round that advance toward the goal and **don't duplicate** existing ones (producing 0 intents is not allowed); first judge from the situation below whether the goal is met, and if not, add directions immediately:"
-		}
+		lead = heartbeatLead(ts)
 	}
 	input := plannerRoundInputWithClock(lead, situational, renderPlannerTodos(opts.Todos.List(), env), goal, constraints, tc)
 	// MaxDuration now interrupts an in-flight tool at the wall-clock deadline and
@@ -734,4 +727,21 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			}
 		})
 	return tsx.GoalMet, tsx.Reason, err
+}
+
+// heartbeatLead is the opener of a planning round that no concrete change
+// triggered (heartbeat patrol, hint, resume).
+//   - Work is open or running: review it in passing.
+//   - Nothing is open or running: exploration has stalled, a new intent is due.
+//   - Nothing is open or running, but work is parked on an operator question: that
+//     work is not lost. Forcing a new intent would dispatch the same direction again
+//     and again while the first one waits for its answer.
+func heartbeatLead(ts *db.ExplorationStore) string {
+	if active, err := ts.HasActiveIntent(); err != nil || active {
+		return "This round is a **scheduled patrol (heartbeat) / no concrete change signal** wake-up — the graph may not have anything new. Review running intents in passing: steer_work the long-stalled or off-track ones to correct course, kill_work the ones whose whole direction is wrong to cut losses; then judge the goals and decide whether to add directions:"
+	}
+	if waiting, err := ts.PendingOperatorQuestions(); err == nil && len(waiting) > 0 {
+		return fmt.Sprintf("This round is a **scheduled patrol (heartbeat)** wake-up. There are no open or running intents, but **%d intent(s) are paused waiting for an operator reply** (paused_intents, waiting_for=operator_reply). That work is not lost: it continues by itself when the operator answers. **Do not dispatch the direction of a waiting intent again, and do not work around its question.** For this round this replaces the rule that an unmet goal with no running work needs a new intent: add an intent only for a direction that is genuinely different and does not depend on the awaited answer; when there is none, produce 0 intents and say that the task waits for the operator. First judge from the situation below whether the goal is met:", len(waiting))
+	}
+	return "This round is a **scheduled patrol (heartbeat)** wake-up, and there are currently **no open or running intents at all** — no worker is running and no direction is queued; exploration has stalled. You **must** produce one or more new intents this round that advance toward the goal and **don't duplicate** existing ones (producing 0 intents is not allowed); first judge from the situation below whether the goal is met, and if not, add directions immediately:"
 }

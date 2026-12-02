@@ -31,8 +31,8 @@ type callWord struct {
 // argvCompoundMatches reports whether any command executed within a Bash tool
 // call matches the deny/ask prefix rule tokens. It parses the entire Bash line,
 // walks every *syntax.CallExpr in the AST, strips known wrapper programs, and
-// recurses into eval, shell -c, env -S, flock -c, and parallel command-string
-// payloads up to argvMaxNestedPayloads deep.
+// recurses into eval, shell -c, env -S, flock -c, parallel command-string and
+// ssh remote-command payloads up to argvMaxNestedPayloads deep.
 //
 // Parse errors never panic and always return false (no match).
 func argvCompoundMatches(tokens []string, toolName string, input []byte) bool {
@@ -126,6 +126,9 @@ func callMatchesArgv(rule []string, argv []callWord, depth int) bool {
 
 	case prog == "parallel":
 		return parallelMatchesArgv(rule, rest, depth)
+
+	case prog == "ssh":
+		return sshMatchesArgv(rule, rest, depth)
 	}
 
 	for _, next := range stripOneWrapperCandidates(prog, rest) {
@@ -136,6 +139,57 @@ func callMatchesArgv(rule []string, argv []callWord, depth int) bool {
 		}
 	}
 	return false
+}
+
+// sshShortArg are the ssh options that take a value, attached or as the next word.
+// Every other option stands alone.
+const sshShortArg = "BbcDEeFIiJLlmOoPpQRSWw"
+
+// sshMatchesArgv matches the command ssh runs on the other machine. ssh joins the
+// words after the destination with spaces and hands the line to the remote shell,
+// so the line is parsed again as a command. A word with an expansion is not known
+// here; a placeholder keeps the words around it in place. The destination itself
+// is not a command and is never matched.
+func sshMatchesArgv(rule []string, args []callWord, depth int) bool {
+	if depth >= argvMaxNestedPayloads {
+		return false
+	}
+	i := 0
+options:
+	for i < len(args) {
+		w := args[i]
+		if !w.Literal || len(w.Value) < 2 || w.Value[0] != '-' {
+			break
+		}
+		i++
+		if w.Value == "--" {
+			break
+		}
+		for j := 1; j < len(w.Value); j++ {
+			if strings.IndexByte(sshShortArg, w.Value[j]) >= 0 {
+				if j == len(w.Value)-1 {
+					i++ // the value is the next word
+				}
+				continue options
+			}
+		}
+	}
+	if i >= len(args) {
+		return false
+	}
+	remote := args[i+1:] // args[i] is the destination
+	if len(remote) == 0 {
+		return false
+	}
+	words := make([]string, len(remote))
+	for k, w := range remote {
+		if w.Literal {
+			words[k] = w.Value
+		} else {
+			words[k] = "_"
+		}
+	}
+	return bashCommandMatchesArgv(rule, strings.Join(words, " "), depth+1)
 }
 
 // argvMatchesRulePrefix compares rule against the first len(rule) tokens of
@@ -918,6 +972,10 @@ var wrapperSpecs = map[string]wrapperSpec{
 		shortNoArg: "Lns",
 		shortArg:   "au",
 		stopShort:  "C",
+	},
+	"sshpass": {
+		shortNoArg: "ev",
+		shortArg:   "dfpP",
 	},
 	"watch": {
 		shortNoArg:  "bcCegprtwx",

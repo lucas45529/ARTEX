@@ -280,6 +280,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 			delete(s.taskAgents, id)
 			s.taskAgentMu.Unlock()
 			s.dropTaskScope(id)
+			s.kickScopeReaper()
 			deleted = true
 			writeCommittedTaskDelete(w, result, err)
 			return
@@ -295,6 +296,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	delete(s.taskAgents, id)
 	s.taskAgentMu.Unlock()
 	s.dropTaskScope(id)
+	s.kickScopeReaper() // a deleted task keeps no process running
 	deleted = true
 	writeJSON(w, 200, result)
 }

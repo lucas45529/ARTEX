@@ -81,8 +81,9 @@ var overviewDerivedFields = []string{"recent_facts", "finding_list", "cold_diges
 
 // intentSummaryKeys are the graph_overview intent lists whose summary is written
 // by a planner: the structured fields stay in the plain JSON, every summary goes
-// into one frame (#124, F3).
-var intentSummaryKeys = []string{"open_intents", "running_intents", "recent_done_intents"}
+// into one frame (#124, F3). paused_intents also carries operator_question, text
+// a worker wrote (and may have copied from a target): it moves into the frame too.
+var intentSummaryKeys = []string{"open_intents", "running_intents", "paused_intents", "recent_done_intents"}
 
 // renderWorkerIntentAssets formats intent-anchored target assets for the worker's
 // launch user message, framed inside env's data envelope (#124). Target-controlled
@@ -179,6 +180,10 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 					if v, ok := copied[extra]; ok {
 						entry[extra] = v
 					}
+				}
+				if q, ok := copied["operator_question"]; ok {
+					entry["operator_question"] = q
+					delete(copied, "operator_question")
 				}
 				framed = append(framed, entry)
 				delete(copied, "summary")

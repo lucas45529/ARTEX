@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"log/slog"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -178,6 +179,15 @@ type taskLLMStreamHooks struct {
 	// is not already the failover Pool (the chain, a bound agent, the global
 	// profile). Optional: test literals leave it nil and the call sites skip it.
 	recordHealth func(ctx context.Context, profileID int64, stream, committed bool, err error)
+	// fallback reports whether a task whose chain has just run out may continue
+	// on the global provider (llm_pool_bind_fallback). Optional: nil means no.
+	fallback func() bool
+}
+
+// chainFallback reports whether the call may continue on the global provider
+// once the task's own chain is exhausted.
+func (h taskLLMStreamHooks) chainFallback() bool {
+	return h.fallback != nil && h.fallback()
 }
 
 // healthIDFor returns the profile whose breaker state a call on this provider
@@ -201,7 +211,9 @@ func healthIDFor(prov llm.Provider, profileID int64) int64 {
 // to the task chain, and to the global configuration when the chain is empty.
 // A pin is only a dispatch preference: the chain must still be in a ready state
 // (an exhausted chain with no active head stays exhausted) and the pinned id must
-// belong to the task's chain. The returned profile id is non-zero only on the
+// belong to the task's chain. With llm_pool_bind_fallback on, an exhausted chain
+// is no hard stop: the role continues on the global provider, which is the
+// failover Pool (chainFallbackAvailable). The returned profile id is non-zero only on the
 // task-chain path — streamTaskLLM uses it to decide whether a quota error should
 // advance the task's failover state (binding/global paths leave the chain state
 // untouched, preserving existing semantics).
@@ -225,10 +237,12 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 		sel.healthProfileID = healthIDFor(prov, id)
 		return sel, nil
 	}
-	if len(pt.LLMProfileIDs) > 0 {
-		if pt.ActiveLLMProfileID == nil {
-			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
-		}
+	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID == nil && !r.s.chainFallbackAvailable() {
+		return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
+	}
+	// An exhausted chain with bound-profile fallback on continues below on the
+	// global provider (the failover Pool), like a task without a chain.
+	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
 		sel.profileID = *pt.ActiveLLMProfileID
 		if pin, ok := llmProfilePinFrom(ctx); ok && pin != sel.profileID {
 			for _, id := range pt.ReadyLLMProfileIDs {
@@ -311,7 +325,8 @@ func parseTaskID(id string) (int64, error) {
 // health for providers that are not the failover Pool.
 func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 	return taskLLMStreamHooks{
-		current: func(ctx context.Context) (taskLLMSelection, error) { return r.currentFor(ctx) },
+		current:  func(ctx context.Context) (taskLLMSelection, error) { return r.currentFor(ctx) },
+		fallback: func() bool { return r.s.chainFallbackAvailable() },
 		recordHealth: func(ctx context.Context, profileID int64, stream, committed bool, err error) {
 			if profileID == 0 || r.s == nil || r.s.llmHealth == nil {
 				return
@@ -405,10 +420,10 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 				if transition.Advanced && !transition.Stale && hooks.transition != nil {
 					hooks.transition(selection, transition, callErr)
 				}
-				if !transition.Stale && transition.NextProfileID == nil {
+				if !transition.Stale && transition.NextProfileID == nil && !hooks.chainFallback() {
 					return llm.Message{}, "", total, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: callErr}
 				}
-				continue // replay the same logical request on the next profile
+				continue // replay the same logical request on the next profile (or the fallback pool)
 			}
 			return llm.Message{}, "", total, callErr
 		}
@@ -423,10 +438,11 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		if transition.Advanced && !transition.Stale && hooks.transition != nil {
 			hooks.transition(selection, transition, callErr)
 		}
-		if !transition.Stale && transition.NextProfileID == nil {
+		if !transition.Stale && transition.NextProfileID == nil && !hooks.chainFallback() {
 			return llm.Message{}, "", total, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: callErr}
 		}
-		// No output has been delivered to the caller, so replaying the same logical request on the next profile is safe.
+		// No output has been delivered to the caller, so replaying the same logical
+		// request on the next profile (or, chain exhausted, the fallback pool) is safe.
 	}
 }
 
@@ -550,11 +566,11 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 					if transition.Advanced && !transition.Stale && hooks.transition != nil {
 						hooks.transition(selection, transition, streamErr)
 					}
-					if !transition.Stale && transition.NextProfileID == nil {
+					if !transition.Stale && transition.NextProfileID == nil && !hooks.chainFallback() {
 						yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: streamErr})
 						return
 					}
-					continue // nothing delivered — safe to replay on the next profile
+					continue // nothing delivered — safe to replay on the next profile (or the fallback pool)
 				}
 			}
 			// profileID=0 means the explicit chain was cleared while this stable task
@@ -580,8 +596,12 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 			if transition.Advanced && !transition.Stale && hooks.transition != nil {
 				hooks.transition(selection, transition, streamErr)
 			}
-			if committed || (!transition.Stale && transition.NextProfileID == nil) {
-				yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: streamErr})
+			fallback := transition.NextProfileID == nil && hooks.chainFallback()
+			if committed || (!transition.Stale && transition.NextProfileID == nil && !fallback) {
+				// With the fallback pool behind an exhausted chain the task is not out of
+				// LLMs: the intent ends as an ordinary failure, not as quota-blocked work
+				// that only a chain edit would reopen.
+				yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted && !fallback, cause: streamErr})
 				return
 			}
 			// No event reached the caller, so replaying the same logical request on
@@ -703,6 +723,15 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 			}
 		}
 	}
+	// The fallback behind an exhausted chain runs on the global provider, so its
+	// window bounds the task as well.
+	if r.s.chainFallbackAvailable() {
+		if _, cfg, ok := r.s.globalProvider(); ok {
+			if window := cfg.CompactionWindow(); minimum == 0 || window < minimum {
+				minimum = window
+			}
+		}
+	}
 	if minimum == 0 {
 		return (agent.Config{}).CompactionWindow()
 	}
@@ -753,10 +782,23 @@ func (s *Server) globalProviderWithProfile() (llm.Provider, agent.Config, int64,
 	return s.llmProv, s.llmCfg, s.llmHealthProfileID, true
 }
 
+// chainFallbackAvailable reports whether a task whose own LLM profile chain is
+// exhausted continues on the global provider: failover and bound-profile
+// fallback are both on (llm_pool_enabled, llm_pool_bind_fallback) and a global
+// provider exists. Off by default, so an exhausted chain stays a hard stop.
+func (s *Server) chainFallbackAvailable() bool {
+	if s == nil || s.m == nil || !s.m.LLMPoolEnabled() || !s.m.LLMPoolBindFallback() {
+		return false
+	}
+	_, _, ok := s.globalProvider()
+	return ok
+}
+
 // taskRuntimeAvailable reports whether every listed role can resolve a provider
 // under the runtime precedence in current(): the role's own binding first, then
 // the task chain, then global. An exhausted chain is a hard stop for unbound
-// roles rather than a silent fall through to global — same as current().
+// roles rather than a silent fall through to global — same as current() — unless
+// bound-profile fallback is on (chainFallbackAvailable).
 func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 	if t == nil || len(agentKeys) == 0 {
 		return false
@@ -766,6 +808,8 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 	if len(state.ProfileIDs) > 0 {
 		if state.ActiveID != nil {
 			_, _, unboundReady = s.providerForProfile(*state.ActiveID)
+		} else {
+			unboundReady = s.chainFallbackAvailable()
 		}
 	} else {
 		_, _, unboundReady = s.globalProvider()
@@ -779,6 +823,35 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 		}
 	}
 	return true
+}
+
+// resumeQuotaBlockedTasks reopens the intents an exhausted LLM chain blocked, on
+// every live task whose planner and worker can resolve a provider again, and
+// wakes those tasks. A paused task stays paused; a terminal task is left alone.
+func (s *Server) resumeQuotaBlockedTasks() {
+	if s == nil || s.m == nil {
+		return
+	}
+	for _, task := range s.m.List() {
+		if task.Store == nil || isTerminalStatus(task.lifecycleSnapshot().Status) {
+			continue
+		}
+		if state := task.llmStateSnapshot(); state.FailoverState != "chain_exhausted" {
+			continue
+		}
+		if !s.taskRuntimeAvailable(task, "planner", "worker") {
+			continue
+		}
+		reopened, err := task.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMQuota)
+		if err != nil {
+			slog.Warn("[llm-profile] reopen quota-blocked intents failed", "task_id", task.ID, "err", err)
+			continue
+		}
+		if reopened > 0 {
+			log.Printf("[llm-failover] task %s: reopened %d intent(s) its exhausted LLM chain had blocked; they continue on the failover pool", task.ID, reopened)
+			task.Notify()
+		}
+	}
 }
 
 func (s *Server) invalidateTaskAgents() {
@@ -885,10 +958,17 @@ func (s *Server) emitTaskLLMTransition(t *Task, transition db.TaskLLMTransition,
 		kind = "llm_failover"
 		summary += ", profile chain exhausted"
 	}
+	// With bound-profile fallback the task keeps running on the failover pool: a
+	// notice, not an error.
+	fallback := transition.NextProfileID == nil && s.chainFallbackAvailable()
+	if fallback {
+		mode = "pool_fallback"
+		summary += "; subsequent calls use the LLM failover pool (llm_pool_bind_fallback)"
+	}
 	metadata, _ := json.Marshal(llmActivityMetadata{LLMTransition: llmTransitionAudit{
 		Mode: mode, Reason: cause.Error(), Previous: previous, Next: next,
 	}})
-	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: kind, IsError: transition.ChainExhausted, Summary: summary, Detail: cause.Error(), Metadata: metadata})
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: kind, IsError: transition.ChainExhausted && !fallback, Summary: summary, Detail: cause.Error(), Metadata: metadata})
 	log.Printf("[llm-failover] task %s: %s", t.ID, summary)
 }
 

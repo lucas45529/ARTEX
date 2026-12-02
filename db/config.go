@@ -49,8 +49,9 @@ type LLMProfile struct {
 	// Provider.Complete). Non-streaming sidesteps flaky gateway SSE at the cost of
 	// live in-run progress. Maps to agent.Config.Stream.
 	Streaming bool `json:"streaming"`
-	// MaxTokens caps a single reply's output in tokens. 0 = send no cap and let
-	// the endpoint's own default apply (the historical behaviour). Unlike
+	// MaxTokens caps a single reply's output in tokens. 0 = set no cap: OpenAI-format
+	// requests omit the field and the endpoint's default applies; Anthropic-format
+	// requests must carry one, so the SDK sends its default of 8192. Unlike
 	// ContextWindowK — the model's total capacity, used locally to size compaction
 	// — this value travels with every request.
 	MaxTokens int `json:"max_tokens"`

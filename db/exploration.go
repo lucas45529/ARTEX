@@ -1305,6 +1305,38 @@ ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
 	return scanNodes(rows)
 }
 
+// OperatorQuestionPrefix starts the transcript line an ask_operator call writes
+// into its intent before the intent pauses. PendingOperatorQuestions reads it back.
+const OperatorQuestionPrefix = "OPERATOR INPUT REQUESTED: "
+
+// PendingOperatorQuestions returns, for every paused intent of this exploration
+// whose newest user-role transcript line is an ask_operator question, that line
+// without the prefix. An intent that was answered is running again, and an intent
+// the operator paused by hand has no such line (or a newer reply after it), so a
+// hit means: this intent waits for an operator reply.
+func (s *ExplorationStore) PendingOperatorQuestions() (map[int64]string, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT ON (a.node_id) a.node_id, a.summary
+FROM activity a JOIN exploration_nodes n ON n.id=a.node_id
+WHERE a.exploration_id=$1 AND n.exploration_id=$1 AND n.kind='intent' AND n.state='paused' AND a.kind='user'
+ORDER BY a.node_id, a.id DESC`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var summary string
+		if err := rows.Scan(&id, &summary); err != nil {
+			return nil, err
+		}
+		if q, ok := strings.CutPrefix(summary, OperatorQuestionPrefix); ok {
+			out[id] = q
+		}
+	}
+	return out, rows.Err()
+}
+
 // HasActiveIntent reports whether this exploration has any intent still in play
 // (state open OR running). Used to decide whether to kick the FIRST planner round:
 // a seeded task's intent may already have been claimed (open→running) by a worker

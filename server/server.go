@@ -120,6 +120,8 @@ type Server struct {
 	// concurrent messages don't corrupt the shared exp<id>-main transcript.
 	chatMu   sync.Mutex
 	chatBusy map[string]bool
+	// scopeReapKick asks the scope reaper for a sweep (execreap.go).
+	scopeReapKick chan struct{}
 	// chatCancel holds the cancel func for each in-flight conversation run (keyed by
 	// convBusyKey), so a manual stop can abort JUST that session's agent run. Set/
 	// cleared alongside chatBusy under chatMu. Aborting a run does NOT touch the P3
@@ -305,6 +307,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// Vulnerability IM push delivery engine. Sits beside the Scheduler but independent: push latency demands (3s)
 		// differ from the triggers' business cadence, and neither's failures drag the other down — a stuck push must not affect agent triggers.
 		go newNotifier(s).Run(s.ctx)
+		// Stops what a paused, finished or deleted task left running (execreap.go).
+		s.scopeReapKick = make(chan struct{}, 1)
+		go s.runScopeReaper(s.ctx)
+		s.kickScopeReaper()
 		// Inbound chat bridges: an operator drives ARTEX from a chat app. Off until a bridge is enabled,
 		// and only allowlisted chats are served; long polling only, so no inbound port is opened.
 		s.chatBridges = newChatBridgeRunner(m.pg)
@@ -389,6 +395,9 @@ func (s *Server) restoreTaskRuntimes() {
 			s.engine.Run(s.ctx, t)
 		}
 	}
+	// Work an exhausted chain blocked before this start continues when the task
+	// has an LLM again (bound-profile fallback).
+	s.resumeQuotaBlockedTasks()
 }
 
 // Wait blocks until the task goroutines snapshotted now, and the archive
@@ -2046,15 +2055,58 @@ func parseTarget(text string) (scheme, host string, port int, ok bool) {
 		port = portOr(m[2], 80)
 		return schemeForPort(port), host, port, true
 	}
-	if m := reDomain.FindStringSubmatch(text); m != nil {
-		host = strings.ToLower(m[1])
-		if m[2] == "" {
+	if name, p, found := firstDomain(text); found {
+		host = strings.ToLower(name)
+		if p == "" {
 			return "https", host, 443, true
 		}
-		port = portOr(m[2], 443)
+		port = portOr(p, 443)
 		return schemeForPort(port), host, port, true
 	}
 	return "", "", 0, false
+}
+
+// fileSuffixes are endings of file names that are not a top-level domain. A task
+// text that names an attachment ("Bildschirmfoto um 16.15.56.png") has the shape
+// of a domain there, and the file is not the target. Endings that are a top-level
+// domain as well (md, py, sh, zip, mov) are left out: a bare "example.md" stays a
+// host.
+var fileSuffixes = map[string]bool{
+	"png": true, "jpg": true, "jpeg": true, "gif": true, "webp": true, "svg": true, "bmp": true, "ico": true, "tif": true, "tiff": true, "heic": true,
+	"pdf": true, "txt": true, "log": true, "csv": true, "tsv": true, "json": true, "yaml": true, "yml": true, "xml": true, "toml": true, "ini": true, "conf": true, "cfg": true,
+	"doc": true, "docx": true, "xls": true, "xlsx": true, "ppt": true, "pptx": true, "rtf": true, "odt": true,
+	"html": true, "htm": true, "css": true, "js": true, "jsx": true, "ts": true, "tsx": true, "php": true, "go": true, "java": true, "rb": true, "cpp": true, "sql": true,
+	"tar": true, "gz": true, "tgz": true, "bz2": true, "xz": true, "rar": true, "apk": true, "ipa": true, "exe": true, "dll": true, "dmg": true, "pkg": true, "deb": true, "rpm": true, "iso": true, "jar": true, "war": true,
+	"bin": true, "dat": true, "db": true, "sqlite": true, "bak": true, "tmp": true, "pcap": true, "pcapng": true, "har": true,
+	"mp3": true, "mp4": true, "wav": true, "avi": true, "mkv": true, "webm": true,
+	"pem": true, "crt": true, "cer": true, "key": true,
+}
+
+// firstDomain returns the first domain[:port] in text that is not a file name: one
+// that ends in a file suffix, or one that is a component of a path (directly after
+// a single slash or a backslash; "//host" is a host).
+func firstDomain(text string) (host, port string, ok bool) {
+	for _, m := range reDomain.FindAllStringSubmatchIndex(text, -1) {
+		name := text[m[2]:m[3]]
+		if fileSuffixes[strings.ToLower(name[strings.LastIndexByte(name, '.')+1:])] {
+			continue
+		}
+		if start := m[0]; start > 0 {
+			switch text[start-1] {
+			case '\\':
+				continue
+			case '/':
+				if start < 2 || text[start-2] != '/' {
+					continue
+				}
+			}
+		}
+		if m[4] >= 0 {
+			port = text[m[4]:m[5]]
+		}
+		return name, port, true
+	}
+	return "", "", false
 }
 
 func portOr(s string, d int) int {
@@ -4347,6 +4399,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	if req.LLMPoolEnabled != nil || req.LLMPoolBindFallback != nil {
+		// Turning the fallback on gives a task with an exhausted chain an LLM again.
+		s.resumeQuotaBlockedTasks()
 	}
 	writeJSON(w, 200, s.settingsPayload())
 }

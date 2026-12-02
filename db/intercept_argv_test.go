@@ -15,9 +15,12 @@ func TestInterceptRulesArgvConstraintMigration(t *testing.T) {
 		_, err := d.CreateInterceptRule(name, "tool_input", matchType, `["git","push"]`, "allow", "", -1000, true, false, 60, "deny")
 		return err
 	}
-	// The constraint of an existing database, before this change.
+	// The constraint of an existing database, before this change. NOT VALID: the
+	// database of this test already holds the built-in parsed-command rules (v4
+	// seed), which an old database did not; the old constraint still checks every
+	// row written from here on.
 	if _, err := d.Exec(`ALTER TABLE intercept_rules DROP CONSTRAINT IF EXISTS intercept_rules_match_type_check;
-ALTER TABLE intercept_rules ADD CONSTRAINT intercept_rules_match_type_check CHECK (match_type IN ('string', 'regex'))`); err != nil {
+ALTER TABLE intercept_rules ADD CONSTRAINT intercept_rules_match_type_check CHECK (match_type IN ('string', 'regex')) NOT VALID`); err != nil {
 		t.Fatal(err)
 	}
 	if err := insert("argv migration test old", "argv"); err == nil {

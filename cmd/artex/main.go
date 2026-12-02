@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -29,6 +30,11 @@ import (
 // configSnapshot is the single startup log line describing the effective
 // configuration. It carries no credential material: the DSN is passed through
 // config.Redact, and no key or token value is ever included.
+//
+// noise_profile_env is the profile ARTEX_NOISE_PROFILE names. The database is not
+// open yet when this line is written: a stored noise_profile setting wins over
+// it, and the profile in force is the "[egress] noise profile active" line that
+// follows.
 type configSnapshot struct {
 	Version           string   `json:"version"`
 	ConfigFile        string   `json:"config_file"`
@@ -40,7 +46,7 @@ type configSnapshot struct {
 	KeyDir            string   `json:"key_dir"`
 	Addr              string   `json:"addr"`
 	Proxy             string   `json:"proxy"`
-	NoiseProfile      string   `json:"noise_profile"`
+	NoiseProfileEnv   string   `json:"noise_profile_env"`
 	UntrustedBoundary bool     `json:"untrusted_boundary"`
 	TrustedProxies    []string `json:"trusted_proxies"`
 }
@@ -181,7 +187,7 @@ func run() int {
 		KeyDir:            keyDir,
 		Addr:              *addr,
 		Proxy:             *proxy,
-		NoiseProfile:      egress.ProfileFromEnv().Name,
+		NoiseProfileEnv:   egress.ProfileFromEnv().Name,
 		UntrustedBoundary: agent.UntrustedBoundaryEnabled(),
 		TrustedProxies:    trustedAddrs,
 	})
@@ -241,9 +247,17 @@ func run() int {
 		IdleTimeout:       2 * time.Minute,
 	}
 
+	consoleLn, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatalf("serve: %v", err)
+	}
+	// An agent process must not reach the console, whatever its command looks
+	// like: its connections are closed on accept (server/console_guard.go).
+	consoleLn, consoleGuarded := server.GuardConsoleListener(consoleLn, priv)
+
 	go func() {
-		slog.Info("ARTEX backend listening", "version", version, "addr", *addr, "data", *dataDir, "workers", mgr.Workers())
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		slog.Info("ARTEX backend listening", "version", version, "addr", *addr, "data", *dataDir, "workers", mgr.Workers(), "console_guard", consoleGuarded)
+		if err := httpSrv.Serve(consoleLn); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("serve: %v", err)
 		}
 	}()

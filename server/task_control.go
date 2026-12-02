@@ -134,6 +134,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		// compensated and does not lose an otherwise valid conversation turn.
 		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
 		out.Paused, out.Status = true, "paused"
+		s.kickScopeReaper() // a paused task keeps no process running
 		go s.reconcileConcurrency()
 	case "resume":
 		queued, err := s.admitPausedTask(t)

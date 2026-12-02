@@ -361,6 +361,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -497,10 +500,10 @@ func (d *DB) seedDefaultInterceptRules() error {
 			priority: 100,
 		},
 		{
-			name:     "[built-in] Shutdown / reboot",
+			name:     shutdownRuleName,
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `\b(?:shutdown|reboot|halt|poweroff|init\s+[06])\b`,
+			pattern:  shutdownRuleOldPattern, // narrowed to a command by seedDefaultInterceptRulesV4
 			action:   "deny",
 			message:  "Executing shutdown or reboot commands is forbidden",
 			priority: 100,
@@ -644,10 +647,10 @@ func (d *DB) seedDefaultInterceptRulesV2() error {
 		priority int
 	}{
 		{
-			name:     "[built-in] Destructive system commands",
-			pattern:  `(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`,
+			name:     destructiveRuleName,
+			pattern:  destructiveRuleOldPattern, // narrowed by seedDefaultInterceptRulesV4
 			action:   "deny",
-			message:  "Destructive command rejected (rm -rf / / mkfs / dd / fork bomb / shutdown-reboot / overwriting disk devices)",
+			message:  destructiveRuleOldMessage,
 			enabled:  true,
 			priority: 100,
 		},

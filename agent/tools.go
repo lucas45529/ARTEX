@@ -138,6 +138,28 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 	return out
 }
 
+// pausedIntents renders the parked intents for graph_overview. An intent whose
+// newest transcript line is an ask_operator question carries that question and
+// waiting_for=operator_reply; the others were paused by the operator or the
+// orchestrator and wait for a resume.
+func pausedIntents(ts *db.ExplorationStore, ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[string]any {
+	out := compactIntents(ns, parentsOf, yieldsOf)
+	questions, _ := ts.PendingOperatorQuestions()
+	for i, n := range ns {
+		if n.Owner != "" {
+			out[i]["owner"] = n.Owner
+		}
+		if q, ok := questions[n.ID]; ok {
+			out[i]["waiting_for"] = "operator_reply"
+			out[i]["operator_question"] = q
+			out[i]["note"] = "this work ran and then asked the operator a question; it continues only when that question is answered (the orchestration agent answers with answer_task_operator, the operator with a reply in the intent's chat). Do not dispatch the same direction again."
+		} else {
+			out[i]["waiting_for"] = "resume"
+		}
+	}
+	return out
+}
+
 // ToolSet exposes the PG-backed dual graph (asset + exploration) to an LLM agent.
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
@@ -576,11 +598,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	fr, _ := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC — the top N by priority; the real total is in frontier_open
 	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
 	all, _ := t.ts.ListByKind(db.KindIntent, 300)
-	var running, recentDone []*db.Node
+	var running, paused, recentDone []*db.Node
 	for _, n := range all {
 		switch n.State {
 		case "running":
 			running = append(running, n)
+		case "paused":
+			paused = append(paused, n)
 		case "done", "blocked", "exhausted":
 			if hidden(n.ID) {
 				continue // in a cold_digest and still cold — shown via cold_digests (§6.2)
@@ -589,6 +613,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 	}
 	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
+	// A paused intent has run and is parked: it is in neither open_intents nor
+	// running_intents nor the finished count. Without its own list a task whose only
+	// intent waits for an operator reply reads as "nothing was ever dispatched".
+	if len(paused) > 0 {
+		out["paused_intents"] = pausedIntents(t.ts, paused, parentsOf, yieldsOf)
+		out["paused_intents_total"] = len(paused)
+	}
 	// done_intents_total: the total number of finished intents (done/blocked/exhausted),
 	// named in parallel with recent_done_intents — the latter is just its newest windowed
 	// view. Side by side the two keys are self-describing: "you're seeing N of total", so
@@ -2737,7 +2768,7 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 	return t.readExpTool("list_worker_traces",
 		"[Usually not recommended — the system already provides most of the information] List the index of [works (intents) that have run] in this task: intent_id + one-line direction (summary) + state."+
 			"You (worker) can't see the exploration graph; use it to discover which works are worth reviewing — then view their steps with get_worker_trace(intent_id) and fetch details with get_worker_trace(intent_id, step_ids=[...])."+
-			"Only executed ones are listed (running/done/exhausted/blocked/stopped), not the not-yet-run open ones. Note: your task boundary is still the intent you claimed; looking at other works is only for reusing observations/avoiding duplicate work.",
+			"Only executed ones are listed (running/paused/done/exhausted/blocked/stopped), not the not-yet-run open ones. A paused work that waits for an operator reply carries waiting_for=operator_reply. Note: your task boundary is still the intent you claimed; looking at other works is only for reusing observations/avoiding duplicate work.",
 		obj(map[string]any{
 			"q":     str("filter by summary keyword (optional)"),
 			"limit": intp("return cap, default 50, max 100 (optional)"),
@@ -2755,12 +2786,13 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 			}
 			q := strings.ToLower(strings.TrimSpace(a.Q))
 			out := make([]map[string]any, 0, limit)
+			var questions map[int64]string // loaded on the first paused work
 			for _, n := range all {
 				if n.Inherited && n.State == "running" {
 					continue
 				}
 				switch n.State {
-				case "running", "done", "exhausted", "blocked", "stopped": // has run → has a process
+				case "running", "paused", "done", "exhausted", "blocked", "stopped": // has run → has a process
 				default:
 					continue
 				}
@@ -2773,6 +2805,18 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 				item := map[string]any{"intent_id": n.ID, "summary": summary, "state": n.State}
 				if n.Inherited {
 					inheritedMap(item, n.SourceTaskID)
+				}
+				if n.State == "paused" {
+					if questions == nil {
+						questions, _ = t.ts.PendingOperatorQuestions()
+						if questions == nil {
+							questions = map[int64]string{}
+						}
+					}
+					if oq, ok := questions[n.ID]; ok {
+						item["waiting_for"] = "operator_reply"
+						item["operator_question"] = oq
+					}
 				}
 				out = append(out, item)
 				if len(out) >= limit {

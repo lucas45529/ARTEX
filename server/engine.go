@@ -980,6 +980,13 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
 			t.drainTriggers() // discard accumulated done/finding triggers to avoid unbounded growth in long goalless sessions
 			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
+				// An intent that asked the operator a question is parked work, not a
+				// drained frontier: settling now would end the task under the question
+				// (a terminal task takes no worker message). Stay running until the
+				// question is answered or the intent is cancelled.
+				if waiting, werr := t.Store.PendingOperatorQuestions(); werr == nil && len(waiting) > 0 {
+					return
+				}
 				// Frontier drained and no running intents → settle. Use the Guarded variant for
 				// the CAS, to avoid stepping on concurrent pause/delete/timeout-settlement state transitions.
 				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done", ""); err != nil {
@@ -1480,6 +1487,14 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 // task pause/delete/shutdown still stops it). Returns an error if the run could not
 // be started; the intent is left untouched in that case.
 func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64, requestID, message, agentMessage string) error {
+	return e.runDetachedIntentAs(ctx, t, intentID, requestID, "user", message, agentMessage)
+}
+
+// runDetachedIntentAs is runDetachedIntent with the author of the recorded turn.
+// "user" is a turn typed by the operator and the only author that counts as
+// operator provenance (ActivityMatchesProvenance); a turn an agent relays is
+// recorded under that agent's name.
+func (e *Engine) runDetachedIntentAs(ctx context.Context, t *Task, intentID int64, requestID, author, message, agentMessage string) error {
 	if !e.beginTaskOperation(t.ID) {
 		return fmt.Errorf("task is not accepting work")
 	}
@@ -1513,7 +1528,7 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	// Keep the UI copy concise; ExecuteWithMessage writes the server-resolved
 	// reference snapshot into the intent transcript as the LLM input.
 	uid := intentID
-	e.emitActivity(t, db.Activity{NodeID: &uid, Worker: "user", Kind: "user", Summary: message, Detail: message})
+	e.emitActivity(t, db.Activity{NodeID: &uid, Worker: author, Kind: "user", Summary: message, Detail: message})
 	release = false // ownership of the admission passes to the goroutine
 	go func() {
 		defer e.decInflight(t.ID)
@@ -1567,12 +1582,13 @@ func (e *Engine) statefulGuardForTask() *intercept.StatefulTargetGuard {
 
 func (e *Engine) emitPollLoopOperatorHandoff(t *Task, workerName string, intentID int64) {
 	q := "Repeated identical read-only polls detected (target state appears unchanged or waiting for an external reset). Please reset/restart the instance and reply with the new base URL or instructions to continue."
-	text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
+	text := db.OperatorQuestionPrefix + q + " (this intent is pausing; reply here to resume it with your answer)"
 	act := askOperatorActivity(text, nil, targetDerivedHosts(q, goalTargets(t.Goal)))
 	act.NodeID = &intentID
 	act.Worker = workerName
 	act.IsError = false
 	e.emitActivity(t, act)
+	e.relayOperatorQuestion(t, intentID, q)
 	e.emitActivity(t, db.Activity{
 		NodeID:  &intentID,
 		Worker:  workerName,
@@ -1585,12 +1601,13 @@ func (e *Engine) emitPollLoopOperatorHandoff(t *Task, workerName string, intentI
 
 func (e *Engine) emitSweepLoopOperatorHandoff(t *Task, workerName string, intentID int64) {
 	q := "Value sweep loop detected: repeated probes returned identical HTTP responses across different inputs and a gate_constant fact was recorded. Please verify target state or supply new credentials/instructions, or let the planner switch hypothesis class."
-	text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
+	text := db.OperatorQuestionPrefix + q + " (this intent is pausing; reply here to resume it with your answer)"
 	act := askOperatorActivity(text, nil, targetDerivedHosts(q, goalTargets(t.Goal)))
 	act.NodeID = &intentID
 	act.Worker = workerName
 	act.IsError = false
 	e.emitActivity(t, act)
+	e.relayOperatorQuestion(t, intentID, q)
 	e.emitActivity(t, db.Activity{
 		NodeID:  &intentID,
 		Worker:  workerName,

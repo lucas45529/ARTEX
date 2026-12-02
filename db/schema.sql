@@ -1636,3 +1636,8 @@ CREATE INDEX IF NOT EXISTS idx_coverage_ledger_history_task ON coverage_ledger_h
 -- written with the guarded terminal status, cleared when the task moves back to a
 -- non-terminal state (revive), so an earlier run's reason never marks a later one.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS end_reason TEXT NOT NULL DEFAULT '';
+-- The chat conversation whose orchestration agent created the task (spawn_task),
+-- NULL for a task created any other way. An operator question of the task is
+-- shown in that conversation. Deleting the conversation clears the link.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS origin_conversation_id BIGINT REFERENCES conversations(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_origin_conversation ON tasks(origin_conversation_id) WHERE origin_conversation_id IS NOT NULL;

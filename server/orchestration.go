@@ -71,6 +71,8 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolListLLMProfiles(),
 		s.toolSpawnTask(),
 		s.toolPauseTask(),
+		s.toolResumeTask(),
+		s.toolAnswerTaskOperator(),
 		s.toolGetTaskGraph(),
 		s.toolListTaskFindings(),
 		s.toolAddHint(),
@@ -188,23 +190,59 @@ func (s *Server) buildDomainReg() map[string]actool.CoreTool {
 	ts := agent.NewToolSet(nil, "")
 	sg := ts.SetGoalsTool()
 	reg["set_goals"] = wrTool("set_goals", sg.Description(), sg.InputSchema(), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-		return s.delegateToTask(ctx, in, (*agent.ToolSet).SetGoalsTool)
+		return s.delegateToTaskWithHandOff(ctx, in, (*agent.ToolSet).SetGoalsTool)
 	})
 	sc := ts.SetConstraintsTool()
 	reg["set_constraints"] = wrTool("set_constraints", sc.Description(), sc.InputSchema(), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-		return s.delegateToTask(ctx, in, (*agent.ToolSet).SetConstraintsTool)
+		return s.delegateToTaskWithHandOff(ctx, in, (*agent.ToolSet).SetConstraintsTool)
 	})
 	return reg
 }
 
 // --- tools ---
 
+// listTasksDefaultLimit / listTasksMaxLimit bound one list_tasks answer, and
+// listTasksGoalRunes the goal text of one row: an unbounded list of every task
+// with its full goal reached 10 MB on a long-lived instance.
+const (
+	listTasksDefaultLimit = 30
+	listTasksMaxLimit     = 200
+	listTasksGoalRunes    = 300
+)
+
 func (s *Server) toolListTasks() actool.CoreTool {
 	return roTool("list_tasks",
-		"List all tasks (id/description/goal/status/run duration/parent task/LLM profile). The orchestration agent uses it to keep the big picture, see which tasks have been stuck too long, and which LLM each task uses. Run duration: running = created→now, terminal = created→last activity (seconds). llm_profile: the profile name used by the task's planner/worker; (active profile) = follows the global active one.",
-		objSchema(map[string]any{}),
-		func(context.Context, json.RawMessage) (actool.Result, error) {
+		"List tasks, newest first (id/description/goal/status/run duration/parent task/LLM profile). The orchestration agent uses it to keep the big picture, see which tasks have been stuck too long, and which LLM each task uses. "+
+			"At most limit rows are returned (default 30); total is the number of matching tasks, so page with offset or narrow with status/q. goal is cut after 300 characters (goal_truncated=true); get_task_graph has the full goal. "+
+			"status: created | queued | running | paused | done | failed | timeout. A task that is not paused but whose work all waits for an operator reply carries status_detail=waiting_for_operator: it will not continue by itself (see get_task_graph, then answer_task_operator). "+
+			"Run duration: running = created→now, terminal = created→last activity (seconds). llm_profile: the profile name used by the task's planner/worker; (active profile) = follows the global active one.",
+		objSchema(map[string]any{
+			"status": strParam("optional: only tasks with this status (created|queued|running|paused|done|failed|timeout), or waiting_for_operator"),
+			"q":      strParam("optional: only tasks whose id, description or goal contains this text (case-insensitive)"),
+			"limit":  map[string]any{"type": "integer", "description": "optional: rows to return, default 30, max 200"},
+			"offset": map[string]any{"type": "integer", "description": "optional: rows to skip (paging), default 0"},
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Status string `json:"status"`
+				Q      string `json:"q"`
+				Limit  int    `json:"limit"`
+				Offset int    `json:"offset"`
+			}
+			_ = json.Unmarshal(in, &a)
+			if a.Limit <= 0 {
+				a.Limit = listTasksDefaultLimit
+			}
+			if a.Limit > listTasksMaxLimit {
+				a.Limit = listTasksMaxLimit
+			}
+			if a.Offset < 0 {
+				a.Offset = 0
+			}
+			wantStatus := strings.ToLower(strings.TrimSpace(a.Status))
+			q := strings.ToLower(strings.TrimSpace(a.Q))
 			lastAct, _ := s.m.PG().LastActivityAll()
+			paused, _ := s.m.PG().PausedIntentCountsAll()
 			// id -> name to resolve each task's pinned LLM profile.
 			profName := map[int64]string{}
 			if profs, err := s.m.pg.ListProfiles(); err == nil {
@@ -212,9 +250,28 @@ func (s *Server) toolListTasks() actool.CoreTool {
 					profName[p.ID] = p.Name
 				}
 			}
-			out := make([]map[string]any, 0)
+			out := make([]map[string]any, 0, a.Limit)
+			total := 0
 			for _, t := range s.m.List() {
-				status := s.deriveTaskStatus(t)
+				if q != "" && !strings.Contains(strings.ToLower(t.ID+"\n"+t.Description+"\n"+t.Goal), q) {
+					continue
+				}
+				status := s.resolvedTaskStatus(t)
+				// Only a task with a paused intent can wait for the operator; the
+				// per-task question lookup runs for those alone.
+				detail := ""
+				if paused[t.ExpID] > 0 && (status == "running" || status == "created") {
+					if st := s.taskState(t); st["status_detail"] == "waiting_for_operator" {
+						detail = "waiting_for_operator"
+					}
+				}
+				if wantStatus != "" && wantStatus != status && wantStatus != detail {
+					continue
+				}
+				total++
+				if total <= a.Offset || len(out) >= a.Limit {
+					continue
+				}
 				end := lastAct[t.ExpID]
 				if live := s.engine.LastActivity(t.ID); live > end {
 					end = live
@@ -225,7 +282,16 @@ func (s *Server) toolListTasks() actool.CoreTool {
 				} else if end > t.CreatedAt {
 					dur = end - t.CreatedAt
 				}
-				row := map[string]any{"id": t.ID, "description": t.Description, "goal": t.Goal, "status": status, "run_seconds": dur}
+				row := map[string]any{"id": t.ID, "description": t.Description, "status": status, "run_seconds": dur}
+				if goal := []rune(t.Goal); len(goal) > listTasksGoalRunes {
+					row["goal"] = string(goal[:listTasksGoalRunes]) + "…"
+					row["goal_truncated"] = true
+				} else {
+					row["goal"] = t.Goal
+				}
+				if detail != "" {
+					row["status_detail"] = detail
+				}
 				if t.ParentRef != "" {
 					row["parent_ref"] = t.ParentRef
 				}
@@ -239,7 +305,12 @@ func (s *Server) toolListTasks() actool.CoreTool {
 				}
 				out = append(out, row)
 			}
-			return jsonResult(out)
+			res := map[string]any{"tasks": out, "total": total, "returned": len(out), "offset": a.Offset}
+			if a.Offset+len(out) < total {
+				res["more"] = true
+				res["next_offset"] = a.Offset + len(out)
+			}
+			return jsonResult(res)
 		})
 }
 
@@ -247,35 +318,95 @@ func (s *Server) toolListTasks() actool.CoreTool {
 // orchestration agent can pick one for spawn_task's llm_profile. Never leaks keys.
 func (s *Server) toolListLLMProfiles() actool.CoreTool {
 	return roTool("list_llm_profiles",
-		"List the available LLM profiles: id, name, model, format, and whether one is the currently active profile. Use the id for spawn_task's llm_profile_id parameter to give a subtask its own LLM (e.g. a cheap model for recon, a strong model for exploitation). Never includes API keys.",
+		"List the available LLM profiles: id, name, model, format, whether one is the currently active profile, whether it is part of the failover pool, and its current health (ok | degraded | tripped, with the last error of a failing profile). "+
+			"Use the id for spawn_task's llm_profile_id parameter to give a subtask its own LLM (e.g. a cheap model for recon, a strong model for exploitation). "+
+			"Do not pin a profile whose health is tripped: it is failing right now (no credit, rejected key, unreachable). Leaving llm_profile_id empty uses the active profile with automatic failover. Never includes API keys.",
 		objSchema(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			profs, err := s.m.pg.ListProfiles()
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			pool, bindFallback := s.m.LLMPoolEnabled(), s.m.LLMPoolBindFallback()
 			out := make([]map[string]any, 0, len(profs))
 			for _, p := range profs {
-				out = append(out, map[string]any{
+				row := map[string]any{
 					"id": p.ID, "name": p.Name, "model": p.Model, "format": p.Format, "is_active": p.IsDefault,
-				})
+					"in_failover_pool": pool && !p.PoolExclude,
+				}
+				for k, v := range s.llmProfileHealth(p.ID) {
+					row[k] = v
+				}
+				out = append(out, row)
 			}
-			return jsonResult(map[string]any{"profiles": out})
+			return jsonResult(map[string]any{
+				"profiles":               out,
+				"failover_pool_enabled":  pool,
+				"bound_profile_fallback": pool && bindFallback,
+			})
 		})
+}
+
+// llmProfileHealth is the circuit-breaker view of one profile for the tools:
+// health ok | degraded (failing, not tripped) | tripped (skipped until the
+// cool-down ends), plus the last error and the remaining cool-down of a failing
+// profile. Provider error text only, never a key.
+func (s *Server) llmProfileHealth(id int64) map[string]any {
+	out := map[string]any{"health": "ok"}
+	if s == nil || s.llmHealth == nil {
+		return out
+	}
+	st := s.llmHealth.Get(id)
+	switch {
+	case st.Open():
+		out["health"] = "tripped"
+		out["cooldown_seconds"] = int(time.Until(st.OpenUntil).Seconds()) + 1
+	case st.Fails > 0:
+		out["health"] = "degraded"
+	default:
+		return out
+	}
+	if st.LastError != "" {
+		out["last_error"] = firstLine(st.LastError, 300)
+	}
+	if !st.LastAt.IsZero() {
+		out["last_failure_at"] = st.LastAt.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+// pinnedProfileWarning is the note spawn_task adds when the profile a task is
+// pinned to is failing right now. "" for a healthy profile.
+func (s *Server) pinnedProfileWarning(id int64) string {
+	health := s.llmProfileHealth(id)
+	if health["health"] != "tripped" {
+		return ""
+	}
+	reason, _ := health["last_error"].(string)
+	if reason == "" {
+		reason = "no error text recorded"
+	}
+	warning := fmt.Sprintf("warning: LLM profile #%d is failing right now (%s). ", id, reason)
+	if s.chainFallbackAvailable() {
+		return warning + "The task continues on the LLM failover pool instead of this profile."
+	}
+	return warning + "The task waits until this profile answers again or its profile chain is changed; spawn without llm_profile_id to use the active profile."
 }
 
 func (s *Server) toolSpawnTask() actool.CoreTool {
 	return wrTool("spawn_task",
-		"Create a subtask and start its exploration engine; returns task_id. Use it to spin one piece of work (e.g. a challenge/a goal) off into an independent task. parent_ref is optional: set the parent task id of the current orchestration to link parent and child.",
+		"Create a subtask and start its exploration engine; returns task_id. Use it to spin one piece of work (e.g. a challenge/a goal) off into an independent task. parent_ref is optional: set the parent task id of the current orchestration to link parent and child. "+
+			"A task cannot read the files of this chat under their chat path. A file the operator uploaded here (or one you wrote in your working directory) reaches the task when you write its full path in goal/description or list it in attachments: it is copied into the task and the path in the text is replaced by the copy's; the result lists every file handed over and every one refused.",
 		objSchema(map[string]any{
 			"description":            strParam("task description (short title)"),
 			"goal":                   strParam("task goal (what to achieve)"),
 			"parent_ref":             strParam("optional: parent task id (for parent-child linking)"),
 			"source_task_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": fmt.Sprintf("optional: ids of source tasks to inherit read-only (at most %d). The subtask may read the assets/conclusions those tasks already explored as its starting point; unlike parent_ref's plain parent-child pointer, this is content inheritance.", db.MaxTaskSourceCount)},
 			"company_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": fmt.Sprintf("optional: ids of companies to link to this task at creation (at most %d). Populates task_scope from the linked companies and makes the task visible in company-filtered views.", db.MaxTaskCompanyCount)},
-			"llm_profile_id":         map[string]any{"type": "integer", "description": "optional: the LLM profile id this subtask's planner/worker uses (see list_llm_profiles); empty inherits the parent task, then falls back to the global active profile"},
+			"llm_profile_id":         map[string]any{"type": "integer", "description": "optional: the LLM profile id this subtask's planner/worker uses (see list_llm_profiles, and do not pick one whose health is tripped); empty inherits the parent task, then falls back to the global active profile with automatic failover. Leave it empty unless the operator asked for a specific model."},
 			"timeout_seconds":        map[string]any{"type": "integer", "description": "optional: task-level timeout (seconds). When it fires, a graceful wrap-up runs and the task enters the timeout terminal state; empty or 0 = no time limit"},
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "optional: planner heartbeat interval (seconds). When this much time has passed since the last planning round ended/the task started with no trigger in between → run one planning round (deadlock backstop + wakes the planner to supervise in-flight workers). Empty or 0 = default 600 (10min);"},
+			"attachments":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": fmt.Sprintf("optional: files of this chat to hand to the task (at most %d, 512 MiB together): the absolute path from the attachment list of the operator's message, or the upload's file name. Each is copied into the task; the copy's path is appended to the goal unless the goal already names the file.", maxHandOffFiles)},
 			"seed_first_intent":      map[string]any{"type": "boolean", "description": "optional: pass true to issue one seed intent at creation (content = description + goal) so a worker starts immediately without waiting for the first planner round (Auto should pass true when dispatching a user target/objective); default false (the standard plan-then-execute flow)."},
 		}, "description", "goal"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -289,6 +420,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				TimeoutSeconds       int             `json:"timeout_seconds"`
 				PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
 				SeedFirstIntent      bool            `json:"seed_first_intent"`
+				Attachments          []string        `json:"attachments"`
 			}
 			_ = json.Unmarshal(in, &a)
 			if strings.TrimSpace(a.Description) == "" {
@@ -297,6 +429,18 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			if strings.TrimSpace(a.Goal) == "" {
 				return actool.Errorf("goal is required"), nil
 			}
+			// Files of the calling chat for the task. A file listed in attachments
+			// that cannot be handed over fails the call before a task exists; a path
+			// the text merely mentions is reported in the result.
+			handOff := s.newHandOffPlan(ctx)
+			for _, name := range a.Attachments {
+				handOff.attach(name)
+			}
+			if len(handOff.refused) > 0 {
+				return actool.Errorf("no task created, these attachments cannot be handed over:\n- " + strings.Join(handOff.refused, "\n- ")), nil
+			}
+			handOff.scan(a.Description)
+			handOff.scan(a.Goal)
 			if a.TimeoutSeconds < 0 {
 				a.TimeoutSeconds = 0
 			}
@@ -374,11 +518,49 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 					_ = s.m.PG().SetParentRef(id, a.ParentRef)
 				}
 			}
+			// Remember the chat the task was started from, so an operator question of
+			// one of its workers shows up there. The id comes from the run's own
+			// context (set by the server per conversation turn), never from a tool
+			// argument.
+			if convID := intercept.ConvIDFromContext(ctx); convID > 0 {
+				if id, e := strconv.ParseInt(t.ID, 10, 64); e == nil {
+					if err := s.m.PG().SetTaskOriginConversation(id, convID); err != nil {
+						log.Printf("[spawn_task] task %s: origin conversation %d not recorded: %v", t.ID, convID, err)
+					}
+				}
+			}
+			// Hand the chat files over before anything of the task runs, and put the
+			// paths of the copies into the text the task works from.
+			if len(handOff.files) > 0 {
+				s.deliverHandOff(handOff, t)
+				description, goal := handOff.rewrite(a.Description), handOff.rewrite(a.Goal)+handOff.manifest()
+				if description != a.Description || goal != a.Goal {
+					id, _ := strconv.ParseInt(t.ID, 10, 64)
+					if err := s.m.PG().ReplaceTaskText(id, description, goal); err != nil {
+						log.Printf("[spawn_task] task %s: text with the handed-over paths not stored: %v", t.ID, err)
+						handOff.refuse("task text", "the paths in the task's goal were not rewritten ("+err.Error()+"); pass the new paths on with add_task_hint")
+					} else {
+						a.Description, a.Goal = description, goal
+						s.m.mu.Lock()
+						t.Description, t.Goal = description, goal
+						s.m.mu.Unlock()
+					}
+				}
+			}
 			// Shared post-create flow: HTTP task creation (server.go createTask) reuses this same launchTask:
 			// seed + a visibly-in-background goal decomposition (round 0 / LLM steps / per-goal) + engine.Run.
 			// seed_first_intent defaults to false (the standard plan-then-execute flow); simple tasks may enable it to issue one work test directly.
 			s.launchTask(t, a.Description+" "+a.Goal, a.SeedFirstIntent)
-			return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
+			result := fmt.Sprintf("task created: %s", t.ID)
+			if note := handOff.note(t.ID); note != "" {
+				result += "\n" + note
+			}
+			if pin != nil {
+				if warning := s.pinnedProfileWarning(*pin); warning != "" {
+					result += "\n" + warning
+				}
+			}
+			return actool.Text(result), nil
 		})
 }
 
@@ -402,10 +584,33 @@ func (s *Server) toolPauseTask() actool.CoreTool {
 }
 
 func (s *Server) toolGetTaskGraph() actool.CoreTool {
-	return roTool("get_task_graph", "Read the exploration-graph overview of the given task (same as graph_overview: asset counts / frontier / findings / coverage etc.), selecting the task via task_id.",
+	return roTool("get_task_graph", "Read the exploration-graph overview of the given task (same as graph_overview: asset counts / frontier / findings / coverage etc.), selecting the task via task_id. "+
+		"Read task_state first: it carries the task's status, the intent counts, last_error for a failed task and state_hint, one sentence on what the task is waiting for. "+
+		"paused_intents lists work that ran and is parked; an entry with waiting_for=operator_reply carries the worker's operator_question, answer it with answer_task_operator.",
 		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).GraphOverviewTool)
+			res, err := s.delegateToTask(ctx, in, (*agent.ToolSet).GraphOverviewTool)
+			if err != nil || res.IsError {
+				return res, err
+			}
+			var head struct {
+				TaskID string `json:"task_id"`
+			}
+			_ = json.Unmarshal(in, &head)
+			t, ok := s.m.Task(head.TaskID)
+			if !ok {
+				return res, nil
+			}
+			var overview map[string]json.RawMessage
+			if json.Unmarshal([]byte(res.Flatten()), &overview) != nil {
+				return res, nil // not the JSON overview: hand it on unchanged
+			}
+			state, merr := json.Marshal(s.taskState(t))
+			if merr != nil {
+				return res, nil
+			}
+			overview["task_state"] = state
+			return jsonResult(overview)
 		})
 }
 
@@ -418,7 +623,7 @@ func (s *Server) toolListTaskFindings() actool.CoreTool {
 }
 
 func (s *Server) toolAddHint() actool.CoreTool {
-	return wrTool("add_task_hint", "Inject a strategic hint into the given task (that task's planner will read it when generating intents next round).\n"+
+	return wrTool("add_task_hint", "Inject a strategic hint into the given task (that task's planner will read it when generating intents next round). A file of this chat whose full path the hint names is copied into the task and its path in the hint replaced (the result lists it).\n"+
 		"★Batch first: submit several hints at once in the hints array (returns an ids array, same length and order as hints, failed entries id=0); for a single hint, omit hints and pass the top-level text directly.",
 		objSchema(map[string]any{
 			"task_id":      strParam("task id"),
@@ -428,7 +633,7 @@ func (s *Server) toolAddHint() actool.CoreTool {
 			"asset_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "anchored asset ids (optional, 0/1/many; asset ids within that task)"},
 		}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).AddHintTool)
+			return s.delegateToTaskWithHandOff(ctx, in, (*agent.ToolSet).AddHintTool)
 		})
 }
 
@@ -536,20 +741,6 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			}
 			return actool.Text(msg), nil
 		})
-}
-
-// deriveTaskStatus mirrors listTasks' status derivation for the list_tasks tool.
-func (s *Server) deriveTaskStatus(t *Task) string {
-	lifecycle := t.lifecycleSnapshot()
-	switch {
-	case isTerminalStatus(lifecycle.Status):
-		return lifecycle.Status
-	case lifecycle.Paused || s.engine.IsPaused(t.ID):
-		return "paused"
-	case s.engine.ReadyFor(t) && s.engine.Started(t.ID):
-		return "running"
-	}
-	return "created"
 }
 
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they
@@ -693,7 +884,7 @@ WHERE key='add_task_scope' AND system AND description=$2`, seed.Desc, oldTaskSco
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v8_spawn_task_company_ids"
+	const flag = "tool_schema_refresh_v9_task_state_handoff"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -711,7 +902,8 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//     SeedTool is first-insert-only, so schemas already seeded in old DBs would otherwise miss this new param.
 	//   - list_facts: now paginated with new limit/before/q params; the empty schema already seeded in old DBs would otherwise
 	//     show "no parameters" on the tools page, and the model would never see those param descriptions.
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true}
+	//   - list_worker_traces: now lists paused works and names the ones waiting for an operator reply.
+	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "list_worker_traces": true}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
 			continue

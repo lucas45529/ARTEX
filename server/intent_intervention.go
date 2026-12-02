@@ -35,6 +35,27 @@ func validWorkerMessageRequestID(id string) bool {
 // way the main-agent chat handler starts its run directly. In-memory only: a process
 // restart re-runs the intent from its transcript without the message, which is
 // acceptable for this rare interrupt-then-continue action.
+// workerMessageRefusal says why a task cannot take a message for one of its
+// paused workers right now, "" when it can. Shared by the HTTP message flow and
+// the answer_task_operator tool.
+func (s *Server) workerMessageRefusal(t *Task) string {
+	if s.engine.IsDeleting(t.ID) {
+		return "Task is being deleted; cannot send a message to the Worker"
+	}
+	lifecycle := t.lifecycleSnapshot()
+	switch {
+	case lifecycle.Paused || s.engine.IsPaused(t.ID):
+		return "Task is paused; resume the task before sending a message to the Worker"
+	case lifecycle.Queued:
+		return "A queued task cannot receive Worker messages"
+	case isTerminalStatus(lifecycle.Status):
+		return "A terminal task cannot receive Worker messages"
+	case s.engine.isSettling(t.ID):
+		return "Task is settling; cannot send a message to the Worker"
+	}
+	return ""
+}
+
 func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -78,23 +99,8 @@ func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 	// Reject non-runnable task lifecycles up front so the caller gets a clear reason
 	// instead of a silent no-op. The intent itself must be paused: the UI flow is
 	// interrupt (pause) first, then send.
-	if s.engine.IsDeleting(t.ID) {
-		writeErr(w, http.StatusConflict, "Task is being deleted; cannot send a message to the Worker")
-		return
-	}
-	lifecycle := t.lifecycleSnapshot()
-	switch {
-	case lifecycle.Paused || s.engine.IsPaused(t.ID):
-		writeErr(w, http.StatusConflict, "Task is paused; resume the task before sending a message to the Worker")
-		return
-	case lifecycle.Queued:
-		writeErr(w, http.StatusConflict, "A queued task cannot receive Worker messages")
-		return
-	case isTerminalStatus(lifecycle.Status):
-		writeErr(w, http.StatusConflict, "A terminal task cannot receive Worker messages")
-		return
-	case s.engine.isSettling(t.ID):
-		writeErr(w, http.StatusConflict, "Task is settling; cannot send a message to the Worker")
+	if reason := s.workerMessageRefusal(t); reason != "" {
+		writeErr(w, http.StatusConflict, reason)
 		return
 	}
 

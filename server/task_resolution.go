@@ -66,10 +66,12 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 		}
 	}
 	state := t.llmStateSnapshot()
-	if len(state.ProfileIDs) > 0 {
-		if state.ActiveID == nil {
-			return taskLLMResolution{Source: "task_chain", Reason: "task LLM profile chain quota exhausted"}, nil
-		}
+	if len(state.ProfileIDs) > 0 && state.ActiveID == nil && !s.chainFallbackAvailable() {
+		return taskLLMResolution{Source: "task_chain", Reason: "task LLM profile chain quota exhausted"}, nil
+	}
+	// An exhausted chain with bound-profile fallback on resolves like a task
+	// without a chain: on the global profile (the failover pool).
+	if len(state.ProfileIDs) > 0 && state.ActiveID != nil {
 		p, err := s.m.pg.ProfileByID(*state.ActiveID)
 		if err != nil {
 			return taskLLMResolution{}, fmt.Errorf("load task LLM profile: %w", err)

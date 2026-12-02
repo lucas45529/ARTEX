@@ -31,6 +31,27 @@ func TestConfigSnapshotSerializesRedactedDSN(t *testing.T) {
 	}
 }
 
+// The snapshot is written before the database is open, so the noise profile it
+// can name is the environment's, not the one in force (a stored setting wins).
+// The key says so: under "noise_profile" the line read "off" while the stored
+// profile was in force.
+func TestConfigSnapshotNamesTheNoiseProfileSource(t *testing.T) {
+	b, err := json.Marshal(configSnapshot{NoiseProfileEnv: "quiet", TrustedProxies: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys map[string]any
+	if err := json.Unmarshal(b, &keys); err != nil {
+		t.Fatal(err)
+	}
+	if keys["noise_profile_env"] != "quiet" {
+		t.Fatalf("snapshot does not carry noise_profile_env: %s", b)
+	}
+	if _, ok := keys["noise_profile"]; ok {
+		t.Fatalf("snapshot presents the environment's profile as the one in force: %s", b)
+	}
+}
+
 // The shutdown cause must survive the parent context being cancelled first;
 // losing it would drop the diagnostic on every graceful stop.
 func TestShutdownContextPreservesNamedCause(t *testing.T) {

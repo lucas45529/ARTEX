@@ -69,7 +69,7 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
-			text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
+			text := db.OperatorQuestionPrefix + q + " (this intent is pausing; reply here to resume it with your answer)"
 			if s.browser != nil {
 				// The question releases the CAPTCHA block of this run's browser tools, and
 				// a run that was driving the shared browser points the operator at it.
@@ -83,6 +83,7 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 			node := ri.IntentID
 			act.NodeID = &node
 			s.engine.emitActivity(t, act)
+			s.engine.relayOperatorQuestion(t, ri.IntentID, q)
 			// The control call runs on a detached context: pausing may cancel the
 			// run's context, and the pause bookkeeping itself must complete.
 			if _, err := s.applyIntentControl(context.Background(), t, ri.IntentID, "pause_handoff", firstLine(q, 120), ""); err != nil {

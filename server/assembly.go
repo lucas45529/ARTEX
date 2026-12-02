@@ -97,15 +97,11 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				}
 				// The browser MCP drives the shared browser the operator can watch and
 				// take over, instead of a private headless one (sharedbrowser.go).
-				dial, shared := m, false
-				if browser != nil && isSharedBrowserMCP(m) {
-					var revoke func()
-					dial, shared, revoke = prepareSharedBrowserMCP(ctx, browser, m, browserRunInfo, browserHolder)
-					if revoke != nil {
-						browserRevokes = append(browserRevokes, revoke)
-					}
-					usedSharedBrowser = usedSharedBrowser || shared
+				dial, shared, revoke := browserMCPForRun(ctx, browser, m, browserRunInfo, browserHolder)
+				if revoke != nil {
+					browserRevokes = append(browserRevokes, revoke)
 				}
+				usedSharedBrowser = usedSharedBrowser || shared
 				cl, err := connectMCP(ctx, dial, priv)
 				if err != nil {
 					log.Printf("[mcp] %s connect failed: %v", m.Name, err)

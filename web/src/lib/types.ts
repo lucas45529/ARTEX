@@ -690,7 +690,7 @@ export interface LLMAuditProfile {
 }
 
 export interface LLMTransition {
-  mode: "automatic" | "manual" | "exhausted";
+  mode: "automatic" | "manual" | "exhausted" | "pool_fallback";
   reason: string;
   previous?: LLMAuditProfile;
   next?: LLMAuditProfile;

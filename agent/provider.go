@@ -69,8 +69,9 @@ type Config struct {
 	// losing live progress / live token counts during the run. Mapped to
 	// agentcore.Options.NonStreaming = !Stream.
 	Stream bool
-	// MaxTokens is the per-reply output cap (tokens). 0 = don't send the field and let
-	// the server default decide (historical behavior). Unlike ContextWindowK, which is
+	// MaxTokens is the per-reply output cap (tokens). 0 = set no cap here: OpenAI-format
+	// requests then omit the field and the server default decides; Anthropic-format
+	// requests must carry one, so the SDK sends its default of 8192. Unlike ContextWindowK, which is
 	// the model's total capacity used only locally to size compaction thresholds and
 	// never sent in a request, this value is sent with every request. Mapped to
 	// agentcore.Options.MaxTokens.
