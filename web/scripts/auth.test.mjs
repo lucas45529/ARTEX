@@ -16,6 +16,7 @@ const apiOutput = compile("../src/lib/api.ts");
 // every write to document.cookie is recorded, and the tests assert there is none.
 function browser({ protocol = "http:", fetch } = {}) {
   const storage = new Map();
+  const sessionMap = new Map();
   const cookieWrites = [];
   const fetches = [];
   const window = { location: { protocol, href: "" } };
@@ -32,14 +33,19 @@ function browser({ protocol = "http:", fetch } = {}) {
     setItem: (k, v) => storage.set(k, v),
     removeItem: (k) => storage.delete(k),
   };
+  const sessionStorage = {
+    getItem: (k) => sessionMap.get(k) ?? null,
+    setItem: (k, v) => sessionMap.set(k, v),
+    removeItem: (k) => sessionMap.delete(k),
+  };
   const fetchStub = async (url, init) => {
     fetches.push({ url, init, hrefAtCall: window.location.href });
     return fetch ? fetch(url, init) : { ok: true, status: 200, json: async () => ({}) };
   };
-  return { storage, cookieWrites, fetches, window, document, localStorage, fetch: fetchStub };
+  return { storage, sessionMap, cookieWrites, fetches, window, document, localStorage, sessionStorage, fetch: fetchStub };
 }
 
-function loadAuth(b, { env = {} } = {}) {
+function loadAuth(b, { env = {}, withSessionStorage = true } = {}) {
   const exports = {};
   vm.runInNewContext(authOutput, {
     exports,
@@ -47,6 +53,7 @@ function loadAuth(b, { env = {} } = {}) {
     document: b.document,
     window: b.window,
     localStorage: b.localStorage,
+    ...(withSessionStorage ? { sessionStorage: b.sessionStorage } : {}),
     fetch: b.fetch,
     AbortSignal,
   });
@@ -61,6 +68,7 @@ function loadApi(b, { onSSE } = {}) {
     document: b.document,
     window: b.window,
     localStorage: b.localStorage,
+    sessionStorage: b.sessionStorage,
     fetch: b.fetch,
     AbortSignal,
     URLSearchParams,
@@ -361,4 +369,82 @@ test("an unauthorized event stream ends the session through the server", async (
   assert.deepEqual(b.cookieWrites, []);
   assert.equal(logouts(b).length, 1);
   assert.equal(b.window.location.href, "/login");
+});
+
+test("clearToken sets artex_logged_out and non-explicit setToken preserves it", async () => {
+  const b = browser();
+  const auth = loadAuth(b);
+  auth.setToken("synthetic-session");
+  await auth.clearToken();
+  assert.equal(b.sessionMap.get("artex_logged_out"), "1");
+
+  // Non-explicit setToken (e.g. WKWebView auto-script) must not clear artex_logged_out.
+  auth.setToken("auto-injected");
+  assert.equal(b.sessionMap.get("artex_logged_out"), "1");
+
+  // Explicit interactive login clears artex_logged_out.
+  auth.setToken("interactive-session", { explicit: true });
+  assert.equal(b.sessionMap.has("artex_logged_out"), false);
+
+  // Also safe when sessionStorage is absent.
+  const authNoSessionStorage = loadAuth(browser(), { withSessionStorage: false });
+  authNoSessionStorage.setToken("x", { explicit: true });
+  await authNoSessionStorage.clearToken();
+});
+
+test("getAuthStatus returns private_mode and session_id or null on failure", async () => {
+  const okBrowser = browser({
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ initialized: true, private_mode: true, session_id: "sess-xyz" }),
+    }),
+  });
+  const okAuth = loadAuth(okBrowser);
+  okAuth.setToken("tok");
+  assert.deepEqual(await okAuth.getAuthStatus(), {
+    initialized: true,
+    private_mode: true,
+    session_id: "sess-xyz",
+  });
+  assert.equal(okBrowser.fetches[0].url, "/api/auth/status");
+  assert.equal(okBrowser.fetches[0].init.headers.Authorization, "Bearer tok");
+
+  const errBrowser = browser({ fetch: async () => ({ ok: false, status: 503 }) });
+  assert.equal(await loadAuth(errBrowser).getAuthStatus(), null);
+  assert.equal(await loadAuth(browser({ fetch: networkDown })).getAuthStatus(), null);
+});
+
+test("401 invokes onUnauthorized synchronously before logout finishes and throws ApiError(401)", async () => {
+  let wipedBeforeLogout = false;
+  const b = browser({
+    fetch: async (url) => {
+      if (url === "/api/auth/logout") {
+        assert.equal(wipedBeforeLogout, true);
+        return { ok: true, status: 200 };
+      }
+      return { ok: false, status: 401, json: async () => ({}) };
+    },
+  });
+  const { http, onUnauthorized } = loadApi(b);
+  onUnauthorized(() => {
+    wipedBeforeLogout = true;
+  });
+  b.storage.set("artex_token", "synthetic-session");
+  await assert.rejects(http("/conversations"), (err) => err.status === 401 && /Unauthorized/.test(err.message));
+  assert.equal(wipedBeforeLogout, true);
+  assert.equal(b.sessionMap.get("artex_logged_out"), "1");
+});
+
+test("deleteChatUpload sends DELETE /api/chat/upload with scope, id, and name", async () => {
+  const b = browser({
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ deleted: true }) }),
+  });
+  const { api } = loadApi(b);
+  b.storage.set("artex_token", "synthetic-session");
+  await api.deleteChatUpload("session", "conv-42", "notes 1.txt");
+  assert.equal(b.fetches.length, 1);
+  assert.equal(b.fetches[0].url, "/api/chat/upload?scope=session&id=conv-42&name=notes+1.txt");
+  assert.equal(b.fetches[0].init.method, "DELETE");
+  assert.equal(b.fetches[0].init.headers.Authorization, "Bearer synthetic-session");
 });

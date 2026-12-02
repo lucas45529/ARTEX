@@ -50,7 +50,7 @@ export default function SetupPage() {
     setError("");
     try {
       const { token } = await api.initPassword(password, setupToken.trim());
-      auth.setToken(token);
+      auth.setToken(token, { explicit: true });
       router.replace("/function/tasks");
     } catch (err) {
       setError(err instanceof Error ? err.message : t("Initialization failed"));

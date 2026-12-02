@@ -3,6 +3,8 @@
 import type { ReactNode } from "react";
 import * as React from "react";
 
+import { ShieldCheck } from "lucide-react";
+
 import { AppSidebar } from "@/app/(main)/_components/sidebar/app-sidebar";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { auth } from "@/lib/auth";
@@ -14,6 +16,8 @@ import {
   type SidebarVariant,
 } from "@/lib/preferences/layout";
 import { PREFERENCE_DEFAULTS } from "@/lib/preferences/preferences-config";
+import { formatPrivateSessionBanner, type PrivateSessionState, parseAuthStatus } from "@/lib/private-session";
+import { PrivateSessionContext, PrivateSessionUpdateContext } from "@/lib/private-session-context";
 import { cn } from "@/lib/utils";
 
 import { MainContent } from "./_components/main-content";
@@ -33,6 +37,10 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
   // disables. No token → bounce to /login; render nothing until confirmed so no
   // protected UI (or its API calls) flashes for a logged-out visitor.
   const [authed, setAuthed] = React.useState(false);
+  const [privateSession, setPrivateSession] = React.useState<PrivateSessionState>({
+    privateMode: false,
+    sessionId: null,
+  });
   const synced = React.useRef(false);
   React.useEffect(() => {
     if (auth.getToken()) {
@@ -43,7 +51,14 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
       if (!synced.current) {
         synced.current = true;
         void auth.resumeSession().then((result) => {
-          if (result === "rejected") window.location.href = "/login";
+          if (result === "rejected") {
+            window.location.href = "/login";
+            return;
+          }
+          void auth.getAuthStatus().then((status) => {
+            if (!status) return;
+            setPrivateSession(parseAuthStatus(status));
+          });
         });
       }
     } else {
@@ -72,27 +87,41 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
   if (!authed) return null;
 
   return (
-    <SidebarProvider
-      defaultOpen={defaultOpen}
-      style={
-        {
-          "--sidebar-width": "calc(var(--spacing) * 68)",
-        } as React.CSSProperties
-      }
-    >
-      <AppSidebar variant={variant} collapsible={collapsible} />
-      <SidebarInset
-        className={cn(
-          "[html[data-content-layout=centered]_&>*]:mx-auto",
-          "[html[data-content-layout=centered]_&>*]:w-full",
-          "[html[data-content-layout=centered]_&>*]:max-w-screen-2xl",
-          "peer-data-[variant=inset]:border",
-          "[--dashboard-header-height:--spacing(12)]",
-          "min-w-0 overflow-x-hidden",
-        )}
-      >
-        <MainContent>{children}</MainContent>
-      </SidebarInset>
-    </SidebarProvider>
+    <PrivateSessionContext.Provider value={privateSession}>
+      <PrivateSessionUpdateContext.Provider value={setPrivateSession}>
+        <SidebarProvider
+          defaultOpen={defaultOpen}
+          style={
+            {
+              "--sidebar-width": "calc(var(--spacing) * 68)",
+            } as React.CSSProperties
+          }
+        >
+          <AppSidebar variant={variant} collapsible={collapsible} />
+          <SidebarInset
+            className={cn(
+              "[html[data-content-layout=centered]_&>*]:mx-auto",
+              "[html[data-content-layout=centered]_&>*]:w-full",
+              "[html[data-content-layout=centered]_&>*]:max-w-screen-2xl",
+              "peer-data-[variant=inset]:border",
+              "[--dashboard-header-height:--spacing(12)]",
+              "min-w-0 overflow-x-hidden",
+            )}
+          >
+            {privateSession.privateMode && (
+              <div
+                role="status"
+                data-testid="private-mode-banner"
+                className="flex shrink-0 items-center justify-center gap-2 border-b border-amber-500/40 bg-amber-500/15 px-4 py-1.5 font-semibold text-amber-800 text-xs tracking-wide dark:text-amber-300"
+              >
+                <ShieldCheck className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>{formatPrivateSessionBanner(privateSession.sessionId)}</span>
+              </div>
+            )}
+            <MainContent>{children}</MainContent>
+          </SidebarInset>
+        </SidebarProvider>
+      </PrivateSessionUpdateContext.Provider>
+    </PrivateSessionContext.Provider>
   );
 }
