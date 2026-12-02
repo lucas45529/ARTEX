@@ -3,8 +3,6 @@ package server
 import (
 	"net/http"
 	"net/netip"
-	"os"
-	"strconv"
 	"strings"
 )
 
@@ -45,12 +43,7 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 }
 
 func (s *Server) isPrivateHeaders() bool {
-	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_EPHEMERAL_JWT")
-}
-
-func envBool(name string) bool {
-	v, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(name)))
-	return err == nil && v
+	return s != nil && s.privateMode || envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_EPHEMERAL_JWT")
 }
 
 func isAPIRoute(path string) bool {
