@@ -25,6 +25,10 @@ import (
 // certificate: a directory of the server that the executor can read and not write.
 const browserCapturePinFile = "browser-capture-pin.json"
 
+// browserMCPConfigEnv is the environment variable through which Playwright MCP
+// takes a config file when no --config argument names one.
+const browserMCPConfigEnv = "PLAYWRIGHT_MCP_CONFIG"
+
 // browserCapturePinConfig is the Playwright MCP config that makes Chromium accept
 // certificates made with the key behind spki, and only those.
 func browserCapturePinConfig(spki string) ([]byte, error) {
@@ -64,7 +68,8 @@ func pinCaptureCA(m *db.MCPServer) *db.MCPServer {
 		return m
 	}
 	args := jsonStrSlice(m.Args)
-	proxy, caCertPath := browserMCPProxy(args, jsonStrMap(m.Env))
+	env := jsonStrMap(m.Env)
+	proxy, caCertPath := browserMCPProxy(args, env)
 	if proxy == "" || caCertPath == "" {
 		return m
 	}
@@ -73,6 +78,13 @@ func pinCaptureCA(m *db.MCPServer) *db.MCPServer {
 			logExecOnce("[browser] the browser MCP has a --config of its own: the capture CA pin is not added, and HTTPS pages fail in the private browser while capture is on unless that config carries it")
 			return m
 		}
+	}
+	// Playwright MCP reads one config file, and a --config argument replaces the
+	// one named in the environment. Adding the pin would silently drop whatever
+	// the operator's file sets (start switches that lock the browser down).
+	if strings.TrimSpace(env[browserMCPConfigEnv]) != "" {
+		logExecOnce("[browser] the browser MCP has a config file of its own (%s): the capture CA pin is not added, and HTTPS pages fail in the private browser while capture is on unless that config carries it", browserMCPConfigEnv)
+		return m
 	}
 	spki, err := certSPKIHash(caCertPath)
 	if err != nil {

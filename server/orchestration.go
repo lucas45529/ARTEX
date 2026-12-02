@@ -780,6 +780,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedWorkerReadToolsUnbind()  // list_facts/list_companies/list_worker_traces unbound from worker's defaults (one-time)
 	s.seedWorkerReadbackRebind()   // repairs an old migration's wrong removal: re-binds search_all_worker_traces/get_worker_trace/node_detail back onto worker (one-time)
 	s.seedTaskCredentialBindings() // save/list_task_credential onto worker + pentest (one-time, #3)
+	// answer_task_operator/resume_task onto the agents that hold spawn_task/pause_task (one-time)
+	s.seedTaskCounterpartBindings()
 	s.healListTaskCredentialsSchema()
 	s.seedAutoReportFindingBinding()
 	s.unbindGoalMetDefault()
@@ -1292,6 +1294,44 @@ func (s *Server) seedTaskCredentialBindings() {
 		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"save_task_credential", "list_task_credentials"}); err != nil {
 			log.Printf("[%s] task-credential default binding failed: %v", agentKey, err)
 			return // flag not set; retried on next startup
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// taskCounterpartTools pairs a task tool with the tool that completes it: the
+// agent that creates a task is the one its operator question is relayed to, and
+// the agent that pauses a task is the one that continues it.
+var taskCounterpartTools = [][2]string{
+	{"spawn_task", "answer_task_operator"},
+	{"pause_task", "resume_task"},
+}
+
+// seedTaskCounterpartBindings gives answer_task_operator and resume_task ONCE to
+// every agent already bound to the tool they complete. Their seed binds them to
+// the built-in Auto agent only, so an agent the operator built to run tasks
+// (bound to spawn_task or pause_task in the UI) would read a relayed question
+// and have no tool to answer it. An operator who unbinds one afterwards is not
+// overridden.
+func (s *Server) seedTaskCounterpartBindings() {
+	const flag = "task_counterpart_bindings_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	for _, pair := range taskCounterpartTools {
+		held, err := s.m.pg.GetTool(pair[0])
+		if err != nil {
+			log.Printf("[tools] reading the binding of %s failed: %v", pair[0], err)
+			return // flag not set; retried on next startup
+		}
+		if held == nil {
+			continue
+		}
+		for _, agentKey := range held.Agents {
+			if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{pair[1]}); err != nil {
+				log.Printf("[tools] binding %s to %s failed: %v", pair[1], agentKey, err)
+				return // flag not set; retried on next startup
+			}
 		}
 	}
 	_ = s.m.pg.SetSetting(flag, "true")

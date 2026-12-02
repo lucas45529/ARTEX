@@ -249,6 +249,7 @@ func TestPinCaptureCA(t *testing.T) {
 		{"a CA without a proxy", browserRow([]string{"--headless"}, map[string]string{"NODE_EXTRA_CA_CERTS": ca}), dir},
 		{"the operator's own --config", browserRow(append(append([]string{}, captureArgs...), "--config", "/etc/pw.json"), map[string]string{"NODE_EXTRA_CA_CERTS": ca}), dir},
 		{"the operator's own --config=", browserRow(append(append([]string{}, captureArgs...), "--config=/etc/pw.json"), map[string]string{"NODE_EXTRA_CA_CERTS": ca}), dir},
+		{"the operator's config file in the environment", browserRow(captureArgs, map[string]string{"NODE_EXTRA_CA_CERTS": ca, "PLAYWRIGHT_MCP_CONFIG": "/etc/pw-lock.json"}), dir},
 		{"another MCP server", other, dir},
 		{"another transport", httpRow, dir},
 		{"another command", notPlaywright, dir},
@@ -274,6 +275,16 @@ func TestPinCaptureCA(t *testing.T) {
 			}
 		})
 	}
+	// Only a named file counts: a blank variable names none, and the pin is added.
+	t.Run("a blank config variable is no config file", func(t *testing.T) {
+		blankDir := t.TempDir()
+		blankCA := writeCaptureCA(t, blankDir)
+		row := browserRow(captureArgs, map[string]string{"NODE_EXTRA_CA_CERTS": blankCA, "PLAYWRIGHT_MCP_CONFIG": "  "})
+		want := append(append([]string{}, captureArgs...), "--config", filepath.Join(blankDir, browserCapturePinFile))
+		if got := jsonStrSlice(pinCaptureCA(row).Args); !reflect.DeepEqual(got, want) {
+			t.Fatalf("args %q, want %q", got, want)
+		}
+	})
 	if pinCaptureCA(nil) != nil {
 		t.Fatal("a nil row must stay nil")
 	}
