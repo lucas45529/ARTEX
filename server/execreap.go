@@ -98,8 +98,10 @@ func (s *Server) taskScopeActive(t *Task) bool {
 // scopeActivityNow reads the activity of every scope. It must be read after the
 // process list: a process that was listed while its scope had nothing in flight
 // belongs to no run, whatever starts afterwards.
-func (s *Server) scopeActivityNow() scopeActivity {
-	execGID := s.execPriv.GID
+func (s *Server) scopeActivityNow() scopeActivity { return s.scopeActivityAt(s.execPriv.GID) }
+
+// scopeActivityAt is scopeActivityNow for the executor group execGID.
+func (s *Server) scopeActivityAt(execGID uint32) scopeActivity {
 	a := scopeActivity{activeTask: map[uint32]bool{}, knownTask: map[uint32]bool{}, activeSession: map[uint32]bool{}}
 	for _, t := range s.m.List() {
 		gid, err := scopeGIDFor("tasks", t.ID, execGID)

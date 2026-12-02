@@ -71,7 +71,6 @@ func TestScopeActivityIdle(t *testing.T) {
 // still have processes.
 func TestScopeActivityNow(t *testing.T) {
 	f := newRelayFixture(t)
-	f.s.execPriv.GID = DefaultExecGID
 	gidOf := func(kind, name string) uint32 {
 		t.Helper()
 		gid, err := scopeGIDFor(kind, name, DefaultExecGID)
@@ -80,7 +79,7 @@ func TestScopeActivityNow(t *testing.T) {
 		}
 		return gid
 	}
-	idle := func(gid uint32) bool { return f.s.scopeActivityNow().idle(gid, DefaultExecGID) }
+	idle := func(gid uint32) bool { return f.s.scopeActivityAt(DefaultExecGID).idle(gid, DefaultExecGID) }
 
 	task := f.newTask(t, f.conv.ID)
 	gid := gidOf("tasks", task.ID)

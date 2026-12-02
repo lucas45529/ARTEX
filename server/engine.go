@@ -156,8 +156,9 @@ type Engine struct {
 	// resolve returns a task's dedicated planner/worker (wired by the server as the
 	// authoritative task-router). nil,nil means this task is deliberately unavailable
 	// (for example an exhausted failover chain) — there is no global-pair fallback.
-	resolve              func(t *Task) (*agent.Planner, *agent.Worker)
-	resolveAuthoritative bool
+	// Swapped as one value: a task loop that is already running (a task reloaded at
+	// startup) reads it while the server, or a test, installs another one.
+	resolver atomic.Pointer[agentResolver]
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness func() bool
@@ -798,28 +799,32 @@ func (e *Engine) appendActivity(t *Task, r db.Activity) (int64, error) {
 // Ready() / the llm_configured indicator). Called once at startup.
 func (e *Engine) SetReadiness(fn func() bool) { e.readiness = fn }
 
+// agentResolver is the per-task planner/worker resolver and whether its nil
+// result is final (authoritative) or falls through.
+type agentResolver struct {
+	fn            func(t *Task) (*agent.Planner, *agent.Worker)
+	authoritative bool
+}
+
 // SetAgentResolver installs a per-task planner/worker resolver (wired by the server).
-// Called once at startup before any task loop runs, so no lock is needed on reads.
 func (e *Engine) SetAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) {
-	e.resolve = fn
-	e.resolveAuthoritative = false
+	e.resolver.Store(&agentResolver{fn: fn})
 }
 
 // SetAuthoritativeAgentResolver installs a resolver whose nil result must not
 // fall through to the global provider. Task-level failover chains use this so a
 // fully exhausted chain cannot silently bypass its configured boundary.
 func (e *Engine) SetAuthoritativeAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) {
-	e.resolve = fn
-	e.resolveAuthoritative = true
+	e.resolver.Store(&agentResolver{fn: fn, authoritative: true})
 }
 
 // snapshotFor returns the planner/worker a task should run on, from the task-router
 // resolver. nil,nil means the task is deliberately unavailable (e.g. an exhausted
 // failover chain); there is no global-pair fallback.
 func (e *Engine) snapshotFor(t *Task) (*agent.Planner, *agent.Worker) {
-	if e.resolve != nil {
-		p, w := e.resolve(t)
-		if (p != nil && w != nil) || e.resolveAuthoritative {
+	if r := e.resolver.Load(); r != nil && r.fn != nil {
+		p, w := r.fn(t)
+		if (p != nil && w != nil) || r.authoritative {
 			return p, w
 		}
 	}

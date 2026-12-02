@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -110,7 +111,15 @@ type guardFixture struct {
 	ln    net.Listener
 	owner socketOwnerFunc
 	local bool
+	mu    sync.Mutex // the lookup runs in the accepting goroutine
 	asked []netip.AddrPort
+}
+
+// lookups returns the address pairs the guard asked the socket table for.
+func (f *guardFixture) lookups() []netip.AddrPort {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]netip.AddrPort(nil), f.asked...)
 }
 
 func newGuardFixture(t *testing.T) *guardFixture {
@@ -122,7 +131,9 @@ func newGuardFixture(t *testing.T) *guardFixture {
 	f := &guardFixture{local: true}
 	f.ln = &consoleGuardListener{Listener: inner, uid: DefaultExecUID,
 		owner: func(c, s netip.AddrPort) (uint32, bool, error) {
+			f.mu.Lock()
 			f.asked = append(f.asked, c, s)
+			f.mu.Unlock()
 			return f.owner(c, s)
 		},
 		isLocal: func(netip.Addr) bool { return f.local }}
@@ -205,8 +216,8 @@ func TestConsoleGuardListener(t *testing.T) {
 				t.Fatalf("served = %v, want %v", got, c.served)
 			}
 			// The lookup names the client end first and the server end second.
-			if len(f.asked) != 2 || f.asked[1].Port() != uint16(f.ln.Addr().(*net.TCPAddr).Port) || f.asked[0].Port() == f.asked[1].Port() {
-				t.Fatalf("lookup asked for %v, want client then server %s", f.asked, f.ln.Addr())
+			if asked := f.lookups(); len(asked) != 2 || asked[1].Port() != uint16(f.ln.Addr().(*net.TCPAddr).Port) || asked[0].Port() == asked[1].Port() {
+				t.Fatalf("lookup asked for %v, want client then server %s", asked, f.ln.Addr())
 			}
 		})
 	}
