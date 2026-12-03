@@ -323,11 +323,11 @@ func browserChromiumProxy(raw string) (proxyFlag, proxyHost string) {
 }
 
 func browserHostResolverRules(proxyHost string) string {
-	exclude := []string{"127.0.0.1", "localhost"}
+	rules := []string{"MAP * ~NOTFOUND", "EXCLUDE 127.0.0.1", "EXCLUDE localhost"}
 	if h := strings.TrimSpace(proxyHost); h != "" && h != "127.0.0.1" && !strings.EqualFold(h, "localhost") {
-		exclude = append(exclude, h)
+		rules = append(rules, "EXCLUDE "+h)
 	}
-	return "MAP * ~NOTFOUND , EXCLUDE " + strings.Join(exclude, ",")
+	return strings.Join(rules, " , ")
 }
 
 func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string) []string {

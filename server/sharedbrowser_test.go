@@ -236,7 +236,7 @@ func TestSharedBrowserArgsHardening(t *testing.T) {
 		"--disable-component-update",
 		"--disable-sync",
 		"--disable-default-apps",
-		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1,localhost",
+		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
 	} {
 		found := false
 		for _, a := range args {
@@ -260,7 +260,7 @@ func TestSharedBrowserArgsHardening(t *testing.T) {
 		if a == "--proxy-server=socks5://tor:9050" {
 			hasTorProxy = true
 		}
-		if a == "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1,localhost,tor" {
+		if a == "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE tor" {
 			hasTorResolver = true
 		}
 	}
