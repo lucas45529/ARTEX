@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -45,8 +46,9 @@ type Planner struct {
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
 	// lessonsBlock is the raw RSI evidence block. Empty = off. Plan() frames it
-	// with a per-run data envelope (field=lessons) and appends it after the
-	// rendered system prompt. The server renders the text from outcome records.
+	// with a per-run data envelope (field=lessons) and places it after DynamicBoundary
+	// so cross-round planner prompt caching holds. The server renders the text from
+	// outcome records.
 	lessonsBlock string
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
@@ -55,10 +57,26 @@ type Planner struct {
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
 	todoMu sync.Mutex
 	todos  map[int64]*actool.TodoStore
+
+	// Per-task round tracking for bounding factOnlyBlock across wake-ups even when
+	// cold-node compaction (round_no / cold_since_round) is disabled.
+	roundMu      sync.Mutex
+	roundSeq     map[int64]int64
+	factFirstSeq map[int64]map[int64]int64
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
-	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
+	return &Planner{
+		prov:         prov,
+		model:        model,
+		workDir:      workDir,
+		tx:           tx,
+		window:       window,
+		maxTurns:     maxTurns,
+		todos:        map[int64]*actool.TodoStore{},
+		roundSeq:     map[int64]int64{},
+		factFirstSeq: map[int64]map[int64]int64{},
+	}
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
@@ -125,12 +143,52 @@ func (p *Planner) wantConstraints() bool { return p.injectConstraints == nil || 
 func (p *Planner) todoFor(expID int64) *actool.TodoStore {
 	p.todoMu.Lock()
 	defer p.todoMu.Unlock()
+	if p.todos == nil {
+		p.todos = map[int64]*actool.TodoStore{}
+	}
 	s := p.todos[expID]
 	if s == nil {
 		s = actool.NewTodoStore()
 		p.todos[expID] = s
 	}
 	return s
+}
+
+func (p *Planner) advanceRound(expID int64) int64 {
+	if p == nil {
+		return 0
+	}
+	p.roundMu.Lock()
+	defer p.roundMu.Unlock()
+	if p.roundSeq == nil {
+		p.roundSeq = map[int64]int64{}
+	}
+	p.roundSeq[expID]++
+	return p.roundSeq[expID]
+}
+
+// checkAndMarkFactOnlyWindow records the first planner round an intent appeared
+// in factOnlyBlock and reports whether it is still within the last-N-rounds window.
+func (p *Planner) checkAndMarkFactOnlyWindow(expID, intentID, plannerRound, window int64) bool {
+	if p == nil || plannerRound <= 0 {
+		return true
+	}
+	p.roundMu.Lock()
+	defer p.roundMu.Unlock()
+	if p.factFirstSeq == nil {
+		p.factFirstSeq = map[int64]map[int64]int64{}
+	}
+	seen := p.factFirstSeq[expID]
+	if seen == nil {
+		seen = map[int64]int64{}
+		p.factFirstSeq[expID] = seen
+	}
+	first, ok := seen[intentID]
+	if !ok {
+		seen[intentID] = plannerRound
+		return true
+	}
+	return plannerRound-first < window
 }
 
 // SetKillWork wires the engine's per-work terminate callback so the planner's
@@ -406,6 +464,71 @@ type triggerLookup struct {
 	factOnly func(dataEnvelope) string
 }
 
+const (
+	factOnlyRoundWindow = 2
+	factOnlyFetchCap    = 50
+	factOnlyRenderCap   = 10
+)
+
+// plannerRoundCache caches exploration graph lookups within a single Plan() round
+// so helpers inside planner.go do not re-load the graph multiple times.
+type plannerRoundCache struct {
+	ts           *db.ExplorationStore
+	planner      *Planner
+	plannerRound int64
+
+	loaded         bool
+	factsByID      map[int64]*db.Node
+	yieldsByIntent map[int64][]int64
+	ackedFact      map[int64]bool
+	covered        map[int64]int64
+	dbRound        int64
+	coldStamps     map[int64]*int64
+}
+
+func newPlannerRoundCache(ts *db.ExplorationStore, planner *Planner, plannerRound int64) *plannerRoundCache {
+	return &plannerRoundCache{
+		ts:           ts,
+		planner:      planner,
+		plannerRound: plannerRound,
+	}
+}
+
+func (c *plannerRoundCache) ensureLoaded() {
+	if c == nil || c.loaded || c.ts == nil {
+		return
+	}
+	c.loaded = true
+	c.factsByID = map[int64]*db.Node{}
+	c.yieldsByIntent = map[int64][]int64{}
+	c.ackedFact = map[int64]bool{}
+	const allRows = 1 << 30
+	if edges, err := c.ts.Edges(allRows); err == nil {
+		for _, e := range edges {
+			switch e.Rel {
+			case db.RelYields:
+				c.yieldsByIntent[e.From] = append(c.yieldsByIntent[e.From], e.To)
+			case db.RelDerivedFrom, db.RelProves:
+				c.ackedFact[e.From] = true
+			}
+		}
+	}
+	if factNodes, err := c.ts.ListByKind(db.KindFact, 1000); err == nil {
+		for _, n := range factNodes {
+			c.factsByID[n.ID] = n
+		}
+	}
+	if covered, err := c.ts.CoveredMembers(); err == nil {
+		c.covered = covered
+	}
+	if r, err := c.ts.RoundNo(); err == nil {
+		c.dbRound = r
+	}
+	if stamps, err := c.ts.ColdStamps(); err == nil {
+		c.coldStamps = stamps
+	}
+}
+
 func storeTriggerLookup(ts *db.ExplorationStore) triggerLookup {
 	return triggerLookup{
 		intentSummary: func(id int64) string { return intentSummary(ts, id) },
@@ -415,17 +538,279 @@ func storeTriggerLookup(ts *db.ExplorationStore) triggerLookup {
 	}
 }
 
+func (p *Planner) storeTriggerLookup(ts *db.ExplorationStore, cache *plannerRoundCache) triggerLookup {
+	return triggerLookup{
+		intentSummary: func(id int64) string { return intentSummary(ts, id) },
+		workerOutput:  func(id int64) string { return workerOutput(ts, id) },
+		factIDs:       func(id int64) string { return factIDsYielded(ts, id) },
+		factOnly:      func(env dataEnvelope) string { return factOnlyBlockWithCache(ts, env, cache) },
+	}
+}
+
+func isFactOnlyExcludedSubtype(subtype string) bool {
+	switch strings.TrimSpace(subtype) {
+	case db.FactSubtypeGateConstant,
+		db.FactSubtypeDiscoveryCoverage,
+		db.FactSubtypeHypothesis,
+		db.FactSubtypeCapability,
+		db.FactSubtypeTargetFingerprint:
+		return true
+	default:
+		return false
+	}
+}
+
+func factPayloadMeta(n *db.Node) (subtype, summary string) {
+	if n == nil || len(n.Payload) == 0 {
+		return "", ""
+	}
+	var p struct {
+		Subtype string `json:"subtype"`
+		Summary string `json:"summary"`
+	}
+	if json.Unmarshal(n.Payload, &p) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(p.Subtype), strings.TrimSpace(p.Summary)
+}
+
+var factNegativeMarkers = []string{
+	"not injectable",
+	"not vulnerable",
+	"no vulnerability",
+	"no vulnerabilities",
+	"not exploitable",
+	"non-exploitable",
+	"cannot be exploited",
+	"unable to exploit",
+	"no auth bypass",
+	"no bypass",
+	"no sqli",
+	"no xss",
+	"no ssrf",
+	"no rce",
+	"no idor",
+	"no lfi",
+	"no xxe",
+	"no ssti",
+	"no csrf",
+	"no finding",
+	"no defect",
+	"false positive",
+	"port closed",
+	"closed/filtered",
+	"unreachable",
+	"timed out",
+	"connection refused",
+	"properly escaped",
+	"properly validated",
+	"properly sanitized",
+	"blocked by waf",
+	"mitigated",
+	"clean:",
+	": clean",
+	"; clean",
+	"- clean",
+	"— clean",
+	"clean -",
+	"clean —",
+}
+
+var factExploitLeadMarkers = []string{
+	"sqli",
+	"sql injection",
+	"injectable",
+	"xss",
+	"ssrf",
+	"rce",
+	"command injection",
+	"code execution",
+	"auth bypass",
+	"authentication bypass",
+	"idor",
+	"bola",
+	"privilege escalation",
+	"privesc",
+	"lfi",
+	"path traversal",
+	"arbitrary file",
+	"file upload",
+	"deserializ",
+	"xxe",
+	"ssti",
+	"csrf",
+	"subdomain takeover",
+	"account takeover",
+	"leaked",
+	"exposed secret",
+	"hardcoded password",
+	"default password",
+	"weak password",
+	"plaintext password",
+	"password disclosure",
+	"credential leak",
+	"valid credentials",
+	"default credentials",
+	"api key",
+	"private key",
+	"session hijack",
+	"flag{",
+	"vulnerable",
+	"exploitable",
+	"exploit",
+	"unauthorized access",
+	"admin access",
+	"open redirect",
+	"prototype pollution",
+	"race condition",
+	"request smuggling",
+}
+
+func isExploitLeadFact(n *db.Node) bool {
+	if n == nil {
+		return false
+	}
+	subtype, summary := factPayloadMeta(n)
+	if isFactOnlyExcludedSubtype(subtype) {
+		return false
+	}
+	s := strings.ToLower(summary)
+	if s == "" {
+		return false
+	}
+	if s == "clean" {
+		return false
+	}
+	for _, neg := range factNegativeMarkers {
+		if strings.Contains(s, neg) {
+			return false
+		}
+	}
+	for _, lead := range factExploitLeadMarkers {
+		if strings.Contains(s, lead) {
+			return true
+		}
+	}
+	return false
+}
+
+// filterFactOnlyIntents bounds factOnlyBlock so pure recon, negative,
+// gate_constant, discovery_coverage, and already-acknowledged facts are not
+// re-injected across every planning round. Only intents with unacknowledged
+// exploit-lead facts or non-metadata facts from the last two rounds remain.
+func filterFactOnlyIntents(
+	rows []db.FactOnlyIntent,
+	yieldsByIntent map[int64][]int64,
+	factsByID map[int64]*db.Node,
+	ackedFact map[int64]bool,
+	covered map[int64]int64,
+	dbRound int64,
+	coldStamps map[int64]*int64,
+	plannerRound int64,
+	withinPlannerWindow func(intentID int64) bool,
+) []db.FactOnlyIntent {
+	if len(rows) == 0 {
+		return nil
+	}
+	out := make([]db.FactOnlyIntent, 0, min(len(rows), factOnlyRenderCap))
+	for _, r := range rows {
+		if len(out) >= factOnlyRenderCap {
+			break
+		}
+		if covered[r.IntentID] > 0 {
+			continue
+		}
+		withinTwoRounds := true
+		if dbRound > 0 {
+			if st := coldStamps[r.IntentID]; st != nil && dbRound-*st >= factOnlyRoundWindow {
+				withinTwoRounds = false
+			}
+		}
+		if withinTwoRounds && plannerRound > 0 && withinPlannerWindow != nil {
+			withinTwoRounds = withinPlannerWindow(r.IntentID)
+		}
+		factIDs := yieldsByIntent[r.IntentID]
+		if len(factIDs) == 0 {
+			if withinTwoRounds {
+				out = append(out, r)
+			}
+			continue
+		}
+		hasNonMeta := false
+		hasUnackedFact := false
+		hasUnackedExploitLead := false
+		for _, fid := range factIDs {
+			fn := factsByID[fid]
+			if fn == nil {
+				hasNonMeta = true
+				if !ackedFact[fid] && covered[fid] == 0 {
+					hasUnackedFact = true
+				}
+				continue
+			}
+			subtype, _ := factPayloadMeta(fn)
+			if isFactOnlyExcludedSubtype(subtype) {
+				continue
+			}
+			hasNonMeta = true
+			if ackedFact[fid] || covered[fid] > 0 {
+				continue
+			}
+			hasUnackedFact = true
+			if isExploitLeadFact(fn) {
+				hasUnackedExploitLead = true
+			}
+		}
+		if !hasNonMeta || !hasUnackedFact {
+			continue
+		}
+		if hasUnackedExploitLead || withinTwoRounds {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // factOnlyBlock names the intents whose work proved something and registered no
-// finding — the defect the run record shows plainly (three runs in twelve had every
-// fact-producing intent register nothing). A fact carries no "this is a defect"
-// flag, so the planner is the only place that can turn one into a finding; without
-// the counter it has to notice by reading every fact again.
+// finding — bounded so pure recon, negative, gate_constant, and discovery_coverage
+// facts do not repeat across every round.
 func factOnlyBlock(ts *db.ExplorationStore, env dataEnvelope) string {
+	return factOnlyBlockWithCache(ts, env, nil)
+}
+
+func factOnlyBlockWithCache(ts *db.ExplorationStore, env dataEnvelope, cache *plannerRoundCache) string {
 	if ts == nil {
 		return ""
 	}
-	rows, err := ts.FactOnlyIntents(0)
+	rows, err := ts.FactOnlyIntents(factOnlyFetchCap)
 	if err != nil || len(rows) == 0 {
+		return ""
+	}
+	if cache == nil {
+		cache = newPlannerRoundCache(ts, nil, 0)
+	}
+	cache.ensureLoaded()
+	var withinFn func(int64) bool
+	if cache.planner != nil && cache.plannerRound > 0 {
+		expID := ts.ID()
+		round := cache.plannerRound
+		pl := cache.planner
+		withinFn = func(intentID int64) bool {
+			return pl.checkAndMarkFactOnlyWindow(expID, intentID, round, factOnlyRoundWindow)
+		}
+	}
+	rows = filterFactOnlyIntents(
+		rows,
+		cache.yieldsByIntent,
+		cache.factsByID,
+		cache.ackedFact,
+		cache.covered,
+		cache.dbRound,
+		cache.coldStamps,
+		cache.plannerRound,
+		withinFn,
+	)
+	if len(rows) == 0 {
 		return ""
 	}
 	var b strings.Builder
@@ -472,9 +857,9 @@ Task goal: {{.Goal}}
 
 **Decision flow for each wake**:
 
-1. **The full situation is attached below this prompt** (it IS the graph_overview return — no need to call it again): task (original title + goal/root node), asset counts, goals+states, open/running/recent_done intents, sites_without_endpoints (sites with no endpoints — a hint of possibly unexplored directions), facts (exploration-fact count, a different kind from findings), recent_facts ({id,summary,origin?,source?,confidence?}: origin is the writer recorded by the server, source is what the writer declared as the content's source).
+1. **The full situation is attached below this prompt** (it IS the graph_overview return — no need to call it again): task (original title + goal/root node), asset counts, goals+states, open/running/recent_done intents, facts (exploration-fact count, a different kind from findings), recent_facts ({id,summary,origin?,source?,confidence?}: origin is the writer recorded by the server, source is what the writer declared as the content's source).
    - **Scope**: exploration nodes (goals/intents/facts/findings) belong only to this task; **the asset graph is global and shared** (one copy across tasks; asset counts are global-in-scope, not task-private) — ignore assets unrelated to this task when they appear.
-   - **Lineage**: every intent carries parents (upstream: which facts/intents it derived from) and yields (downstream: which facts/findings it produced); each recent_fact carries from_intent; use these to understand "which direction produced which facts, and whether they synthesize into a new direction".
+   - **Lineage**: every intent carries parents (upstream: which fact/finding nodes it derived from) and yields (downstream: which facts/findings it produced); each recent_fact carries from_intent; use these to understand "which direction produced which facts, and whether they synthesize into a new direction".
    - **Negative/doubtful observations** ("port closed" / "not injectable" etc. in recent_facts) are a worker's observations, not verdicts: before trusting one, check evidence via node_detail(id) — treat the direction as tentatively sealed only when the evidence is solid, confidence=observed, and the means are exhausted; if evidence is missing, it's just "looks like it / probed only once", or confidence=inferred, treat it as [not yet proven] — if it's in scope and no other intent covers it, by default dispatch ONE re-examination intent to confirm or refute it (**at most one re-examination per negative direction**; if it stays negative after that with reasonable evidence, respect the conclusion and don't dispatch again).
    - **Call for deeper detail only as needed**: list_facts (paginated, newest first, default 20, q to filter, before to page, with total/has_more), list_findings (all findings), node_detail(id) (full evidence/details; lists/recent_facts give only summaries), list_assets (pull: q search, type/company_id/task_id filters, pagination, or direct fetch by id/ids), asset_neighbors. Assets are global and shared — don't pull the full set by default.
 
@@ -506,18 +891,55 @@ Task goal: {{.Goal}}
 
    - **Per-host mutation leases (stateful targets)**: before adding a mutating intent on a host with an active mutation lease (mutation_leases in graph_overview or via lease_status), either pick a read-only direction for that host, do not add a competing mutating intent while the holder progresses, or call kill_work on the holder if lease_status reports it stale.
 
+   - **Coverage & taxonomy**: tag each intent summary with its target surface/scope (e.g. [surface/scope: ...]), and check knowledge_lookup (wstg, attack, cwe) when planning coverage so test classes and techniques are covered systematically.
+
    **Serial exploit chains: dispatch step by step, don't split into parallel.** Strongly dependent serial chains (①→②→③, each later step depending on the previous step's actual output): don't dispatch all at once in parallel (the downstream can't get prerequisites that don't exist yet and would only repeat/spin); record the whole chain as todos with TodoWrite (one item per step), dispatch only the step "whose prerequisites are met" this round (usually the first), and after it yields facts, dispatch the next step at the next wake (the prompt will carry the todo list), marking satisfied steps completed. Don't split "the same thing" into two ("confirm the trigger point" and "trigger the trigger point" are the same step); only [parallel, mutually independent] dimensions (e.g. enumerating several unrelated endpoints) use multiple parallel intents.
 
 5. **Submit**: use [one] add_intent batch call for the filtered new directions (the intents array, at most 4 highest-value ones; don't call it once per item):
-   - **summary**: one natural-language sentence describing the direction (full target address + what to do + why), no fixed categories; dedup relies mainly on comparing it against existing intents.
+   - **summary**: one natural-language sentence describing the direction (full target address + surface/scope tag + what to do + why), no fixed categories; dedup relies mainly on comparing it against existing intents.
    - **asset_ids**: the target asset ids this direction tests/attacks (pass whenever possible; 0/1/many, from list_assets) — whenever the direction revolves around concrete assets (site/interface/parameter/host) be sure to pass them; used for coverage dedup and linking into the asset lineage; pass all for multi-asset directions; leave empty only for pure global recon with no concrete target assets.
-   - **parent_ids**: which upstream nodes this direction is synthesized from (optional, 0/1/many) — when multiple facts combine into one intent pass them all; when derived from an upstream intent/finding pass its id; leave empty for a top-level brand-new direction.
+   - **parent_ids**: which upstream fact or finding nodes this direction is synthesized from (optional, 0/1/many — **only fact or finding IDs are valid; never pass intent, goal, or hint IDs**): when multiple facts combine into one intent pass them all; when derived from a finding pass its id; leave empty for a top-level brand-new direction.
 
 No duplicates, no padding; but when the goal is unmet and there are uncovered, deeper plays, dispatch them. Concise, focused, efficient.`
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
 	return body + untrustedDataRules + artifactSpec(workDir) + noiseProfileBlock()
+}
+
+// assemblePlannerSystem places the task-stable planner system segments before
+// DynamicBoundary and appends the per-round random-nonce lessons frame after
+// DynamicBoundary so cross-round planner prompt caching holds.
+func assemblePlannerSystem(staticBody, lessonsBlock string, def DeferredInfo) (system []string, boundary int) {
+	system, boundary = deferredSystem(staticBody, def)
+	if lessons := frameLessonsBlock(lessonsBlock); lessons != "" {
+		if boundary <= 0 {
+			boundary = len(system)
+		}
+		system = append(system, strings.TrimPrefix(lessons, "\n\n"))
+	}
+	return system, boundary
+}
+
+const (
+	// plannerFinalSettlementBudget gives the final coordinator-driven planner
+	// round a 120s settlement window even when the task deadline has expired
+	// (mirrors FinalSettlementBudget in taskclock.go).
+	plannerFinalSettlementBudget = 120 * time.Second
+	// plannerDefaultRoundBudget caps normal planner rounds when both maxTurns
+	// and task DeadlineUnix are unbounded (0).
+	plannerDefaultRoundBudget = 600 * time.Second
+)
+
+func plannerRoundMaxDuration(tc TaskClock, maxTurns int) (maxDur time.Duration, clamped bool) {
+	if tc.Final {
+		return plannerFinalSettlementBudget, true
+	}
+	var ownBudget time.Duration
+	if maxTurns == 0 && tc.DeadlineUnix == 0 {
+		ownBudget = plannerDefaultRoundBudget
+	}
+	return clampMaxDuration(tc.DeadlineUnix, ownBudget)
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -614,7 +1036,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// risk). situational is spliced into input below.
 	// One envelope (one fresh nonce) per user message (#124, F3).
 	env := newDataEnvelope()
-	situational := plannerSituational(triggers, storeTriggerLookup(ts), tsx.graphOverviewData(), env)
+	plannerRound := p.advanceRound(ts.ID())
+	roundCache := newPlannerRoundCache(ts, p, plannerRound)
+	situational := plannerSituational(triggers, p.storeTriggerLookup(ts, roundCache), tsx.graphOverviewData(), env)
 	// Task-level deadline / endgame mode (injected via ctx, see taskclock.go). On the
 	// endgame round, the task-timeout planner wrap-up prompt is spliced into this
 	// round's user input (along with situational) as [this round's operating
@@ -633,19 +1057,19 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// The main run directory <workDir>/tasks/<taskID>/main; create it first.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystem(goal, p.workDir, taskDir) + frameLessonsBlock(p.lessonsBlock)
+	sysBody := plannerSystem(goal, p.workDir, taskDir)
 	constraints := ""
 	if p.wantConstraints() {
 		constraints = constraintBlock(ts)
 		sysBody += constraints // inject the operation constraints (if any) into the system prompt, bounding exploration
 	}
-	system, boundary := deferredSystem(sysBody, def)
-	// The planner has no wall-clock budget of its own; when a deadline exists, clamp
-	// MaxDuration to the remainder so a running planning round enters wrap-up when the
-	// task hits its deadline (timeout → task-timeout prompt; turns → per-run prompt).
-	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
+	system, boundary := assemblePlannerSystem(sysBody, p.lessonsBlock, def)
+	// Final rounds get FinalSettlementBudget (120s); unbounded normal rounds
+	// (maxTurns==0 && DeadlineUnix==0) get a 600s cap; deadlined tasks clamp to
+	// remaining time so a running round enters wrap-up cleanly.
+	maxDur, clamped := plannerRoundMaxDuration(tc, p.maxTurns)
 	settle := wrapupSettlement("planner", nil)
-	if tc.DeadlineUnix > 0 {
+	if tc.DeadlineUnix > 0 || tc.Final {
 		settle = wrapupSettlementForTask("planner", nil, clamped)
 	}
 	opts := agentcore.Options{
