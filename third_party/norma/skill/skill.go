@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -93,7 +94,7 @@ func (r *Registry) List() []Skill {
 // still be able to invoke them).
 const (
 	maxSkillListingChars = 8000
-	maxSkillDescChars    = 500
+	maxSkillDescChars    = 120
 )
 
 // name returns that skill's instructions for the agent to follow.
@@ -183,12 +184,23 @@ func (r *Registry) listing() string {
 		if desc == "" {
 			desc = s.WhenToUse
 		}
+		desc = strings.Join(strings.Fields(desc), " ")
 		if len(desc) > maxSkillDescChars {
-			desc = desc[:maxSkillDescChars] + "…"
+			cut := maxSkillDescChars - len("…")
+			if cut < 0 {
+				cut = 0
+			}
+			for cut > 0 && !utf8.RuneStart(desc[cut]) {
+				cut--
+			}
+			desc = strings.TrimSpace(desc[:cut]) + "…"
 		}
 		line := "\n- " + s.Name
 		if !namesOnly {
-			full := line + ": " + desc
+			full := line
+			if desc != "" {
+				full += ": " + desc
+			}
 			if used+len(full) > maxSkillListingChars {
 				namesOnly = true // this and all following skills go name-only
 			} else {

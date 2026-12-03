@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode"
@@ -42,8 +44,51 @@ const (
 	// SkillListingMaxBytes matches Norma's maxSkillListingChars (8,000) so skill
 	// ranking keeps the highest-value skills inside the full-description window.
 	SkillListingMaxBytes = 8000
-	skillDescClipBytes   = 500
+	skillDescClipBytes   = 120
+
+	// DeferSecondaryToolsEnv controls deferring secondary worker built-in and
+	// domain tools into Norma's SearchExtraTools/ExecuteExtraTool flow. Default
+	// ON; "0", "false", "off", or "no" opts out.
+	DeferSecondaryToolsEnv = "ARTEX_DEFER_SECONDARY_TOOLS"
 )
+
+var secondaryWorkerTools = []string{
+	"LS",
+	"MultiEdit",
+	"TodoWrite",
+	"WebFetch",
+	"get_worker_trace",
+	"ingest_bbot",
+	"ingest_scan_output",
+	"knowledge_lookup",
+	"list_task_credentials",
+	"save_task_credential",
+	"search_all_worker_traces",
+	"shell_close",
+	"shell_list",
+	"shell_open",
+	"shell_read",
+	"shell_send",
+	"sleep",
+}
+
+// DeferSecondaryToolsEnabled reports whether secondary worker tools should be
+// deferred from the eager tool schema list (default true).
+func DeferSecondaryToolsEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(DeferSecondaryToolsEnv))) {
+	case "0", "false", "off", "no":
+		return false
+	}
+	return true
+}
+
+// SecondaryWorkerToolNames returns a sorted copy of the secondary worker tool
+// names deferred when DeferSecondaryToolsEnabled() is true.
+func SecondaryWorkerToolNames() []string {
+	out := make([]string, len(secondaryWorkerTools))
+	copy(out, secondaryWorkerTools)
+	return out
+}
 
 // SkillInfo carries the metadata needed to rank skills against a task/intent
 // query and resolve minor skill-name variations.
@@ -223,6 +268,149 @@ func RankSkillsForQuery(skills []SkillInfo, query string, maxBytes int) []SkillI
 	out = append(out, stillMatchedOverflow...)
 	out = append(out, coreOverflow...)
 	out = append(out, restOverflow...)
+	return out
+}
+
+var apiReconExploitPrefixes = []string{
+	"sqli",
+	"sql",
+	"xxe",
+	"ssrf",
+	"jwt",
+	"idor",
+	"bola",
+	"lfi",
+	"rfi",
+	"ssti",
+	"rce",
+	"command",
+	"cmdi",
+	"deserial",
+	"upload",
+	"graphql",
+	"nosql",
+	"csrf",
+	"xsrf",
+	"xss",
+	"prototype",
+	"race",
+	"zip",
+	"traversal",
+	"injection",
+	"smuggling",
+	"crlf",
+	"unzip",
+}
+
+var apiReconDiscoveryTokens = map[string]bool{
+	"recon":       true,
+	"discover":    true,
+	"discovery":   true,
+	"enumerate":   true,
+	"enumeration": true,
+	"enum":        true,
+	"harvest":     true,
+	"inventory":   true,
+	"surface":     true,
+	"routes":      true,
+	"endpoints":   true,
+	"crawl":       true,
+	"spider":      true,
+	"sitemap":     true,
+	"wordlist":    true,
+	"openapi":     true,
+	"swagger":     true,
+}
+
+func isAPIReconSkill(s SkillInfo) bool {
+	if normalizeSkillHyphen(s.Name) == "api-recon" {
+		return true
+	}
+	if normalizeSkillHyphen(s.Dir) == "api-recon" {
+		return true
+	}
+	if s.Dir != "" && normalizeSkillHyphen(filepath.Base(s.Dir)) == "api-recon" {
+		return true
+	}
+	return false
+}
+
+func allowAPIReconMatch(query string) bool {
+	lower := strings.ToLower(query)
+	if strings.Contains(normalizeSkillHyphen(query), "api-recon") ||
+		strings.Contains(lower, "frontend harvest") ||
+		strings.Contains(lower, "endpoint inventory") {
+		return true
+	}
+	tokens := tokenize(query)
+	hasDiscovery := false
+	for _, tok := range tokens {
+		for _, p := range apiReconExploitPrefixes {
+			if tok == p || strings.HasPrefix(tok, p) {
+				return false
+			}
+		}
+		if apiReconDiscoveryTokens[tok] {
+			hasDiscovery = true
+		}
+	}
+	return hasDiscovery
+}
+
+// MatchSkillsForQuery returns up to maxCount skills whose BM25 score against
+// query is strictly positive, sorted deterministically. Unlike RankSkillsForQuery,
+// zero-score skills are never padded in, and "api-recon" is excluded unless the
+// query explicitly asks for broad surface/API/frontend route discovery without
+// targeted exploit intent (or explicitly names api-recon / frontend harvest /
+// endpoint inventory).
+func MatchSkillsForQuery(skills []SkillInfo, query string, maxCount int) []SkillInfo {
+	if len(skills) == 0 || maxCount <= 0 {
+		return nil
+	}
+	scores := scoreSkillsBM25(skills, query)
+	allowAPIRecon := allowAPIReconMatch(query)
+
+	type match struct {
+		info   SkillInfo
+		score  float64
+		isCore bool
+	}
+	var matched []match
+	for i, s := range skills {
+		if scores[i] <= 0 {
+			continue
+		}
+		if isAPIReconSkill(s) && !allowAPIRecon {
+			continue
+		}
+		matched = append(matched, match{
+			info:   s,
+			score:  scores[i],
+			isCore: isCorePentestSkill(s),
+		})
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	sort.SliceStable(matched, func(i, j int) bool {
+		if matched[i].score != matched[j].score {
+			return matched[i].score > matched[j].score
+		}
+		if matched[i].isCore != matched[j].isCore {
+			return matched[i].isCore
+		}
+		if matched[i].info.Name != matched[j].info.Name {
+			return matched[i].info.Name < matched[j].info.Name
+		}
+		return matched[i].info.Dir < matched[j].info.Dir
+	})
+	if len(matched) > maxCount {
+		matched = matched[:maxCount]
+	}
+	out := make([]SkillInfo, len(matched))
+	for i, m := range matched {
+		out[i] = m.info
+	}
 	return out
 }
 

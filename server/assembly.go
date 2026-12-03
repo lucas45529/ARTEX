@@ -199,6 +199,7 @@ func wireAgentAugmentWithDataDir(pg *db.DB, skillDir, dataDir string, hostTools 
 				}
 			}
 		}
+		allNames, globalNames = applyWorkerSecondaryDeferral(a.Key, a.InteractiveShell, allNames, globalNames, globalSet, unlock)
 
 		cleanup := func() {
 			for _, c := range closers {
@@ -221,6 +222,39 @@ func wireAgentAugmentWithDataDir(pg *db.DB, skillDir, dataDir string, hostTools 
 		}
 		return extra, def, cleanup
 	})
+}
+
+// applyWorkerSecondaryDeferral adds secondary worker built-in/domain tools to the
+// deferred + global + unlock sets for worker runs when ARTEX_DEFER_SECONDARY_TOOLS
+// is enabled (default true), sorting both slices deterministically.
+func applyWorkerSecondaryDeferral(agentKey string, interactiveShell bool, allNames, globalNames []string, globalSet map[string]bool, unlock *actool.UnlockSet) ([]string, []string) {
+	if agentKey == "worker" && agent.DeferSecondaryToolsEnabled() {
+		deferredSet := make(map[string]bool, len(allNames))
+		for _, n := range allNames {
+			deferredSet[n] = true
+		}
+		for _, name := range agent.SecondaryWorkerToolNames() {
+			if strings.HasPrefix(name, "shell_") && (!interactiveShell || actool.InteractiveShellDisabled()) {
+				continue
+			}
+			if !deferredSet[name] {
+				allNames = append(allNames, name)
+				deferredSet[name] = true
+			}
+			if globalSet != nil && !globalSet[name] {
+				globalNames = append(globalNames, name)
+				globalSet[name] = true
+			} else if globalSet == nil && !contains(globalNames, name) {
+				globalNames = append(globalNames, name)
+			}
+			if unlock != nil {
+				unlock.Add(name)
+			}
+		}
+	}
+	sort.Strings(allNames)
+	sort.Strings(globalNames)
+	return allNames, globalNames
 }
 
 // assembleSkillRegistryAndHints packs visible skills into a deterministic,
@@ -265,8 +299,8 @@ func assembleSkillRegistryAndHints(allReg *skill.Registry, nameSet map[string]bo
 	}
 	skillIndex = agent.SkillIndexBlock(names)
 	if q := strings.TrimSpace(query); q != "" {
-		ranked := agent.RankSkillsForQuery(infos, q, agent.SkillListingMaxBytes)
-		recommendedSkills = agent.RecommendedSkillsBlock(ranked, 5)
+		matched := agent.MatchSkillsForQuery(infos, q, 3)
+		recommendedSkills = agent.RecommendedSkillsBlock(matched, 3)
 	}
 	return reg, skillIndex, recommendedSkills
 }
