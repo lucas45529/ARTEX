@@ -100,3 +100,17 @@ test("finding return destinations are local and preserve the task context", () =
   assert.equal(findingReturnHref("7"), "/function/tasks/detail?id=7&tab=findings");
   assert.equal(findingReturnHref("x&tab=report"), "/function/tasks/detail?id=x%26tab%3Dreport&tab=findings");
 });
+
+test("updateQuery uses replaceState instead of pushState while private mode is active", () => {
+  const b = browser("https://artex.test/chat");
+  globalThis.__artexPrivateMode = true;
+  try {
+    updateQuery({ c: "12" });
+    updateQuery({ c: "13", approval: "99" });
+    assert.equal(b.entries.length, 1);
+    assert.equal(readQuery(b.search, "c", ""), "13");
+    assert.equal(readQuery(b.search, "approval", ""), "99");
+  } finally {
+    globalThis.__artexPrivateMode = false;
+  }
+});

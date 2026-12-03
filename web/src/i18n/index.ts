@@ -87,7 +87,9 @@ export function t(key: string, vars?: TVars): string {
 export function setLocale(next: Locale) {
   if (next === locale) return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, next);
+    if ((globalThis as { __artexPrivateMode?: boolean }).__artexPrivateMode !== true) {
+      window.localStorage.setItem(STORAGE_KEY, next);
+    }
   } catch {
     /* storage blocked: fall back to browser-language detection on reload */
   }

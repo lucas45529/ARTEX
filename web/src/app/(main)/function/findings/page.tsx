@@ -43,9 +43,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
 import { formatShortDateTime } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { usePrivateSession } from "@/lib/private-session-context";
 import { statusMeta } from "@/lib/status";
 import type {
   ActiveFindingRetest,
@@ -149,6 +150,7 @@ export default function FindingsPage() {
   // flat and grouped lists, the asset tree and the stat cards all send `company`.
   // Undefined means all companies.
   const company = useActiveCompany();
+  const { privateMode, statusKnown } = usePrivateSession();
   const [view, setView] = useQueryState("view", "flat", FINDING_VIEWS);
   const [severity, setSeverity] = React.useState<"all" | Severity>("all");
   const [status, setStatus] = React.useState<"all" | FindingStatus>("all");
@@ -226,55 +228,72 @@ export default function FindingsPage() {
   }, []);
 
   React.useEffect(() => {
-    const raw = getLocalStorageValue(FINDING_LIST_PREFERENCE_KEY);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as {
-          view?: unknown;
-          severity?: unknown;
-          status?: unknown;
-          reportState?: unknown;
-          verificationStatus?: unknown;
-          vulnclass?: unknown;
-          task?: unknown;
-          sort?: unknown;
-        };
-        if (!new URLSearchParams(window.location.search).has("view")) {
-          updateQuery({ view: FINDING_VIEWS.includes(parsed.view as FindingView) ? String(parsed.view) : "flat" }, "replace");
+    return onUnauthorized(() => {
+      setFlat(EMPTY_FLAT_STATE);
+      setAssetTree(EMPTY_ASSET_TREE);
+      setGroups([]);
+      setGroupFindings({});
+      setStats(EMPTY_STATS);
+      setTotal(0);
+      setSelectedIds(new Set());
+      setExpanded(null);
+      setActiveRetests({});
+    });
+  }, []);
+
+  React.useEffect(() => {
+    if (!statusKnown) return;
+    if (!privateMode) {
+      const raw = getLocalStorageValue(FINDING_LIST_PREFERENCE_KEY);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as {
+            view?: unknown;
+            severity?: unknown;
+            status?: unknown;
+            reportState?: unknown;
+            verificationStatus?: unknown;
+            vulnclass?: unknown;
+            task?: unknown;
+            sort?: unknown;
+          };
+          if (!new URLSearchParams(window.location.search).has("view")) {
+            updateQuery({ view: FINDING_VIEWS.includes(parsed.view as FindingView) ? String(parsed.view) : "flat" }, "replace");
+          }
+          if (parsed.severity === "all" || SEVERITIES.includes(parsed.severity as Severity)) {
+            setSeverity(parsed.severity as "all" | Severity);
+          }
+          if (parsed.status === "all" || FINDING_STATUSES.includes(parsed.status as FindingStatus)) {
+            setStatus(parsed.status as "all" | FindingStatus);
+          }
+          if (parsed.reportState === "all" || FINDING_REPORT_STATES.includes(parsed.reportState as FindingReportState)) {
+            setReportState(parsed.reportState as "all" | FindingReportState);
+          }
+          if (
+            parsed.verificationStatus === "all" ||
+            VERIFICATION_STATUSES.includes(parsed.verificationStatus as VerificationStatus)
+          ) {
+            setVerificationStatus(parsed.verificationStatus as "all" | VerificationStatus);
+          }
+          if (typeof parsed.vulnclass === "string" && parsed.vulnclass) setVulnclass(parsed.vulnclass);
+          if (typeof parsed.task === "string" && parsed.task) setTask(parsed.task);
+          if (parsed.sort === "severity" || parsed.sort === "time") setSort(parsed.sort);
+        } catch {
+          // Ignore malformed or legacy preferences and retain the defaults.
         }
-        if (parsed.severity === "all" || SEVERITIES.includes(parsed.severity as Severity)) {
-          setSeverity(parsed.severity as "all" | Severity);
-        }
-        if (parsed.status === "all" || FINDING_STATUSES.includes(parsed.status as FindingStatus)) {
-          setStatus(parsed.status as "all" | FindingStatus);
-        }
-        if (parsed.reportState === "all" || FINDING_REPORT_STATES.includes(parsed.reportState as FindingReportState)) {
-          setReportState(parsed.reportState as "all" | FindingReportState);
-        }
-        if (
-          parsed.verificationStatus === "all" ||
-          VERIFICATION_STATUSES.includes(parsed.verificationStatus as VerificationStatus)
-        ) {
-          setVerificationStatus(parsed.verificationStatus as "all" | VerificationStatus);
-        }
-        if (typeof parsed.vulnclass === "string" && parsed.vulnclass) setVulnclass(parsed.vulnclass);
-        if (typeof parsed.task === "string" && parsed.task) setTask(parsed.task);
-        if (parsed.sort === "severity" || parsed.sort === "time") setSort(parsed.sort);
-      } catch {
-        // Ignore malformed or legacy preferences and retain the defaults.
       }
     }
     if (!new URLSearchParams(window.location.search).has("view")) updateQuery({ view: "flat" }, "replace");
     setPreferencesHydrated(true);
-  }, []);
+  }, [privateMode, statusKnown]);
 
   React.useEffect(() => {
-    if (!preferencesHydrated) return;
+    if (!preferencesHydrated || !statusKnown || privateMode) return;
     setLocalStorageValue(
       FINDING_LIST_PREFERENCE_KEY,
       JSON.stringify({ view, severity, status, reportState, verificationStatus, vulnclass, task, sort }),
     );
-  }, [preferencesHydrated, reportState, severity, sort, status, task, verificationStatus, view, vulnclass]);
+  }, [preferencesHydrated, privateMode, reportState, severity, sort, status, statusKnown, task, verificationStatus, view, vulnclass]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setQuery(search.trim()), 300);

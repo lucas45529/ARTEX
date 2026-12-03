@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { t } from "@/i18n";
-import { openSSE } from "@/lib/api";
+import { onUnauthorized, openSSE } from "@/lib/api";
 import { isBtwCommand, type SideExchange, type SideHistory, sideAPI } from "@/lib/side-questions";
 import { setVisibleInterval } from "@/lib/polling";
 
@@ -44,6 +44,25 @@ export function useSideQuestions(parent: string | null) {
   const accepted = useRef<{ id: string; question: string } | null>(null);
   const running = current ? items.find((item) => item.status === "running") : undefined;
   const runningID = running?.id;
+
+  const clearAllLocalState = useCallback(() => {
+    epoch.current++;
+    setOpen(false);
+    setItems([]);
+    setSnapshot(null);
+    setDraft("");
+    setError("");
+    setLoadError("");
+    setBusy(false);
+    setLoading(false);
+    setNextCursor(0);
+    submitting.current = false;
+    retry.current = null;
+    accepted.current = null;
+    cursor.current = 0;
+  }, []);
+
+  useEffect(() => onUnauthorized(clearAllLocalState), [clearAllLocalState]);
 
   const restoreFailedDraft = useCallback((incoming: SideExchange[]) => {
     const pending = accepted.current;

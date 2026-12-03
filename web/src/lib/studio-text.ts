@@ -103,8 +103,53 @@ export function conversationProfileSelection(
   return agentKey === "auto" && model && studioModels.has(model) && miMoStudioModel(model) ? current ?? null : remembered ?? current ?? null;
 }
 
+const STUDIO_SELECTION_PREFIX = "artex_studio_text_profile:";
+
 export function studioSelectionKey(conversationId: number) {
-  return `artex_studio_text_profile:${conversationId}`;
+  return `${STUDIO_SELECTION_PREFIX}${conversationId}`;
+}
+
+function studioStorageSuppressed(): boolean {
+  return (globalThis as { __artexStorageSuppressed?: boolean }).__artexStorageSuppressed === true;
+}
+
+export function getStudioSelection(conversationId: number): number | null {
+  if (typeof sessionStorage === "undefined" || studioStorageSuppressed()) return null;
+  try {
+    const id = Number(sessionStorage.getItem(studioSelectionKey(conversationId)));
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStudioSelection(conversationId: number, profileId: number | string | null): void {
+  if (typeof sessionStorage === "undefined" || studioStorageSuppressed()) return;
+  try {
+    if (profileId === null) {
+      sessionStorage.removeItem(studioSelectionKey(conversationId));
+      return;
+    }
+    sessionStorage.setItem(studioSelectionKey(conversationId), String(profileId));
+  } catch {
+    // The server also stores the selected profile.
+  }
+}
+
+export function clearStudioSelections(): void {
+  if (typeof sessionStorage === "undefined") return;
+  try {
+    if (typeof sessionStorage.length === "number" && typeof sessionStorage.key === "function") {
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const key = sessionStorage.key(i);
+        if (key?.startsWith(STUDIO_SELECTION_PREFIX)) {
+          sessionStorage.removeItem(key);
+        }
+      }
+    }
+  } catch {
+    // Storage unavailable in restricted contexts.
+  }
 }
 
 export function studioProfiles(profiles: StudioProfile[]) {

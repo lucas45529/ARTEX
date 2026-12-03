@@ -7,7 +7,7 @@ import { studioTimeline, type StudioTurn } from "@/lib/studio-text";
 import { ChatAnswerMessage, ChatUserMessage } from "@/components/chat-bubbles";
 import { Button } from "@/components/ui/button";
 import { t } from "@/i18n";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
 import type { Activity } from "@/lib/types";
 
 function isConversationMessage(row: Activity) {
@@ -57,6 +57,10 @@ function PriorMessage({ conversationId, row }: { conversationId: number; row: Ac
     observer.observe(element.current);
     return () => { active = false; observer.disconnect(); };
   }, [conversationId, row]);
+  React.useEffect(() => onUnauthorized(() => {
+    request.current = null;
+    setText("");
+  }), []);
   return row.kind === "user"
     ? <ChatUserMessage rowRef={element} text={text} timestamp={row.ts} />
     : <ChatAnswerMessage rowRef={element} text={text} timestamp={row.ts} error={row.is_error} passive />;
@@ -90,6 +94,14 @@ function PriorHistory({ conversationId, turns = [], empty }: PriorProps) {
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [conversationId, before, attempt]);
+
+  React.useEffect(() => onUnauthorized(() => {
+    request.current = null;
+    setRows([]);
+    setNextBefore(0);
+    setError(false);
+    setLoading(false);
+  }), []);
 
   const timeline = React.useMemo(() => studioTimeline(rows, turns), [rows, turns]);
   if (!loading && !error && !nextBefore && timeline.length === 0) return empty ?? null;

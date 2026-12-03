@@ -4,7 +4,7 @@ import * as React from "react";
 
 import { InlineStudioChat, StudioTurnList } from "@/components/inline-studio-chat";
 import { Button } from "@/components/ui/button";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, onUnauthorized } from "@/lib/api";
 import { archiveContainsPair, studioContext, studioTimeline, type StudioArchivePair, type StudioChatRole, type StudioProfile, type StudioTurn } from "@/lib/studio-text";
 import { t } from "@/i18n";
 import type { Activity } from "@/lib/types";
@@ -37,6 +37,11 @@ function useStoredTurns(id: number) {
     reload();
     return () => loading.current?.abort();
   }, [reload]);
+  React.useEffect(() => onUnauthorized(() => {
+    loading.current?.abort();
+    setTurns(null);
+    setIssue("");
+  }), []);
   return { turns, setTurns, issue, reload };
 }
 
@@ -84,8 +89,19 @@ export function SavedStudioChat({ id, header, empty, role, profile, drafts, foot
   const mounted = React.useRef(true);
   React.useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
+    const off = onUnauthorized(() => {
+      drafts.clear();
+      setLocal({ draft: "" });
+      setSaveError("");
+      setConflict(false);
+      setSaving(false);
+      savingRef.current = false;
+    });
+    return () => {
+      mounted.current = false;
+      off();
+    };
+  }, [drafts]);
   function edit(next: HumanDraft) {
     drafts.set(id, next);
     if (mounted.current) setLocal(next);

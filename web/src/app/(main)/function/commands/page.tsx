@@ -14,7 +14,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
 import { formatShortDateTime } from "@/lib/format";
 import type { CommandRecord, ToolStat } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -61,6 +61,14 @@ export default function CommandsPage() {
 
   // Selected execution is rendered in a right-side detail sheet.
   const [selected, setSelected] = useRecordHistory<CommandRecord>("command", commands);
+
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      setCommands([]);
+      setTotal(0);
+      setStats([]);
+    });
+  }, []);
 
   // Debounce search input.
   React.useEffect(() => {

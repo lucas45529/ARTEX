@@ -5,6 +5,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { ArrowUpIcon, MessageCircleQuestionIcon, SquareIcon, Trash2Icon, XIcon } from "lucide-react";
 
 import { Markdown } from "@/components/markdown";
+import { PrivateDisconnectOverlay } from "@/components/private-disconnect-overlay";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -26,6 +27,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useIsMobile } from "@/hooks/use-mobile";
 import type { SideQuestions } from "@/hooks/use-side-questions";
 import { intlLocale, t } from "@/i18n";
+import { shouldHidePrivateContent } from "@/lib/private-session";
+import { usePrivateSession } from "@/lib/private-session-context";
 import { cn } from "@/lib/utils";
 
 type ComposerLayout = "inline" | "stacked";
@@ -245,6 +248,8 @@ export function SideQuestionWorkspace({
   composerLayout?: ComposerLayout;
 }) {
   const mobile = useIsMobile();
+  const { privateMode, statusKnown, disconnected } = usePrivateSession();
+  const hidePrivate = shouldHidePrivateContent(privateMode, disconnected) || (!statusKnown && disconnected);
   return (
     <>
       <ResizablePanelGroup orientation="horizontal" className="min-h-0 min-w-0 flex-1">
@@ -255,18 +260,23 @@ export function SideQuestionWorkspace({
           <>
             <ResizableHandle withHandle />
             <ResizablePanel id="side-question" defaultSize="38%" minSize="280px" maxSize="65%">
-              <SidePanel side={side} label={label} composerLayout={composerLayout} />
+              <div className="relative h-full min-h-0">
+                <div className={cn("h-full min-h-0", hidePrivate && "invisible select-none")} aria-hidden={hidePrivate || undefined}>
+                  <SidePanel side={side} label={label} composerLayout={composerLayout} />
+                </div>
+                {hidePrivate && <PrivateDisconnectOverlay />}
+              </div>
             </ResizablePanel>
           </>
         )}
       </ResizablePanelGroup>
-      <Drawer open={mobile && side.open && side.enabled} onOpenChange={side.setOpen}>
+      <Drawer open={mobile && side.open && side.enabled && !hidePrivate} onOpenChange={side.setOpen}>
         <DrawerContent className="h-[85svh]">
           <DrawerHeader className="sr-only">
             <DrawerTitle>{t("Side question")}</DrawerTitle>
             <DrawerDescription>{t("Standalone Q&A for {label}", { label })}</DrawerDescription>
           </DrawerHeader>
-          <SidePanel side={side} label={label} composerLayout={composerLayout} />
+          {!hidePrivate && <SidePanel side={side} label={label} composerLayout={composerLayout} />}
         </DrawerContent>
       </Drawer>
     </>

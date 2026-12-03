@@ -47,7 +47,7 @@ import { SortableHead } from "@/components/ui/sortable-head";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
 import { formatBytes, formatShortDateTime } from "@/lib/format";
 import { setVisibleInterval } from "@/lib/polling";
 import { useStoredSortPreference } from "@/lib/sort-preference";
@@ -151,6 +151,18 @@ export default function TrafficPage() {
   const [harExporting, setHarExporting] = React.useState(false);
   const [harSummary, setHarSummary] = React.useState<TrafficHARImportResult | null>(null);
   const [harError, setHarError] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      setTraffic(null);
+      setDetail(null);
+      setHosts([]);
+      setSelectedFlows(new Set());
+      setSelectedHosts([]);
+      setHarSummary(null);
+      setHarError(null);
+    });
+  }, []);
 
   // Debounce both filters so we don't refetch on every keystroke.
   React.useEffect(() => {

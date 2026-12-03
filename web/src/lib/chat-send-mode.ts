@@ -3,7 +3,9 @@
 import * as React from "react";
 
 import { t } from "@/i18n";
+import { onUnauthorized } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { isPrivateStorageSuppressed } from "@/lib/private-session";
 
 // Send/newline key bindings for the chat input. Pure client-side preference: localStorage
 // only, never stored in the database nor synced per account, so a new browser needs a
@@ -25,6 +27,14 @@ function parseMode(raw: string | null): ChatSendMode {
 // Subscribers within the same tab. The localStorage storage event only fires in "other"
 // tabs, so after changing the setting on this page we must emit to same-tab inputs, otherwise a refresh is needed for it to take effect.
 const listeners = new Set<() => void>();
+let ramSendMode: ChatSendMode | null = null;
+
+if (typeof window !== "undefined") {
+  onUnauthorized(() => {
+    ramSendMode = null;
+    for (const listener of listeners) listener();
+  });
+}
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
@@ -37,6 +47,7 @@ function subscribe(listener: () => void) {
 
 // Returns a string literal; Object.is compares by value, so useSyncExternalStore cannot loop.
 function getSnapshot(): ChatSendMode {
+  if (isPrivateStorageSuppressed()) return ramSendMode ?? DEFAULT_CHAT_SEND_MODE;
   return parseMode(getLocalStorageValue(CHAT_SEND_MODE_KEY));
 }
 
@@ -50,7 +61,11 @@ export function useChatSendMode(): ChatSendMode {
 }
 
 export function setChatSendMode(mode: ChatSendMode) {
-  setLocalStorageValue(CHAT_SEND_MODE_KEY, mode);
+  if (isPrivateStorageSuppressed()) {
+    ramSendMode = mode;
+  } else {
+    setLocalStorageValue(CHAT_SEND_MODE_KEY, mode);
+  }
   for (const listener of listeners) listener();
 }
 

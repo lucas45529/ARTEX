@@ -19,7 +19,25 @@ function browser({ protocol = "http:", fetch } = {}) {
   const sessionMap = new Map();
   const cookieWrites = [];
   const fetches = [];
-  const window = { location: { protocol, href: "" } };
+  const listeners = new Map();
+  const window = {
+    location: {
+      protocol,
+      href: "",
+      replaced: "",
+      replace(url) {
+        this.href = url;
+        this.replaced = url;
+      },
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of listeners.get(event.type) ?? []) fn(event);
+    },
+  };
   const document = {
     get cookie() {
       return "";
@@ -32,11 +50,19 @@ function browser({ protocol = "http:", fetch } = {}) {
     getItem: (k) => storage.get(k) ?? null,
     setItem: (k, v) => storage.set(k, v),
     removeItem: (k) => storage.delete(k),
+    get length() {
+      return storage.size;
+    },
+    key: (i) => Array.from(storage.keys())[i] ?? null,
   };
   const sessionStorage = {
     getItem: (k) => sessionMap.get(k) ?? null,
     setItem: (k, v) => sessionMap.set(k, v),
     removeItem: (k) => sessionMap.delete(k),
+    get length() {
+      return sessionMap.size;
+    },
+    key: (i) => Array.from(sessionMap.keys())[i] ?? null,
   };
   const fetchStub = async (url, init) => {
     fetches.push({ url, init, hrefAtCall: window.location.href });
@@ -56,6 +82,7 @@ function loadAuth(b, { env = {}, withSessionStorage = true } = {}) {
     ...(withSessionStorage ? { sessionStorage: b.sessionStorage } : {}),
     fetch: b.fetch,
     AbortSignal,
+    Event,
   });
   return exports.auth;
 }
@@ -72,6 +99,11 @@ function loadApi(b, { onSSE } = {}) {
     fetch: b.fetch,
     AbortSignal,
     URLSearchParams,
+    FormData: class {
+      append() {
+        // Test stub.
+      }
+    },
     require(name) {
       if (name === "@/lib/mock/enabled") return { MOCK: false };
       if (name === "@/lib/mock/handler") return { mockHandle: () => assert.fail("unexpected mock request") };
@@ -447,4 +479,96 @@ test("deleteChatUpload sends DELETE /api/chat/upload with scope, id, and name", 
   assert.equal(b.fetches[0].url, "/api/chat/upload?scope=session&id=conv-42&name=notes+1.txt");
   assert.equal(b.fetches[0].init.method, "DELETE");
   assert.equal(b.fetches[0].init.headers.Authorization, "Bearer synthetic-session");
+});
+
+test("clearToken and endSession wipe sensitive localStorage/sessionStorage keys and use location.replace", async () => {
+  const b = browser({
+    fetch: async (url) => (url === "/api/auth/logout" ? { ok: true, status: 200 } : { ok: false, status: 401 }),
+  });
+  const auth = loadAuth(b);
+  const { api, onUnauthorized } = loadApi(b);
+  let unauthorizedCount = 0;
+  onUnauthorized(() => {
+    unauthorizedCount++;
+  });
+
+  const sensitiveKeys = [
+    "artex.chat.last-conversation",
+    "artex.chat.collapsed-agents",
+    "artex-active-company",
+    "artex_task_list_filters",
+    "artex_finding_list_preferences",
+    "artex_task_list_sort",
+    "artex_task_findings_sort",
+    "traffic-sort",
+    "artex-update-dismissed",
+  ];
+  for (const key of sensitiveKeys) b.storage.set(key, "sensitive");
+  b.storage.set("artex.locale", "zh-CN");
+  b.sessionMap.set("artex_studio_text_profile:1", "4");
+  b.sessionMap.set("artex_studio_text_profile:2", "9");
+  auth.setToken("tok-1");
+
+  await auth.clearToken();
+  assert.equal(unauthorizedCount, 1);
+  for (const key of sensitiveKeys) assert.equal(b.storage.has(key), false, `${key} should be cleared`);
+  assert.equal(b.storage.get("artex.locale"), "zh-CN", "locale preference stays across normal logout");
+  assert.equal(b.sessionMap.has("artex_studio_text_profile:1"), false);
+  assert.equal(b.sessionMap.has("artex_studio_text_profile:2"), false);
+  assert.equal(b.sessionMap.get("artex_logged_out"), "1");
+
+  // Direct 401 via API wipes keys and uses location.replace('/login').
+  b.storage.set("artex-active-company", "secret-co");
+  b.sessionMap.set("artex_studio_text_profile:7", "3");
+  auth.setToken("tok-2", { explicit: true });
+  await assert.rejects(api.report("t-1"), /Unauthorized/);
+  assert.equal(b.storage.has("artex-active-company"), false);
+  assert.equal(b.sessionMap.has("artex_studio_text_profile:7"), false);
+  assert.equal(b.window.location.replaced, "/login");
+});
+
+test("getAuthStatus throws 401 and clears session on HTTP 401", async () => {
+  const b = browser({
+    fetch: async (url) => (url === "/api/auth/logout" ? { ok: true, status: 200 } : { ok: false, status: 401 }),
+  });
+  const auth = loadAuth(b);
+  auth.setToken("tok");
+  b.storage.set("artex.chat.last-conversation", "12");
+  await assert.rejects(auth.getAuthStatus(), (err) => err.status === 401);
+  assert.equal(auth.getToken(), null);
+  assert.equal(b.storage.has("artex.chat.last-conversation"), false);
+});
+
+test("all direct fetch endpoints end the session on HTTP 401", async () => {
+  const calls = [
+    (api) => api.workspaceUpload("", [{ name: "a.txt" }]),
+    (api) => api.workspaceDownload("a.txt"),
+    (api) => api.exportFindings({ format: "json", scope: "all" }),
+    (api) => api.downloadFindingTrafficBody("f1", "b1", "request"),
+    (api) => api.trafficBlob("deadbeef"),
+    (api) => api.report("t-1"),
+    (api) => api.chatUpload("task", "t-1", [{ name: "a.txt", size: 10 }]),
+    (api) => api.uploadSkill({ name: "s.zip" }),
+    (api) => api.interceptGetToolConfig(),
+    (api) => api.interceptSetToolConfig(["bash"]),
+    (api) => api.logsHistory(0, 50),
+  ];
+  for (const invoke of calls) {
+    const b = browser({
+      fetch: async (url) =>
+        url === "/api/auth/logout" ? { ok: true, status: 200 } : { ok: false, status: 401, json: async () => ({}) },
+    });
+    const { api, onUnauthorized } = loadApi(b);
+    let wiped = false;
+    onUnauthorized(() => {
+      wiped = true;
+    });
+    b.storage.set("artex_token", "synthetic-session");
+    b.storage.set("artex.chat.last-conversation", "99");
+    await assert.rejects(invoke(api), /Unauthorized/);
+    assert.equal(wiped, true);
+    assert.equal(b.storage.has("artex_token"), false);
+    assert.equal(b.storage.has("artex.chat.last-conversation"), false);
+    assert.equal(b.window.location.replaced, "/login");
+  }
 });

@@ -49,7 +49,7 @@ import {
 import { formatShortDateTime, formatTokens } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { t } from "@/i18n";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
 import type { LLMRecordItem, LLMRecordDetail, LLMTask } from "@/lib/types";
 
 function fmtLatency(ms: number) {
@@ -153,6 +153,15 @@ export default function LLMRecordsPage() {
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
+
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      setRecords([]);
+      setTotal(0);
+      setDetail(null);
+      setTasks([]);
+    });
+  }, []);
 
   // Load recording toggle state on mount.
   React.useEffect(() => {

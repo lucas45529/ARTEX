@@ -124,8 +124,9 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { intlLocale, t } from "@/i18n";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { setVisibleInterval } from "@/lib/polling";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { usePrivateSession } from "@/lib/private-session-context";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
   AssetInterceptRuleInput,
@@ -299,6 +300,7 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
 export default function TasksPage() {
   // The sidebar's company switcher: the server returns only the tasks scoped to it.
   const companyId = useActiveCompanyID();
+  const { privateMode, statusKnown } = usePrivateSession();
   const [activeTab, setActiveTab] = useQueryState("tab", "current", ["current", "archived"]);
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
@@ -321,33 +323,44 @@ export default function TasksPage() {
   const [movingCategory, setMovingCategory] = React.useState(false);
 
   React.useEffect(() => {
-    const raw = getLocalStorageValue(TASK_FILTER_PREFERENCE_KEY);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as { status?: unknown; category?: unknown };
-        if (parsed.status === "all" || STATUS_OPTIONS.some((option) => option.value === parsed.status)) {
-          setStatusFilter(parsed.status as TaskStatus | "all");
-        }
-        if (
-          typeof parsed.category === "string" &&
-          (parsed.category === "all" || parsed.category === UNCATEGORIZED_VALUE || /^\d+$/.test(parsed.category))
-        ) {
-          setCategoryFilter(parsed.category);
-        }
-      } catch {
-        // Ignore malformed or legacy preferences and retain the defaults.
-      }
-    }
-    setFiltersHydrated(true);
+    return onUnauthorized(() => {
+      setTasks([]);
+      setCategories([]);
+      setCategoriesLoaded(false);
+    });
   }, []);
 
   React.useEffect(() => {
-    if (!filtersHydrated) return;
+    if (!statusKnown) return;
+    if (!privateMode) {
+      const raw = getLocalStorageValue(TASK_FILTER_PREFERENCE_KEY);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as { status?: unknown; category?: unknown };
+          if (parsed.status === "all" || STATUS_OPTIONS.some((option) => option.value === parsed.status)) {
+            setStatusFilter(parsed.status as TaskStatus | "all");
+          }
+          if (
+            typeof parsed.category === "string" &&
+            (parsed.category === "all" || parsed.category === UNCATEGORIZED_VALUE || /^\d+$/.test(parsed.category))
+          ) {
+            setCategoryFilter(parsed.category);
+          }
+        } catch {
+          // Ignore malformed or legacy preferences and retain the defaults.
+        }
+      }
+    }
+    setFiltersHydrated(true);
+  }, [privateMode, statusKnown]);
+
+  React.useEffect(() => {
+    if (!filtersHydrated || !statusKnown || privateMode) return;
     setLocalStorageValue(
       TASK_FILTER_PREFERENCE_KEY,
       JSON.stringify({ status: statusFilter, category: categoryFilter }),
     );
-  }, [categoryFilter, filtersHydrated, statusFilter]);
+  }, [categoryFilter, filtersHydrated, privateMode, statusFilter, statusKnown]);
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -3176,8 +3189,38 @@ function CreateTaskSheet({
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
   const draftIdRef = React.useRef<string>("");
+  const uploadedNamesRef = React.useRef<string[]>([]);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
+
+  const cleanupStagingUploads = React.useCallback(() => {
+    const draftId = draftIdRef.current;
+    const names = uploadedNamesRef.current;
+    draftIdRef.current = "";
+    uploadedNamesRef.current = [];
+    setUploadCount(0);
+    if (!draftId || names.length === 0) return;
+    for (const uploadName of names) {
+      if (uploadName) {
+        void api.deleteChatUpload("staging", draftId, uploadName).catch(() => {
+          // Best-effort cleanup of abandoned staging uploads.
+        });
+      }
+    }
+  }, []);
+
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      setName("");
+      setDescription("");
+      setGoal("");
+      setCredentials([]);
+      setInterceptRules([]);
+      draftIdRef.current = "";
+      uploadedNamesRef.current = [];
+      setUploadCount(0);
+    });
+  }, []);
 
   // load LLM profiles once for the create-task profile picker.
   React.useEffect(() => {
@@ -3203,6 +3246,10 @@ function CreateTaskSheet({
     setUploading(true);
     try {
       const r = await api.chatUpload("staging", draftIdRef.current, Array.from(files));
+      const newNames = r.attachments
+        .map((a) => a.name ?? a.path.split("/").pop() ?? "")
+        .filter(Boolean);
+      uploadedNamesRef.current = [...uploadedNamesRef.current, ...newNames];
       setDescription((prev) => appendUploads(prev, r.attachments));
       setUploadCount((n) => n + r.attachments.length);
     } catch (e) {
@@ -3264,6 +3311,7 @@ function CreateTaskSheet({
       setCredentials([]);
       setUploadCount(0);
       draftIdRef.current = "";
+      uploadedNamesRef.current = [];
       setOpen(false);
       onCreated();
     } catch (e) {
@@ -3274,7 +3322,13 @@ function CreateTaskSheet({
   }
 
   return (
-    <Sheet open={open} onOpenChange={setOpen}>
+    <Sheet
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) cleanupStagingUploads();
+        setOpen(next);
+      }}
+    >
       <SheetTrigger asChild>
         <Button size="sm">
           <PlusIcon /> {t("New task")}
@@ -3302,11 +3356,11 @@ function CreateTaskSheet({
               selectedTemplateID={selectedTemplateID}
               onSelectedTemplateIDChange={setSelectedTemplateID}
               onApply={(template) => {
+                cleanupStagingUploads();
                 setDescription(template.description);
                 setGoal(template.goal);
                 setCategoryID(template.category_id ?? undefined);
                 setInterceptRules(template.intercept_rules ?? []);
-                setUploadCount(0);
               }}
               portalContainer={sheetContentRef}
             />

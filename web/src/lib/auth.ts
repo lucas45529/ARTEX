@@ -1,5 +1,20 @@
 const TOKEN_KEY = "artex_token";
 const LOGGED_OUT_KEY = "artex_logged_out";
+export const SESSION_CLEARED_EVENT = "artex:session-cleared";
+
+const SENSITIVE_LOCAL_KEYS = [
+  "artex.chat.last-conversation",
+  "artex.chat.collapsed-agents",
+  "artex-active-company",
+  "artex_task_list_filters",
+  "artex_finding_list_preferences",
+  "artex_task_list_sort",
+  "artex_task_findings_sort",
+  "traffic-sort",
+  "artex-update-dismissed",
+];
+const STUDIO_SELECTION_PREFIX = "artex_studio_text_profile:";
+
 // A logout or cookie request the server does not answer is given up after this
 // long, so the page is not left waiting on it.
 const SESSION_TIMEOUT_MS = 3000;
@@ -46,15 +61,51 @@ export const auth = {
     }
   },
 
+  clearClientStorage(): void {
+    if (typeof localStorage !== "undefined") {
+      try {
+        for (const key of SENSITIVE_LOCAL_KEYS) {
+          localStorage.removeItem(key);
+        }
+      } catch {
+        // localStorage may be unavailable in test or restricted contexts.
+      }
+    }
+    if (typeof sessionStorage !== "undefined") {
+      try {
+        if (typeof sessionStorage.length === "number" && typeof sessionStorage.key === "function") {
+          for (let i = sessionStorage.length - 1; i >= 0; i--) {
+            const key = sessionStorage.key(i);
+            if (key?.startsWith(STUDIO_SELECTION_PREFIX)) {
+              sessionStorage.removeItem(key);
+            }
+          }
+        }
+      } catch {
+        // sessionStorage may be unavailable in test or restricted contexts.
+      }
+    }
+  },
+
   // Forget the session: drop the stored token and have the server expire the
   // HttpOnly cookie, which a script cannot remove itself. Settles even when
   // the server cannot be reached or does not answer in time.
   async clearToken(): Promise<void> {
-    localStorage.removeItem(TOKEN_KEY);
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem(TOKEN_KEY);
+    }
+    this.clearClientStorage();
     try {
       sessionStorage.setItem(LOGGED_OUT_KEY, "1");
     } catch {
       // sessionStorage may be unavailable in test or restricted contexts.
+    }
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      try {
+        window.dispatchEvent(new Event(SESSION_CLEARED_EVENT));
+      } catch {
+        // Ignore in minimal test environments without Event constructor.
+      }
     }
     try {
       await fetch("/api/auth/logout", { method: "POST", signal: AbortSignal.timeout(SESSION_TIMEOUT_MS) });
@@ -68,7 +119,8 @@ export const auth = {
   },
 
   // Query backend auth/session mode status (including RAM-only private mode and
-  // current ephemeral session_id). Returns null when unreachable or invalid.
+  // current ephemeral session_id). Returns null when unreachable or invalid;
+  // throws a 401 error on HTTP 401 after clearing the session.
   async getAuthStatus(): Promise<AuthStatus | null> {
     if (process.env.NEXT_PUBLIC_MOCK === "1") {
       return { initialized: true, private_mode: false };
@@ -80,11 +132,18 @@ export const auth = {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         signal: AbortSignal.timeout(SESSION_TIMEOUT_MS),
       });
+      if (r.status === 401) {
+        await this.clearToken();
+        throw Object.assign(new Error("Unauthorized"), { status: 401 });
+      }
       if (!r.ok) return null;
       const data: unknown = await r.json();
       if (!data || typeof data !== "object" || Array.isArray(data)) return null;
       return data as AuthStatus;
-    } catch {
+    } catch (error) {
+      if (error && typeof error === "object" && (error as { status?: unknown }).status === 401) {
+        throw error;
+      }
       return null;
     }
   },
