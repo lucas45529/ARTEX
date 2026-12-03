@@ -140,6 +140,7 @@ type StatefulTargetGuard struct {
 	mu          sync.Mutex
 	leases      map[string]mutationLease // taskID+"\x00"+host+"\x00"+routePrefix -> lease entry
 	baselines   map[string]bool          // taskID+"\x00"+host -> true once read-only GET completed
+	changed     chan struct{}
 	now         func() time.Time
 	ttl         time.Duration
 	idleRelease time.Duration
@@ -149,8 +150,26 @@ func NewStatefulTargetGuard() *StatefulTargetGuard {
 	return &StatefulTargetGuard{
 		leases:    map[string]mutationLease{},
 		baselines: map[string]bool{},
+		changed:   make(chan struct{}),
 		now:       time.Now,
 	}
+}
+
+func (g *StatefulTargetGuard) notifyChangedLocked() {
+	if g.changed != nil {
+		close(g.changed)
+	}
+	g.changed = make(chan struct{})
+}
+
+func (g *StatefulTargetGuard) changedCh() <-chan struct{} {
+	g.mu.Lock()
+	if g.changed == nil {
+		g.changed = make(chan struct{})
+	}
+	ch := g.changed
+	g.mu.Unlock()
+	return ch
 }
 
 // SetClock overrides the clock used for lease timestamps and staleness checks (tests).
@@ -507,6 +526,9 @@ func (g *StatefulTargetGuard) acquireMutationLeasesForRoutes(taskID string, rout
 		}
 		delete(g.leases, p.key)
 	}
+	if len(toPreempt) > 0 {
+		g.notifyChangedLocked()
+	}
 
 	for _, k := range selfRefresh {
 		if entry, ok := g.leases[k]; ok && entry.intentID == intentID {
@@ -633,6 +655,7 @@ func (g *StatefulTargetGuard) WaitForMutationLeaseForRoute(ctx context.Context, 
 	}
 
 	for {
+		ch := g.changedCh()
 		res, done := tryOnce()
 		if done {
 			return res
@@ -651,6 +674,8 @@ func (g *StatefulTargetGuard) WaitForMutationLeaseForRoute(ctx context.Context, 
 			timer.Stop()
 			res, _ = tryOnce()
 			return res
+		case <-ch:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
@@ -739,11 +764,16 @@ func (g *StatefulTargetGuard) ReleaseIntent(taskID string, intentID int64) {
 		return
 	}
 	prefix := taskID + "\x00"
+	released := false
 	g.mu.Lock()
 	for k, entry := range g.leases {
 		if strings.HasPrefix(k, prefix) && entry.intentID == intentID {
 			delete(g.leases, k)
+			released = true
 		}
+	}
+	if released {
+		g.notifyChangedLocked()
 	}
 	g.mu.Unlock()
 }
@@ -955,10 +985,14 @@ func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessa
 		}
 	}
 	if acquired, st := g.acquireMutationLeasesForRoutes(actor.TaskID, routes, actor.IntentID); !acquired {
+		waitHint := fmt.Sprintf("wait_for_lease(host=%q)", st.Host)
+		if st.RoutePrefix != "" && st.RoutePrefix != "*" {
+			waitHint = fmt.Sprintf("wait_for_lease(host=%q, route_prefix=%q)", st.Host, st.RoutePrefix)
+		}
 		return fmt.Errorf(
 			"mutation lease for host %s (route %s) is held by intent #%d (held %ds, last heartbeat %ds ago, last mutation %ds ago, ttl %ds, idle release %ds); "+
-				"call lease_status or wait_for_lease (never sleep in Bash), do read-only work on this host, or report blocked if it remains stuck",
-			st.Host, st.RoutePrefix, st.HolderIntentID, st.AgeSeconds, st.LastHeartbeatAgeSeconds, st.LastMutationAgeSeconds, st.TTLSeconds, st.IdleReleaseSeconds,
+				"call lease_status or %s (never sleep in Bash), do read-only work on this host, or report blocked if it remains stuck",
+			st.Host, st.RoutePrefix, st.HolderIntentID, st.AgeSeconds, st.LastHeartbeatAgeSeconds, st.LastMutationAgeSeconds, st.TTLSeconds, st.IdleReleaseSeconds, waitHint,
 		)
 	}
 	return nil

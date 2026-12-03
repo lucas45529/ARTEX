@@ -149,6 +149,7 @@ func NewShellOpen() CoreTool {
 		case "interactive":
 			by := s.waitComplete(ctx, quiet, grace, ms(0, sessWaitCapMs), pr, "")
 			out, cur, _ := s.readSince(0, 0, sessDefReadByte*4, false)
+			s.setReadCursor(cur)
 			return jsonResult(map[string]any{"session_id": s.id, "state": "running", "done_by": by, "output": out, "cursor": cur, "running": s.running()})
 		case "dispatch":
 			go m.dispatchWaiter(s, quiet, grace, ms(0, sessWaitCapMs))
@@ -202,7 +203,7 @@ func NewShellSend() CoreTool {
 		if !s.running() {
 			return Errorf("session has ended (exit " + fmtExit(s.exit()) + "); use shell_read to read the tail of the output, or shell_close"), nil
 		}
-		before := s.total
+		before := s.totalBytes()
 		// build & write input in order: text, submit(\r), keys, hex, paste
 		var payload []byte
 		if a.Text != "" {
@@ -244,6 +245,7 @@ func NewShellSend() CoreTool {
 		}
 		by := s.waitComplete(ctx, ms(a.QuietMs, sessDefQuietMs), 0, ms(a.TimeoutMs, sessWaitCapMs), pr, "")
 		out, cur, omitted := s.readSince(before, 0, sessDefReadByte, false)
+		s.setReadCursor(cur)
 		return jsonResult(map[string]any{"session_id": s.id, "output": out, "done_by": by, "cursor": cur, "running": s.running(), "omitted": omitted})
 	})
 }

@@ -180,12 +180,13 @@ func (p *Pool) order(ctx context.Context, req llm.CompletionRequest) []*Member {
 	if len(open) == 0 {
 		return p.members[:1] // last resort: probe the head rather than stall
 	}
-	ordered := rotateGroups(open, p.rr.Add(1)-1)
-	if key := ShardKeyFrom(ctx); key != "" && len(ordered) > 1 {
-		off := int(uint64(stableShard(key)) % uint64(len(ordered)))
-		ordered = append(ordered[off:], ordered[:off]...)
+	var seed uint64
+	if key := ShardKeyFrom(ctx); key != "" {
+		seed = uint64(stableShard(key))
+	} else {
+		seed = p.rr.Add(1) - 1
 	}
-	return ordered
+	return rotateGroups(open, seed)
 }
 
 // rotateGroups rotates each run of equal-ranked members by n, so profiles sharing

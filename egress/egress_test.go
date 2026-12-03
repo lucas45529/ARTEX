@@ -278,3 +278,43 @@ func TestUserAgentAndEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestCanceledWaitAndAcquireRefundTokens(t *testing.T) {
+	// Drain the single burst token, then cancel 10 waiters in acquire and 10 in
+	// Wait. Without refund, h.tokens would be driven to -20 (~20s debt at 1 RPS).
+	// With refund, tokens recover back to ~0 and stay capped at Burst.
+	p := Profile{Name: "test", RPS: 1, Burst: 1, MaxPerHost: 20, MaxGlobal: 20}
+	g := New(p)
+	const host = "refund.example"
+
+	rel, err := g.acquire(context.Background(), host)
+	if err != nil {
+		t.Fatalf("initial acquire: %v", err)
+	}
+	rel()
+
+	for range 10 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := g.acquire(ctx, host); err == nil {
+			t.Fatal("expected canceled acquire to fail")
+		}
+	}
+	for range 10 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := g.Wait(ctx, host); err == nil {
+			t.Fatal("expected canceled Wait to fail")
+		}
+	}
+
+	g.mu.Lock()
+	tokens := g.hosts[host].tokens
+	g.mu.Unlock()
+	if tokens < -0.5 {
+		t.Fatalf("canceled workers drove tokens deeply negative: %v (want >= -0.5)", tokens)
+	}
+	if tokens > float64(p.Burst) {
+		t.Fatalf("refund drove tokens %v above Burst %d", tokens, p.Burst)
+	}
+}

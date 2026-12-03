@@ -2,8 +2,11 @@ package tool
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -130,4 +133,140 @@ func TestReadSinceIncremental(t *testing.T) {
 	if out2 != "line3\n" {
 		t.Fatalf("incremental got %q", out2)
 	}
+}
+
+func TestShellSendAndOpenAdvanceReadCursor(t *testing.T) {
+	if !ptySupported() {
+		t.Skip("no PTY on this platform")
+	}
+	m, err := NewManager("test-cursor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Cleanup()
+	tc := &ToolContext{Tasks: m}
+	ctx := context.Background()
+
+	// Interactive shell_open prints startup banner and advances cursor past it.
+	openArgs, _ := json.Marshal(map[string]any{
+		"command":          `printf 'BOOT_BANNER\n'; exec cat`,
+		"mode":             "interactive",
+		"quiet_ms":         150,
+		"startup_grace_ms": 150,
+	})
+	openRes, err := NewShellOpen().Call(ctx, openArgs, tc)
+	if err != nil || openRes.IsError {
+		t.Fatalf("shell_open failed: err=%v res=%s", err, openRes.Flatten())
+	}
+	var opened struct {
+		SessionID string `json:"session_id"`
+		Output    string `json:"output"`
+		Cursor    int64  `json:"cursor"`
+	}
+	if err := json.Unmarshal([]byte(openRes.Flatten()), &opened); err != nil {
+		t.Fatalf("unmarshal open: %v (%s)", err, openRes.Flatten())
+	}
+	if !strings.Contains(opened.Output, "BOOT_BANNER") {
+		t.Fatalf("expected BOOT_BANNER in open output, got %q", opened.Output)
+	}
+
+	// Subsequent shell_read must not replay BOOT_BANNER.
+	readRes, _ := NewShellRead().Call(ctx, []byte(fmt.Sprintf(`{"session_id":%q}`, opened.SessionID)), tc)
+	if readRes.IsError {
+		t.Fatalf("shell_read after open failed: %s", readRes.Flatten())
+	}
+	var readAfterOpen struct {
+		Output string `json:"output"`
+		Cursor int64  `json:"cursor"`
+	}
+	_ = json.Unmarshal([]byte(readRes.Flatten()), &readAfterOpen)
+	if strings.Contains(readAfterOpen.Output, "BOOT_BANNER") {
+		t.Fatalf("shell_read replayed startup output: %q", readAfterOpen.Output)
+	}
+
+	// shell_send with wait=true returns incremental output and advances read cursor.
+	sendArgs, _ := json.Marshal(map[string]any{
+		"session_id": opened.SessionID,
+		"text":       "PING_ONCE",
+		"submit":     true,
+		"wait":       true,
+		"quiet_ms":   150,
+		"timeout_ms": 3000,
+	})
+	sendRes, err := NewShellSend().Call(ctx, sendArgs, tc)
+	if err != nil || sendRes.IsError {
+		t.Fatalf("shell_send failed: err=%v res=%s", err, sendRes.Flatten())
+	}
+	var sent struct {
+		Output string `json:"output"`
+		Cursor int64  `json:"cursor"`
+	}
+	_ = json.Unmarshal([]byte(sendRes.Flatten()), &sent)
+	if !strings.Contains(sent.Output, "PING_ONCE") {
+		t.Fatalf("expected PING_ONCE in shell_send output, got %q", sent.Output)
+	}
+
+	// Subsequent shell_read must not replay PING_ONCE.
+	readRes2, _ := NewShellRead().Call(ctx, []byte(fmt.Sprintf(`{"session_id":%q}`, opened.SessionID)), tc)
+	if readRes2.IsError {
+		t.Fatalf("shell_read after send failed: %s", readRes2.Flatten())
+	}
+	var readAfterSend struct {
+		Output string `json:"output"`
+		Cursor int64  `json:"cursor"`
+	}
+	_ = json.Unmarshal([]byte(readRes2.Flatten()), &readAfterSend)
+	if strings.Contains(readAfterSend.Output, "PING_ONCE") {
+		t.Fatalf("shell_read replayed duplicate scrollback after shell_send: %q", readAfterSend.Output)
+	}
+}
+
+func TestPtySessionTotalBytesRaceStress(t *testing.T) {
+	if !ptySupported() {
+		t.Skip("no PTY on this platform")
+	}
+	m, err := NewManager("test-race-stress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Cleanup()
+	s, err := m.openSession("cat", "", nil, 24, 80, "hands-free", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := &ToolContext{Tasks: m}
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			sendArgs, _ := json.Marshal(map[string]any{
+				"session_id": s.id,
+				"text":       fmt.Sprintf("msg-%d", i),
+				"submit":     true,
+				"wait":       false,
+			})
+			_, _ = NewShellSend().Call(ctx, sendArgs, tc)
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			_ = s.totalBytes()
+			_, cur, _ := s.readSince(s.readCursor(), 50, 4096, false)
+			s.setReadCursor(cur)
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 30 {
+			_, _ = NewShellRead().Call(ctx, []byte(fmt.Sprintf(`{"session_id":%q}`, s.id)), tc)
+			time.Sleep(3 * time.Millisecond)
+		}
+	}()
+	wg.Wait()
 }

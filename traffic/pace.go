@@ -3,7 +3,10 @@ package traffic
 import (
 	"context"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/egress"
@@ -38,6 +41,47 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if _, marked := s.paced.Load(id); marked {
 		pace(f)
 	}
+}
+
+// Responseheaders feeds observed target status codes and Retry-After headers
+// from paced client connections back into the egress governor so adaptive AIMD
+// and 429/503 backoff apply to proxied Bash/Python traffic as well.
+func (s *sink) Responseheaders(f *mproxy.Flow) {
+	if f == nil || f.Request == nil || f.Response == nil || f.Request.URL == nil {
+		return
+	}
+	if f.Request.Method == http.MethodConnect {
+		return
+	}
+	if f.ConnContext == nil || f.ConnContext.ClientConn == nil {
+		return
+	}
+	if _, marked := s.paced.Load(f.ConnContext.ClientConn.Id); !marked {
+		return
+	}
+	host := egress.HostKey(f.Request.URL)
+	egress.ObserveResponse(host, f.Response.StatusCode, parseRetryAfter(f.Response.Header))
+}
+
+func parseRetryAfter(h http.Header) time.Duration {
+	if h == nil {
+		return 0
+	}
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return 0
+	}
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+		maxSec := int64(math.MaxInt64 / int64(time.Second))
+		if n > maxSec {
+			return time.Duration(math.MaxInt64)
+		}
+		return time.Duration(n) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		return max(time.Until(t), 0)
+	}
+	return 0
 }
 
 // ClientDisconnected forgets a closed connection's mark, and asks for a sweep

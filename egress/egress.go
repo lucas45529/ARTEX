@@ -206,6 +206,9 @@ func HostKey(u *url.URL) string {
 }
 
 func (g *Governor) jitterBound(h *hostState) time.Duration {
+	if h.rps <= 0 {
+		return 0
+	}
 	return min(time.Duration(g.p.Jitter/h.rps*float64(time.Second)), MaxJitter)
 }
 
@@ -232,7 +235,7 @@ func (g *Governor) acquire(ctx context.Context, key string) (release func(), err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if err = sleep(ctx, g.reserve(h)+g.jitter(h)); err == nil {
+	if err = sleep(ctx, g.reserveWithJitter(h)); err == nil {
 		select {
 		case g.global <- struct{}{}:
 		case <-ctx.Done():
@@ -240,6 +243,7 @@ func (g *Governor) acquire(ctx context.Context, key string) (release func(), err
 		}
 	}
 	if err != nil {
+		g.refund(h)
 		<-h.slots
 		return nil, err
 	}
@@ -254,14 +258,24 @@ func (g *Governor) acquire(ctx context.Context, key string) (release func(), err
 	}, nil
 }
 
-// reserve takes a token from h and returns how long to wait for it.
-func (g *Governor) reserve(h *hostState) time.Duration {
+// reserveWithJitter takes a token from h and returns how long to wait for it
+// plus jitter, computing both under g.mu so h.rps is never read unlocked.
+func (g *Governor) reserveWithJitter(h *hostState) time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
 	h.tokens = min(float64(g.p.Burst), h.tokens+now.Sub(h.last).Seconds()*h.rps) - 1
 	h.last = now
-	return max(time.Duration(-h.tokens/h.rps*float64(time.Second)), h.notBefore.Sub(now), 0)
+	wait := max(time.Duration(-h.tokens/h.rps*float64(time.Second)), h.notBefore.Sub(now), 0)
+	return wait + g.jitter(h)
+}
+
+// refund restores 1 token (capped at Burst) when a caller cancels before
+// sending, preventing canceled workers from driving h.tokens deeply negative.
+func (g *Governor) refund(h *hostState) {
+	g.mu.Lock()
+	h.tokens = min(float64(g.p.Burst), h.tokens+1)
+	g.mu.Unlock()
 }
 
 func (g *Governor) reward(host string) {
@@ -271,6 +285,9 @@ func (g *Governor) reward(host string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	h := g.hosts[host]
+	if h == nil {
+		return
+	}
 	h.rps = min(g.p.MaxRPS, h.rps+0.5)
 }
 
@@ -281,7 +298,55 @@ func (g *Governor) punish(host string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	h := g.hosts[host]
+	if h == nil {
+		return
+	}
 	h.rps = max(g.p.MinRPS, h.rps/2)
+}
+
+// ObserveResponse applies adaptive AIMD rate adjustments and 429/503 backoff
+// for hostKey on the current governor. See Governor.ObserveResponse.
+func ObserveResponse(hostKey string, statusCode int, retryAfter time.Duration) {
+	Current().ObserveResponse(hostKey, statusCode, retryAfter)
+}
+
+// ObserveResponse records an observed HTTP response status (and optional
+// Retry-After duration) for hostKey so callers outside Governor.Transport
+// (such as the recording proxy for Bash/Python traffic) participate in adaptive
+// AIMD (ramping up on 2xx, halving + setting notBefore on 429/503).
+func (g *Governor) ObserveResponse(hostKey string, statusCode int, retryAfter time.Duration) {
+	if g.off() || hostKey == "" {
+		return
+	}
+	switch {
+	case statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable:
+		h := g.host(hostKey)
+		d := retryAfter
+		if d <= 0 {
+			d = g.p.BaseDelay
+		}
+		if g.p.MaxDelay > 0 && d > g.p.MaxDelay {
+			d = g.p.MaxDelay
+		}
+		g.mu.Lock()
+		if g.p.Name == "adaptive" {
+			h.rps = max(g.p.MinRPS, h.rps/2)
+		}
+		if d > 0 {
+			if until := time.Now().Add(d); until.After(h.notBefore) {
+				h.notBefore = until
+			}
+		}
+		g.mu.Unlock()
+	case statusCode >= 200 && statusCode < 300:
+		if g.p.Name != "adaptive" {
+			return
+		}
+		h := g.host(hostKey)
+		g.mu.Lock()
+		h.rps = min(g.p.MaxRPS, h.rps+0.5)
+		g.mu.Unlock()
+	}
 }
 
 // backoff is the wait after a 429/503: Retry-After (seconds or HTTP date), else

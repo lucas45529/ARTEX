@@ -138,6 +138,84 @@ var roleProviderCache = struct {
 	m  map[roleProviderKey]roleProviderEntry
 }{m: map[roleProviderKey]roleProviderEntry{}}
 
+type rolePoolKey struct {
+	srv       weak.Pointer[Server]
+	headID    int64
+	gen       uint64
+	overrides agent.RoleOverrides
+}
+
+var rolePoolCache = struct {
+	mu sync.Mutex
+	m  map[rolePoolKey]*llmpool.Pool
+}{m: map[rolePoolKey]*llmpool.Pool{}}
+
+func (s *Server) cachedPoolChainWithOverrides(headID int64, headProv llm.Provider, headCfg agent.Config, ov agent.RoleOverrides) *llmpool.Pool {
+	if s == nil || s.m == nil || s.m.pg == nil || !s.m.LLMPoolEnabled() {
+		return nil
+	}
+	s.provCacheMu.Lock()
+	generation := s.provCacheGen
+	s.provCacheMu.Unlock()
+
+	key := rolePoolKey{
+		srv:       weak.Make(s),
+		headID:    headID,
+		gen:       generation,
+		overrides: ov,
+	}
+	rolePoolCache.mu.Lock()
+	if pool, ok := rolePoolCache.m[key]; ok {
+		rolePoolCache.mu.Unlock()
+		return pool
+	}
+	rolePoolCache.mu.Unlock()
+
+	pool := s.poolChainWithOverrides(headID, headProv, headCfg, ov)
+	if pool == nil {
+		return nil
+	}
+
+	s.provCacheMu.Lock()
+	curGen := s.provCacheGen
+	s.provCacheMu.Unlock()
+	if curGen != generation {
+		return s.cachedPoolChainWithOverrides(headID, headProv, headCfg, ov)
+	}
+
+	rolePoolCache.mu.Lock()
+	for k := range rolePoolCache.m {
+		ks := k.srv.Value()
+		if ks == nil || (ks == s && k.gen != generation) {
+			delete(rolePoolCache.m, k)
+		}
+	}
+	if existing, exists := rolePoolCache.m[key]; exists {
+		pool = existing
+	} else {
+		rolePoolCache.m[key] = pool
+	}
+	rolePoolCache.mu.Unlock()
+	return pool
+}
+
+func (s *Server) cachedPoolForActiveWithOverrides(activeID int64, prov llm.Provider, cfg agent.Config, ov agent.RoleOverrides) llm.Provider {
+	if pool := s.cachedPoolChainWithOverrides(activeID, prov, cfg, ov); pool != nil {
+		return pool
+	}
+	return prov
+}
+
+func (s *Server) cachedPoolForBindingWithOverrides(id int64, prov llm.Provider, cfg agent.Config, ov agent.RoleOverrides) llm.Provider {
+	if s.m == nil || !s.m.LLMPoolEnabled() || !s.m.LLMPoolBindFallback() {
+		return prov
+	}
+	if pool := s.cachedPoolChainWithOverrides(id, prov, cfg, ov); pool != nil {
+		return pool
+	}
+	return prov
+}
+
 func (s *Server) wrapRoleProvider(prov llm.Provider, cfg agent.Config, profileID int64, profName string) llm.Provider {
 	if s != nil && s.m != nil {
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
@@ -435,7 +513,7 @@ func (r *taskLLMRuntime) dedicatedCompactorProfile() (taskLLMSelection, bool) {
 	if !ok {
 		return taskLLMSelection{}, false
 	}
-	wrapped := r.s.poolForBinding(id, prov, cfg)
+	wrapped := r.s.cachedPoolForBindingWithOverrides(id, prov, cfg, agent.RoleOverrides{})
 	var t *Task
 	if r.s.m != nil && r.taskID != "" {
 		t, _ = r.s.m.Task(r.taskID)
@@ -471,7 +549,7 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	if prov, cfg, id, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		if !ov.IsZero() {
 			if p, overriddenCfg, ok := r.s.providerForProfileWithOverrides(id, ov); ok {
-				prov = r.s.poolForBindingWithOverrides(id, p, overriddenCfg, ov)
+				prov = r.s.cachedPoolForBindingWithOverrides(id, p, overriddenCfg, ov)
 				cfg = overriddenCfg
 			}
 		}
@@ -519,7 +597,7 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	if !ov.IsZero() {
 		if id > 0 {
 			if p, overriddenCfg, ok := r.s.providerForProfileWithOverrides(id, ov); ok {
-				prov = r.s.poolForActiveWithOverrides(id, p, overriddenCfg, ov)
+				prov = r.s.cachedPoolForActiveWithOverrides(id, p, overriddenCfg, ov)
 				cfg = overriddenCfg
 			}
 		} else if cfg.Format != "" && (!cfg.NeedsAPIKey() || cfg.APIKey != "") {
@@ -948,7 +1026,16 @@ func isRetryableStreamError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if isQuotaExhaustedError(err) {
+	if errors.Is(err, llmpool.ErrExhausted) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, agent.ErrNoaBudget) ||
+		errors.Is(err, agent.ErrGoalDecompositionNoProvider) ||
+		errors.Is(err, agent.ErrGoalDecompositionContract) ||
+		errors.Is(err, agent.ErrGoalDecompositionEmptyInput) ||
+		errors.Is(err, agent.ErrPlannerEmptyContext) ||
+		isTaskLLMRuntimeError(err) ||
+		isQuotaExhaustedError(err) {
 		return false
 	}
 	s := strings.ToLower(err.Error())
@@ -1027,7 +1114,7 @@ func (s *Server) agentBindingProvider(agentKey string) (llm.Provider, agent.Conf
 	if !ok {
 		return nil, agent.Config{}, 0, false
 	}
-	return s.poolForBinding(*id, prov, cfg), cfg, *id, true
+	return s.cachedPoolForBindingWithOverrides(*id, prov, cfg, agent.RoleOverrides{}), cfg, *id, true
 }
 
 // globalProvider returns the process-wide provider (persisted active profile or
