@@ -886,7 +886,7 @@ WHERE key='add_task_scope' AND system AND description=$2`, seed.Desc, oldTaskSco
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v9_task_state_handoff"
+	const flag = "tool_schema_refresh_v10_intent_coverage"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -905,7 +905,16 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//   - list_facts: now paginated with new limit/before/q params; the empty schema already seeded in old DBs would otherwise
 	//     show "no parameters" on the tools page, and the model would never see those param descriptions.
 	//   - list_worker_traces: now lists paused works and names the ones waiting for an operator reply.
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "list_worker_traces": true}
+	//   - add_intent: exposes current hypothesis/capability/lease parameters (hypothesis_id, new_evidence, reopen_reason, gains, consumes, wait_for_lease).
+	//   - record_coverage: exposes discovery_artifact and current coverage entry schema.
+	refreshBuiltin := map[string]bool{
+		"goal_met":           true,
+		"insert_assets":      true,
+		"list_facts":         true,
+		"list_worker_traces": true,
+		"add_intent":         true,
+		"record_coverage":    true,
+	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
 			continue

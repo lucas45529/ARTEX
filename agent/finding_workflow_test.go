@@ -3,9 +3,13 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -142,5 +146,376 @@ func TestFindingWorkflowToolsTrafficCaptureOffNotice(t *testing.T) {
 				t.Fatalf("binding=%v %s: unexpected capture-off notice when capture is ON", binding, tool.Name())
 			}
 		}
+	}
+}
+
+type stubActivityReader struct {
+	nodes   map[int64]*db.Node
+	acts    []db.Activity
+	details map[int64]string
+}
+
+func (s *stubActivityReader) GetNode(id int64) (*db.Node, error) {
+	return s.nodes[id], nil
+}
+
+func (s *stubActivityReader) ActivityList(nodeID *int64, sinceID int64, limit int) ([]db.Activity, int64, error) {
+	var out []db.Activity
+	cursor := sinceID
+	for _, a := range s.acts {
+		if nodeID != nil && (a.NodeID == nil || *a.NodeID != *nodeID) {
+			continue
+		}
+		if a.ID <= sinceID {
+			continue
+		}
+		out = append(out, a)
+		if a.ID > cursor {
+			cursor = a.ID
+		}
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, cursor, nil
+}
+
+func (s *stubActivityReader) ActivityByIDs(ids []int64) ([]db.Activity, error) {
+	want := map[int64]bool{}
+	for _, id := range ids {
+		want[id] = true
+	}
+	var out []db.Activity
+	for _, a := range s.acts {
+		if !want[a.ID] {
+			continue
+		}
+		cp := a
+		if d, ok := s.details[a.ID]; ok {
+			cp.Detail = d
+		}
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+type stubAssetReader struct {
+	assets map[int64]*db.Asset
+}
+
+func (s *stubAssetReader) GetByIDs(ids []int64) ([]*db.Asset, error) {
+	var out []*db.Asset
+	for _, id := range ids {
+		if a := s.assets[id]; a != nil {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+type stubTrafficLookup struct {
+	byHost map[string][]RecentTrafficExchange
+}
+
+func (s *stubTrafficLookup) SearchHostTraffic(_ context.Context, host string, _ int) ([]RecentTrafficExchange, error) {
+	return append([]RecentTrafficExchange(nil), s.byHost[strings.ToLower(host)]...), nil
+}
+
+type stubTrafficBinder struct {
+	findingID int64
+	refs      []db.TrafficRef
+	err       error
+	calls     int
+}
+
+func (s *stubTrafficBinder) Bind(_ context.Context, findingID int64, refs []db.TrafficRef) (*db.FindingTraffic, error) {
+	s.calls++
+	s.findingID = findingID
+	s.refs = append([]db.TrafficRef(nil), refs...)
+	if s.err != nil {
+		return nil, s.err
+	}
+	bindings := make([]db.FindingTrafficBinding, 0, len(refs))
+	for i, r := range refs {
+		bindings = append(bindings, db.FindingTrafficBinding{
+			ID:        int64(i + 1),
+			FindingID: findingID,
+			Role:      r.Role,
+			Note:      r.Note,
+			Position:  i,
+			Snapshot:  db.TrafficEvidenceSnapshot{SourceTrafficID: r.TrafficID},
+		})
+	}
+	return &db.FindingTraffic{
+		FindingID: findingID,
+		Version:   1,
+		Bindings:  bindings,
+	}, nil
+}
+
+func TestFindingWorkflowAutoBindRecentFindingTrafficWhenCaptureOn(t *testing.T) {
+	oldCapture := TrafficCaptureEnabled()
+	SetTrafficCaptureEnabled(func() bool { return true })
+	t.Cleanup(func() { SetTrafficCaptureEnabled(oldCapture) })
+
+	now := time.Now()
+	intentID := int64(42)
+	actReader := &stubActivityReader{
+		nodes: map[int64]*db.Node{
+			intentID: {ID: intentID, Kind: db.KindIntent},
+		},
+		acts: []db.Activity{
+			{ID: 1, NodeID: &intentID, Kind: "tool_use", Tool: "Bash", CreatedAt: now.Add(-20 * time.Second)},
+			{ID: 2, NodeID: &intentID, Kind: "tool_use", Tool: "Bash", CreatedAt: now.Add(-5 * time.Second)},
+		},
+		details: map[int64]string{
+			1: `{"command":"curl -s http://app.example.test:8080/health"}`,
+			2: `{"command":"curl -s http://app.example.test:8080/api/secret?id=1"}`,
+		},
+	}
+	lookup := &stubTrafficLookup{
+		byHost: map[string][]RecentTrafficExchange{
+			"app.example.test": {
+				{ID: "ex-stale", TS: now.Add(-120 * time.Second).Unix(), Host: "app.example.test", Method: "GET", URL: "http://app.example.test:8080/api/secret?id=1", Status: 200},
+				{ID: "ex-health", TS: now.Add(-19 * time.Second).Unix(), Host: "app.example.test", Method: "GET", URL: "http://app.example.test:8080/health", Status: 200},
+				{ID: "ex-old-secret", TS: now.Add(-6 * time.Second).Unix(), Host: "app.example.test", Method: "GET", URL: "http://app.example.test:8080/api/secret?id=1", Status: 200},
+				{ID: "ex-new-secret", TS: now.Add(-4 * time.Second).Unix(), Host: "app.example.test", Method: "GET", URL: "http://app.example.test:8080/api/secret?id=1", Status: 200},
+				{ID: "ex-wrong-port", TS: now.Add(-2 * time.Second).Unix(), Host: "app.example.test", Method: "GET", URL: "http://app.example.test:9090/api/secret?id=1", Status: 200},
+			},
+		},
+	}
+	binder := &stubTrafficBinder{}
+	assetReader := &stubAssetReader{
+		assets: map[int64]*db.Asset{
+			10: {ID: 10, Domain: "app.example.test"},
+		},
+	}
+
+	ts := NewToolSet(nil, "worker-1")
+	recorded := &db.RecordedFinding{
+		FindingID: 77,
+		NodeID:    88,
+		Traffic:   &db.FindingTraffic{FindingID: 77, Bindings: []db.FindingTrafficBinding{}},
+	}
+	input := db.RecordFindingInput{
+		IntentID: intentID,
+		Summary:  "Unauthenticated secret disclosure on /api/secret",
+		AssetIDs: []int64{10},
+	}
+
+	bound, err := ts.autoBindRecentFindingTrafficWithDeps(t.Context(), input, recorded, actReader, assetReader, binder, lookup)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !bound {
+		t.Fatal("expected AutoBindRecentFindingTraffic to bind matching traffic")
+	}
+	if binder.calls != 1 || binder.findingID != 77 {
+		t.Fatalf("unexpected bind call: calls=%d findingID=%d", binder.calls, binder.findingID)
+	}
+	if len(binder.refs) != 2 {
+		t.Fatalf("expected 2 bound refs (proof + supporting), got %+v", binder.refs)
+	}
+	if binder.refs[0].TrafficID != "ex-new-secret" || binder.refs[0].Role != "proof" {
+		t.Fatalf("primary ref = %+v, want ex-new-secret as proof", binder.refs[0])
+	}
+	if binder.refs[1].TrafficID != "ex-health" || binder.refs[1].Role != "supporting" {
+		t.Fatalf("secondary ref = %+v, want ex-health as supporting", binder.refs[1])
+	}
+	if recorded.Traffic == nil || len(recorded.Traffic.Bindings) != 2 || recorded.Traffic.Version != 1 {
+		t.Fatalf("recorded.Traffic not updated in place: %+v", recorded.Traffic)
+	}
+}
+
+func TestFindingWorkflowAutoBindRecentFindingTrafficGuardsAndPrioritization(t *testing.T) {
+	oldCapture := TrafficCaptureEnabled()
+	t.Cleanup(func() { SetTrafficCaptureEnabled(oldCapture) })
+
+	now := time.Now()
+	intentID := int64(50)
+	beginID := int64(1)
+	actReader := &stubActivityReader{
+		nodes: map[int64]*db.Node{
+			intentID: {ID: intentID, Kind: db.KindIntent},
+			beginID:  {ID: beginID, Kind: db.KindBegin},
+		},
+		acts: []db.Activity{
+			{ID: 1, NodeID: &intentID, Kind: "tool_use", Tool: "WebFetch", CreatedAt: now.Add(-10 * time.Second)},
+			{ID: 2, NodeID: &intentID, Kind: "tool_use", Tool: "Bash", CreatedAt: now.Add(-8 * time.Second)},
+			{ID: 3, NodeID: &intentID, Kind: "tool_use", Tool: "traffic_search", CreatedAt: now.Add(-4 * time.Second)},
+		},
+		details: map[int64]string{
+			1: `{"url":"https://target.example.test/vuln/idor"}`,
+			2: `{"command":"curl -s https://cdn.thirdparty.test/app.js"}`,
+			3: `{"host":"target.example.test","contains":"/other"}`,
+		},
+	}
+	lookup := &stubTrafficLookup{
+		byHost: map[string][]RecentTrafficExchange{
+			"target.example.test": {
+				{ID: "ex-idor", TS: now.Add(-9 * time.Second).Unix(), Host: "target.example.test", Method: "GET", URL: "https://target.example.test/vuln/idor", Status: 200},
+				{ID: "ex-other", TS: now.Add(-3 * time.Second).Unix(), Host: "target.example.test", Method: "GET", URL: "https://target.example.test/other", Status: 200},
+			},
+			"cdn.thirdparty.test": {
+				{ID: "ex-cdn", TS: now.Add(-7 * time.Second).Unix(), Host: "cdn.thirdparty.test", Method: "GET", URL: "https://cdn.thirdparty.test/app.js", Status: 200},
+			},
+		},
+	}
+	assetReader := &stubAssetReader{
+		assets: map[int64]*db.Asset{
+			20: {ID: 20, Type: "root_domain", Domain: "example.test"},
+		},
+	}
+	ts := NewToolSet(nil, "worker-2")
+
+	// 1. Capture OFF -> no-op.
+	SetTrafficCaptureEnabled(func() bool { return false })
+	binderOff := &stubTrafficBinder{}
+	recOff := &db.RecordedFinding{FindingID: 1, NodeID: 2, Traffic: &db.FindingTraffic{FindingID: 1}}
+	if bound, err := ts.autoBindRecentFindingTrafficWithDeps(t.Context(), db.RecordFindingInput{IntentID: intentID, AssetIDs: []int64{20}}, recOff, actReader, assetReader, binderOff, lookup); err != nil || bound || binderOff.calls != 0 {
+		t.Fatalf("capture OFF must not bind: bound=%v err=%v calls=%d", bound, err, binderOff.calls)
+	}
+
+	// 2. Capture nil -> no-op.
+	SetTrafficCaptureEnabled(nil)
+	if bound, err := ts.autoBindRecentFindingTrafficWithDeps(t.Context(), db.RecordFindingInput{IntentID: intentID, AssetIDs: []int64{20}}, recOff, actReader, assetReader, binderOff, lookup); err != nil || bound || binderOff.calls != 0 {
+		t.Fatalf("capture nil must not bind: bound=%v err=%v calls=%d", bound, err, binderOff.calls)
+	}
+
+	SetTrafficCaptureEnabled(func() bool { return true })
+
+	// 3. Already bound -> no-op.
+	recAlready := &db.RecordedFinding{
+		FindingID: 1,
+		Traffic: &db.FindingTraffic{
+			FindingID: 1,
+			Bindings:  []db.FindingTrafficBinding{{ID: 9}},
+		},
+	}
+	if bound, err := ts.autoBindRecentFindingTrafficWithDeps(t.Context(), db.RecordFindingInput{IntentID: intentID}, recAlready, actReader, assetReader, binderOff, lookup); err != nil || bound || binderOff.calls != 0 {
+		t.Fatalf("already-bound finding must not re-bind: bound=%v err=%v calls=%d", bound, err, binderOff.calls)
+	}
+
+	// 4. Non-intent node -> no-op.
+	if bound, err := ts.autoBindRecentFindingTrafficWithDeps(t.Context(), db.RecordFindingInput{IntentID: beginID}, recOff, actReader, assetReader, binderOff, lookup); err != nil || bound || binderOff.calls != 0 {
+		t.Fatalf("non-intent node must not bind: bound=%v err=%v calls=%d", bound, err, binderOff.calls)
+	}
+
+	// 5. Asset filtering rejects cdn.thirdparty.test; summary path /vuln/idor wins over newer /other.
+	binder := &stubTrafficBinder{}
+	rec := &db.RecordedFinding{FindingID: 99, NodeID: 100, Traffic: &db.FindingTraffic{FindingID: 99}}
+	in := db.RecordFindingInput{
+		IntentID: intentID,
+		Summary:  "IDOR confirmed on /vuln/idor",
+		AssetIDs: []int64{20},
+	}
+	bound, err := ts.autoBindRecentFindingTrafficWithDeps(t.Context(), in, rec, actReader, assetReader, binder, lookup)
+	if err != nil || !bound {
+		t.Fatalf("expected bind to succeed: bound=%v err=%v", bound, err)
+	}
+	for _, r := range binder.refs {
+		if r.TrafficID == "ex-cdn" {
+			t.Fatalf("bound out-of-asset exchange ex-cdn: %+v", binder.refs)
+		}
+	}
+	if binder.refs[0].TrafficID != "ex-idor" || binder.refs[0].Role != "proof" {
+		t.Fatalf("expected /vuln/idor prioritized as proof, got %+v", binder.refs)
+	}
+
+	// 6. Bind failure returns non-fatal error and leaves finding intact.
+	failBinder := &stubTrafficBinder{err: errors.New("db lock timeout")}
+	recFail := &db.RecordedFinding{FindingID: 101, Traffic: &db.FindingTraffic{FindingID: 101}}
+	if bound, err := ts.autoBindRecentFindingTrafficWithDeps(t.Context(), in, recFail, actReader, assetReader, failBinder, lookup); err == nil || bound {
+		t.Fatalf("expected non-fatal bind error, got bound=%v err=%v", bound, err)
+	}
+}
+
+func TestFindingWorkflowTrafficStoreLookupRealSQLite(t *testing.T) {
+	tr, err := traffic.Open(t.TempDir(), ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	if err := tr.RecordExternal(traffic.ExternalExchange{
+		Method:       "GET",
+		URL:          "https://Example.TEST/api/flag",
+		Status:       200,
+		ResponseBody: "FLAG{ok}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := (trafficStoreLookup{tr: tr}).SearchHostTraffic(t.Context(), "example.test", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || !strings.EqualFold(rows[0].Host, "example.test") {
+		t.Fatalf("expected 1 exchange for example.test, got %+v", rows)
+	}
+}
+
+func TestFindingWorkflowRefreshBuiltinToolSeedsIntentAndCoverage(t *testing.T) {
+	byKey := map[string]ToolSeed{}
+	for _, sd := range BuiltinToolSeeds() {
+		byKey[sd.Key] = sd
+	}
+
+	intentSeed, ok := byKey["add_intent"]
+	if !ok {
+		t.Fatal("BuiltinToolSeeds missing add_intent")
+	}
+	intentProps, _ := intentSeed.Schema["properties"].(map[string]any)
+	for _, param := range []string{"hypothesis_id", "new_evidence", "reopen_reason", "gains", "consumes", "wait_for_lease"} {
+		if intentProps[param] == nil {
+			t.Fatalf("add_intent seed schema missing parameter %q", param)
+		}
+	}
+
+	covSeed, ok := byKey["record_coverage"]
+	if !ok {
+		t.Fatal("BuiltinToolSeeds missing record_coverage")
+	}
+	covProps, _ := covSeed.Schema["properties"].(map[string]any)
+	for _, param := range []string{"surface", "risk_area", "outcome", "evidence", "reason", "discovery_artifact"} {
+		if covProps[param] == nil {
+			t.Fatalf("record_coverage seed schema missing parameter %q", param)
+		}
+	}
+}
+
+type stubRecorderAndBinder struct {
+	stubTrafficBinder
+}
+
+func (stubRecorderAndBinder) Record(context.Context, db.RecordFindingInput, []db.TrafficRef) (*db.RecordedFinding, error) {
+	return nil, nil
+}
+
+func TestFindingWorkflowAutoBindRecentFindingTrafficPublicHooks(t *testing.T) {
+	oldHook := RecentTrafficLookupHook()
+	t.Cleanup(func() { SetRecentTrafficLookup(oldHook) })
+
+	lookup := &stubTrafficLookup{}
+	SetRecentTrafficLookup(lookup)
+	if RecentTrafficLookupHook() != lookup {
+		t.Fatal("RecentTrafficLookupHook did not return installed lookup")
+	}
+
+	ts := NewToolSet(nil, "worker-hook")
+	rec := &stubRecorderAndBinder{}
+	ts.SetFindingRecorder(rec)
+	binder, resolved := ts.resolveTrafficBinderAndLookup()
+	if binder == nil || resolved != lookup {
+		t.Fatalf("resolveTrafficBinderAndLookup = (%v, %v), want binder and hook lookup", binder, resolved)
+	}
+
+	// Calling exported AutoBindRecentFindingTraffic with nil store degrades cleanly to (false, nil).
+	oldCap := TrafficCaptureEnabled()
+	SetTrafficCaptureEnabled(func() bool { return true })
+	t.Cleanup(func() { SetTrafficCaptureEnabled(oldCap) })
+	bound, err := ts.AutoBindRecentFindingTraffic(t.Context(), db.RecordFindingInput{IntentID: 1}, &db.RecordedFinding{FindingID: 5})
+	if err != nil || bound {
+		t.Fatalf("expected (false, nil) with nil exploration store, got (%v, %v)", bound, err)
 	}
 }
