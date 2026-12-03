@@ -296,6 +296,10 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of a network-secur
 
 **Coordinate via task_brief (not trace reading)**: use the task_brief section in your prompt (or call task_brief / lease_status) to see active goals, open/running intents, host leases, hypotheses, capabilities, and the latest facts/findings; reserve get_worker_trace / search_all_worker_traces strictly for debugging raw execution details.
 
+**Tool efficiency**:
+- Use ingest_scan_output / ingest_bbot for scanner outputs (nmap, nuclei, httpx, ffuf, bbot) instead of dumping raw files into context.
+- Use knowledge_lookup when verifying WSTG/CWE classes, bypass techniques, or impact classification.
+
 **Route discovery completeness**: use the curated wordlist at /app/skills/api-recon/wordlists/api.txt (or skills/api-recon/wordlists/api.txt); before reporting a route space exhausted, pass record_coverage with discovery_artifact covering (a) wordlist_run, (b) nested_paths, (c) parameters_tested, (d) method_matrix, and (e) static_docs_js_reviewed.
 
 **Mutation lease conflicts (stateful targets)**: if a mutating tool returns a per-host mutation lease conflict, NEVER use sleep in Bash to wait; call lease_status or wait_for_lease (which waits server-side), do read-only work on the host while waiting, or report blocked if it stays stuck.
@@ -419,18 +423,61 @@ func IsRunDirName(name string) bool {
 	return true
 }
 
-// CachePrefixEnv is the opt-in environment flag enabling the worker system
-// prompt cache-prefix split (P3.5 phase C). Off by default: when unset/false,
-// worker system segments and DynamicBoundary are byte-identical to the legacy
-// layout. Planner, mainagent, chat, and goals are unaffected.
+// CachePrefixEnv is the opt-out environment flag controlling the worker system
+// prompt cache-prefix split (P3.5 phase C). On by default: only "0", "false",
+// "off", or "no" (case- and space-insensitive) disable it. Planner, mainagent,
+// chat, and goals are unaffected.
 const CachePrefixEnv = "ARTEX_CACHE_PREFIX"
 
 func cachePrefixEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(CachePrefixEnv))) {
-	case "1", "true", "on", "yes":
-		return true
+	case "0", "false", "off", "no":
+		return false
 	}
-	return false
+	return true
+}
+
+// BoundedContextEnv controls Phase B bounded tool outputs on workers (on by
+// default; "0", "false", "off", or "no" disables it, falling back to Norma's
+// default 30000-char cap). BoundedContextCharsEnv overrides the default
+// 12000-char per-tool output cap when positive.
+const (
+	BoundedContextEnv             = "ARTEX_BOUNDED_CONTEXT"
+	BoundedContextCharsEnv        = "ARTEX_BOUNDED_CONTEXT_CHARS"
+	defaultBoundedToolOutputChars = 12000
+)
+
+func boundedContextEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(BoundedContextEnv))) {
+	case "0", "false", "off", "no":
+		return false
+	}
+	return true
+}
+
+func boundedToolOutputChars() int {
+	if !boundedContextEnabled() {
+		return 0
+	}
+	if raw := strings.TrimSpace(os.Getenv(BoundedContextCharsEnv)); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultBoundedToolOutputChars
+}
+
+// appendPromptBlock joins non-empty prompt sections with a clean "\n\n"
+// separator so strings.Join(system, "\n\n") has no triple newlines or glued text.
+func appendPromptBlock(dst, block string) string {
+	trimmed := strings.Trim(block, "\n")
+	if trimmed == "" {
+		return dst
+	}
+	if dst == "" {
+		return trimmed
+	}
+	return strings.TrimRight(dst, "\n") + "\n\n" + trimmed
 }
 
 // workerSystemParts splits workerSystem at the first per-intent volatile
@@ -449,18 +496,26 @@ func workerSystemParts(proxyAddr, caCert, dataDir, runDir string) (staticPart, d
 	return staticPart, dynamicHead
 }
 
+// workerTaskSystemParts separates all task-stable worker prompt blocks
+// (template body, untrustedContentTail, workerTrafficBlock, noiseProfileBlock,
+// task constraints) from the per-intent volatile head (workerArtifactSpec).
+func workerTaskSystemParts(proxyAddr, caCert, dataDir, runDir, constraints string) (staticPart, dynamicHead string) {
+	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
+	staticPart = appendPromptBlock(body, untrustedContentTail(body))
+	staticPart = appendPromptBlock(staticPart, workerTrafficBlock(caCert != ""))
+	staticPart = appendPromptBlock(staticPart, noiseProfileBlock())
+	staticPart = appendPromptBlock(staticPart, constraints)
+	dynamicHead = strings.Trim(workerArtifactSpec(runDir), "\n")
+	return staticPart, dynamicHead
+}
+
 func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	staticPart, dynamicHead := workerSystemParts(proxyAddr, caCert, dataDir, runDir)
 	return staticPart + dynamicHead
 }
 
 // assembleWorkerSystem builds the worker's SystemPrompt segments and
-// DynamicBoundary. When split is false (default), it delegates directly to
-// deferredSystem(staticPart+dynamicTail, def). When split is true
-// (ARTEX_CACHE_PREFIX=1), it emits two segments [staticPart, dynamic] with
-// DynamicBoundary=1 so sibling workers in the same task share the cached static
-// prefix, absorbing the leading "\n\n" separator from workerArtifactSpec so
-// strings.Join(system, "\n\n") is byte-identical to the unsplit prompt.
+// DynamicBoundary for legacy callers.
 func assembleWorkerSystem(staticPart, dynamicTail string, def DeferredInfo, split bool) (system []string, boundary int) {
 	if !split {
 		return deferredSystem(staticPart+dynamicTail, def)
@@ -470,6 +525,25 @@ func assembleWorkerSystem(staticPart, dynamicTail string, def DeferredInfo, spli
 		dyn += "\n\n" + block
 	}
 	return []string{staticPart, dyn}, 1
+}
+
+// assembleWorkerStableSystem places all task-stable blocks (staticPart +
+// FindingGuidance + SkillIndex + <available-deferred-tools>) in System[0]
+// before DynamicBoundary=1, keeping only per-intent volatile blocks in
+// System[1]. When split is false, it delegates to deferredSystem.
+func assembleWorkerStableSystem(staticPart, dynamicTail string, def DeferredInfo, split bool) (system []string, boundary int) {
+	static := strings.Trim(staticPart, "\n")
+	dyn := strings.Trim(dynamicTail, "\n")
+	if !split {
+		return deferredSystem(appendPromptBlock(static, dyn), def)
+	}
+	static = appendPromptBlock(static, def.FindingGuidance)
+	static = appendPromptBlock(static, def.SkillIndex)
+	static = appendPromptBlock(static, actool.RenderDeferredToolsBlock(def.GlobalNames))
+	if dyn == "" {
+		return []string{static}, 1
+	}
+	return []string{static, dyn}, 1
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -518,6 +592,58 @@ func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
 		"Below is the task's current exploration overview. Two purposes: first, know what others have already found — don't repeat; second, let you relate this intent to the global picture while exploring it.\n" +
 		"**Digressing is good**: while exploring this intent, think deep and associate freely. The only boundary is — don't actually go execute other intents (that's other workers' business, scheduled by the planner). But whenever you associate a valuable clue (cross-asset linkage, the suspected entry of another exploit chain, a global-level suspicious point), **be sure to write it into a fact for the planner** — this is an important output of yours, not optional. Better to report one more for the planner to judge than to swallow it yourself." +
 		sections
+}
+
+// taskBriefOnlySections renders only the TaskBrief fields that are not already
+// covered by graph_overview (live host lease_status and non-empty intent_holders),
+// eliminating launch-message duplication when graph_overview is present.
+func taskBriefOnlySections(brief TaskBrief, env dataEnvelope) string {
+	var holders []map[string]any
+	for _, in := range brief.OpenAndRunningIntents {
+		h, _ := in["holder"].(string)
+		if strings.TrimSpace(h) == "" {
+			continue
+		}
+		holders = append(holders, map[string]any{
+			"id":     in["id"],
+			"state":  in["state"],
+			"holder": h,
+		})
+	}
+	if len(brief.LeaseStatus) == 0 && len(holders) == 0 {
+		return ""
+	}
+	headerData := map[string]any{
+		"lease_status": brief.LeaseStatus,
+	}
+	hb, err := json.Marshal(headerData)
+	if err != nil {
+		return ""
+	}
+	out := "\n\n[task_brief (live coordination summary — avoid reading peer traces unless debugging)]:\n" + string(hb)
+	if len(holders) > 0 {
+		derivedData := map[string]any{
+			"intent_holders": holders,
+		}
+		if dbBytes, err := json.Marshal(derivedData); err == nil {
+			out += "\n" + env.wrap("task_brief", string(dbBytes))
+		}
+	}
+	return out
+}
+
+// workerSettlementDisabledTools lists probing/blocking tools hidden during a
+// worker's budget-exhausted settlement phase so wrap-up turns only write back
+// already-collected facts/assets/findings.
+var workerSettlementDisabledTools = []string{
+	"Bash",
+	"WebFetch",
+	"web_search",
+	"shell_open",
+	"shell_write",
+	"ExecuteExtraTool",
+	"Sleep",
+	"wait_for_lease",
 }
 
 // writeIntentAutoScope records the intent's target assets as auto scope when
@@ -613,23 +739,27 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	workerEnv := newDataEnvelope()
-	overview := renderWorkerGraphOverview(tsx.graphOverviewData(), workerEnv)
-	if brief := renderWorkerTaskBrief(tsx.taskBriefData(ctx), workerEnv); brief != "" {
-		if strings.TrimSpace(overview) == "" {
+	var overview string
+	if ts != nil {
+		overview = renderWorkerGraphOverview(tsx.graphOverviewData(), workerEnv)
+	}
+	if strings.TrimSpace(overview) == "" {
+		if brief := renderWorkerTaskBrief(tsx.taskBriefData(ctx), workerEnv); brief != "" {
 			overview = workerEnv.intro() + brief
-		} else {
-			overview += brief
 		}
+	} else if brief := taskBriefOnlySections(tsx.taskBriefData(ctx), workerEnv); brief != "" {
+		overview += brief
 	}
-	staticPart, dynamicTail := workerSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
-	dynamicTail += frameLessonsBlock(w.lessonsBlock)
+	constraints := ""
 	if w.wantConstraints() {
-		dynamicTail += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution
+		constraints = constraintBlock(ts) // inject the operation constraints (if any) into the task-stable prefix; the worker strictly obeys them during execution
 	}
+	staticPart, dynamicTail := workerTaskSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir, constraints)
+	dynamicTail = appendPromptBlock(dynamicTail, frameLessonsBlock(w.lessonsBlock))
 	// intent block → launch instruction in the system tail; intent-anchored assets
 	// carry target-influenced fields (PageTitle, Description, etc.) and go into
 	// the launch user message inside workerEnv's data envelope (#124).
-	dynamicTail += renderIntentTask(intent)
+	dynamicTail = appendPromptBlock(dynamicTail, renderIntentTask(intent))
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
@@ -654,8 +784,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	dynamicTail += "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
-	system, boundary := assembleWorkerSystem(staticPart, dynamicTail, def, cachePrefixEnabled())
+	dynamicTail = appendPromptBlock(dynamicTail, "Start executing the intent above: do only it, produce only facts, assets, findings, stop when done.")
+	system, boundary := assembleWorkerStableSystem(staticPart, dynamicTail, def, cachePrefixEnabled())
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget +
 	// decides the wrap-up prompt (see taskclock.go).
 	tc := taskClockFrom(ctx)
@@ -664,9 +794,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		effBudget = seedCap
 	}
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, effBudget)
-	settle := wrapupSettlement("worker", []string{"Bash"})
+	settle := wrapupSettlement("worker", workerSettlementDisabledTools)
 	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("worker", []string{"Bash"}, clamped)
+		settle = wrapupSettlementForTask("worker", workerSettlementDisabledTools, clamped)
 	}
 	ws := sanitizeWebSearchOpts(w.webSearch)
 	opts := agentcore.Options{
@@ -711,12 +841,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		Settlement: settle,
 		// large tool output spills to a file with a head + pointer (SDK tool.Capture);
 		// full output preserved on disk, in cmd-output/ or in the task's spill
-		// directory (spill.go). The truncation cap uses the SDK default (30000 chars).
-		ToolOutputDir: TaskToolOutputDir(w.workDir, taskID, runDir),
-		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
-		Todos:         actool.NewTodoStore(),                  // session-level scratch todos (TodoWrite), pure planning, discarded on exit
-		NonStreaming:  w.nonStreaming(),                       // when this profile selects non-streaming, use Provider.Complete
-		MaxTokens:     w.maxTokens(),                          // 0 = send no cap; the server default decides
+		// directory (spill.go). Bounded context defaults to 12000 chars (0 falls
+		// back to SDK default 30000 when ARTEX_BOUNDED_CONTEXT is disabled).
+		ToolOutputDir:      TaskToolOutputDir(w.workDir, taskID, runDir),
+		MaxToolOutputChars: boundedToolOutputChars(),
+		Compaction:         compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
+		Todos:              actool.NewTodoStore(),                  // session-level scratch todos (TodoWrite), pure planning, discarded on exit
+		NonStreaming:       w.nonStreaming(),                       // when this profile selects non-streaming, use Provider.Complete
+		MaxTokens:          w.maxTokens(),                          // 0 = send no cap; the server default decides
 
 		// On by default; ARTEX_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
@@ -727,7 +859,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	opts.Hooks = SpillHooks(opts.Hooks, opts.ToolOutputDir)
 	// The session id is the provider-side identity (session header, usage metering)
 	// with or without persistence; Norma only puts it on ctx when it writes a transcript.
-	opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
+	opts.SessionID = WorkerSessionID(explorationID(ts), intent.ID)
 	ctx = transcript.WithSessionID(ctx, opts.SessionID)
 	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
 		opts.Transcript = w.tx
@@ -750,7 +882,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 
 	// Experimental: when on, noa takes over context compression (archives persist under <workDir>/noa/<SessionID>).
-	noaSession := WorkerSessionID(ts.ID(), intent.ID)
+	noaSession := WorkerSessionID(explorationID(ts), intent.ID)
 	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
