@@ -24,7 +24,7 @@ const (
 	StatefulLeaseTTLEnv = "ARTEX_STATEFUL_LEASE_TTL_S"
 	// StatefulIdleReleaseEnv sets the idle-mutation release window in integer
 	// seconds before a lease holder with no mutating calls may be preempted
-	// by a sibling intent (default 120).
+	// by a sibling intent (default 45).
 	StatefulIdleReleaseEnv = "ARTEX_STATEFUL_IDLE_RELEASE_S"
 	// DefaultStatefulLeaseTTL is 900s (15m): provides a 300s safety margin over
 	// Norma's 600s maximum Bash tool timeout so a single legitimate long tool
@@ -35,10 +35,10 @@ const (
 	// past the 900s TTL, another intent may take over the lease; any subsequent
 	// mutation call from the old holder is rejected once the new holder owns it.
 	DefaultStatefulLeaseTTL    = 900 * time.Second
-	DefaultStatefulIdleRelease = 120 * time.Second
+	DefaultStatefulIdleRelease = 45 * time.Second
 	maxStatefulLeaseTTLSeconds = 86400 // 24h cap to prevent time.Duration overflow
 
-	DefaultLeaseWait = 120 * time.Second
+	DefaultLeaseWait = 25 * time.Second
 	MaxLeaseWait     = 300 * time.Second
 )
 
@@ -75,7 +75,7 @@ func StatefulLeaseTTL() time.Duration {
 }
 
 // StatefulIdleRelease returns the idle-mutation release window configured via
-// ARTEX_STATEFUL_IDLE_RELEASE_S (integer seconds), defaulting to 120s.
+// ARTEX_STATEFUL_IDLE_RELEASE_S (integer seconds), defaulting to 45s.
 // Zero, negative, non-numeric, or oversized values (>86400s) fall back safely
 // to DefaultStatefulIdleRelease.
 func StatefulIdleRelease() time.Duration {
@@ -134,7 +134,7 @@ type HostRoute struct {
 //     a given (host, routePrefix) at a time (or host-wide "*" for global ops
 //     like reset/drop/flush). Leases are kept alive by tool heartbeats up to
 //     ARTEX_STATEFUL_LEASE_TTL_S and allow preemption after
-//     DefaultStatefulIdleRelease (120s) without mutating calls; read-only calls
+//     DefaultStatefulIdleRelease (45s) without mutating calls; read-only calls
 //     remain parallel.
 type StatefulTargetGuard struct {
 	mu          sync.Mutex
@@ -293,12 +293,18 @@ func RoutesConflict(a, b string) bool {
 	return routesConflict(a, b)
 }
 
-var globalDestructiveOpRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(reset|drop|flush)(?:[^a-z0-9]|$)`)
+var (
+	globalDestructiveOpRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(reset|drop|flush)(?:[^a-z0-9]|$)`)
+	benignAuthResetRe     = regexp.MustCompile(`(?i)\b(?:password|passwd|pwd|mfa|totp|token|pin|account|email)[-_]?reset\w*\b|\breset[-_]?(?:password|passwd|pwd|token|link|code|email)\w*\b`)
+)
 
 // HasGlobalDestructiveOp reports whether text references an explicitly global or
 // destructive operation (such as reset, drop, or flush) requiring a host-wide lease.
+// Benign auth-reset compounds (e.g. password-reset, resetPassword) are stripped
+// before matching so they remain route-scoped.
 func HasGlobalDestructiveOp(text string) bool {
-	return globalDestructiveOpRe.MatchString(text)
+	cleaned := benignAuthResetRe.ReplaceAllString(text, " ")
+	return globalDestructiveOpRe.MatchString(cleaned)
 }
 
 // RoutePrefixForURL extracts the canonical first-segment route prefix for rawURL
@@ -779,6 +785,26 @@ func ClassifyHTTPAction(toolName string, input json.RawMessage, renderedText str
 	return hosts, mutating
 }
 
+func isNonNetworkNamespaceHost(host string) bool {
+	h := canonicalHost(host)
+	if h == "" {
+		return false
+	}
+	switch h {
+	case "schemas.openxmlformats.org",
+		"schemas.xmlsoap.org",
+		"schemas.microsoft.com",
+		"www.w3.org",
+		"w3.org",
+		"purl.org",
+		"ns.adobe.com",
+		"xml.org",
+		"oasis-open.org":
+		return true
+	}
+	return strings.HasSuffix(h, ".openxmlformats.org")
+}
+
 // ClassifyHTTPActionRoutes extracts target (host, routePrefix) pairs and
 // whether the action performs a mutating HTTP request across WebFetch,
 // Bash/shell tools, and custom tools. Explicitly global/destructive ops
@@ -788,7 +814,7 @@ func ClassifyHTTPActionRoutes(toolName string, input json.RawMessage, renderedTe
 	seenHost := map[string]bool{}
 	addHost := func(h string) {
 		h = canonicalHost(h)
-		if h == "" || seenHost[h] {
+		if h == "" || seenHost[h] || isNonNetworkNamespaceHost(h) {
 			return
 		}
 		seenHost[h] = true
@@ -850,7 +876,7 @@ func ClassifyHTTPActionRoutes(toolName string, input json.RawMessage, renderedTe
 	addRoute := func(h, rp string) {
 		h = canonicalHost(h)
 		rp = canonicalRoutePrefix(rp)
-		if h == "" {
+		if h == "" || isNonNetworkNamespaceHost(h) {
 			return
 		}
 		if forceGlobal {
