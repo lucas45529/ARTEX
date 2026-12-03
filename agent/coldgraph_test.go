@@ -9,8 +9,11 @@ import (
 // helper: intent/fact node
 func intent(id int64, state string) cgNode { return cgNode{ID: id, Kind: db.KindIntent, State: state} }
 func fact(id int64) cgNode                 { return cgNode{ID: id, Kind: db.KindFact, State: "confirmed"} }
-func yields(from, to int64) cgEdge         { return cgEdge{From: from, Rel: db.RelYields, To: to} }
-func derived(from, to int64) cgEdge        { return cgEdge{From: from, Rel: db.RelDerivedFrom, To: to} }
+func factSubtype(id int64, sub string) cgNode {
+	return cgNode{ID: id, Kind: db.KindFact, Subtype: sub, State: "confirmed"}
+}
+func yields(from, to int64) cgEdge  { return cgEdge{From: from, Rel: db.RelYields, To: to} }
+func derived(from, to int64) cgEdge { return cgEdge{From: from, Rel: db.RelDerivedFrom, To: to} }
 
 func ptr(v int64) *int64 { return &v }
 
@@ -172,5 +175,107 @@ func TestStampOps(t *testing.T) {
 	}
 	if o, ok := got[3]; !ok || o.Set {
 		t.Fatalf("node 3 revived (not cold) → stamp must be cleared, got %+v", got[3])
+	}
+}
+
+func TestColdGraph_FoldableKindExcludesMetadataFactSubtypes(t *testing.T) {
+	cases := []struct {
+		kind    string
+		subtype string
+		want    bool
+	}{
+		{db.KindIntent, "", true},
+		{db.KindFact, "", true},
+		{db.KindFact, "observation", true},
+		{db.KindFact, db.FactSubtypeHypothesis, false},
+		{db.KindFact, db.FactSubtypeCapability, false},
+		{db.KindFact, db.FactSubtypeGateConstant, false},
+		{db.KindFact, db.FactSubtypeDiscoveryCoverage, false},
+		{db.KindFact, db.FactSubtypeTargetFingerprint, false},
+		{db.KindFinding, "", false},
+		{db.KindGoal, "", false},
+		{db.KindHint, "", false},
+		{db.KindBegin, "", false},
+		{db.KindDigest, "", false},
+	}
+	for _, tc := range cases {
+		if got := foldableKind(tc.kind, tc.subtype); got != tc.want {
+			t.Errorf("foldableKind(%q, %q) = %v, want %v", tc.kind, tc.subtype, got, tc.want)
+		}
+	}
+}
+
+func TestColdGraph_StructuralColdExcludesMetadataFactSubtypes(t *testing.T) {
+	nodes := []cgNode{
+		intent(1, "done"),
+		fact(2),
+		fact(3),
+		factSubtype(10, db.FactSubtypeHypothesis),
+		factSubtype(11, db.FactSubtypeCapability),
+		factSubtype(12, db.FactSubtypeGateConstant),
+		factSubtype(13, db.FactSubtypeDiscoveryCoverage),
+		factSubtype(14, db.FactSubtypeTargetFingerprint),
+	}
+	edges := []cgEdge{
+		yields(1, 2),
+		yields(1, 3),
+		yields(1, 10),
+		yields(1, 11),
+		yields(1, 12),
+		yields(1, 13),
+		yields(1, 14),
+	}
+	g := newColdGraph(nodes, edges)
+	structCold := g.structuralCold(g.hotSet())
+	for _, id := range []int64{1, 2, 3} {
+		if !structCold[id] {
+			t.Fatalf("expected node %d to be structurally cold, got %v", id, structCold)
+		}
+	}
+	for _, id := range []int64{10, 11, 12, 13, 14} {
+		if structCold[id] {
+			t.Fatalf("metadata fact node %d must not be structurally cold", id)
+		}
+	}
+	stamps := map[int64]*int64{}
+	for _, n := range nodes {
+		stamps[n.ID] = ptr(1)
+	}
+	elig := g.eligibleCold(structCold, stamps, 100, defaultColdParams())
+	blocks := g.group(elig, defaultColdParams())
+	if len(blocks) != 1 {
+		t.Fatalf("expected 1 block of normal nodes, got %+v", blocks)
+	}
+	wantMembers := map[int64]bool{1: true, 2: true, 3: true}
+	if len(blocks[0].Members) != len(wantMembers) {
+		t.Fatalf("unexpected block members %v, want {1,2,3}", blocks[0].Members)
+	}
+	for _, m := range blocks[0].Members {
+		if !wantMembers[m] {
+			t.Fatalf("unexpected metadata node %d folded into block: %v", m, blocks[0].Members)
+		}
+	}
+
+	// A lone normal cold fact sharing a hot hub with metadata facts stays an
+	// unfolded singleton instead of grouping with metadata nodes.
+	loneNodes := []cgNode{
+		intent(50, "exhausted"),
+		intent(77, "running"),
+		fact(51),
+		factSubtype(52, db.FactSubtypeHypothesis),
+		factSubtype(53, db.FactSubtypeCapability),
+	}
+	loneEdges := []cgEdge{
+		derived(50, 77),
+		yields(50, 51),
+		yields(50, 52),
+		yields(50, 53),
+	}
+	loneGraph := newColdGraph(loneNodes, loneEdges)
+	loneCold := loneGraph.structuralCold(loneGraph.hotSet())
+	loneStamps := map[int64]*int64{51: ptr(1), 52: ptr(1), 53: ptr(1)}
+	loneElig := loneGraph.eligibleCold(loneCold, loneStamps, 100, defaultColdParams())
+	if loneBlocks := loneGraph.group(loneElig, defaultColdParams()); len(loneBlocks) != 0 {
+		t.Fatalf("expected lone normal fact + metadata facts not to fold, got %+v", loneBlocks)
 	}
 }
