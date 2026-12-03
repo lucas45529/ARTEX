@@ -46,6 +46,8 @@ type Profile struct {
 	BaseDelay  time.Duration // backoff without Retry-After, doubled per retry
 	MaxDelay   time.Duration // cap of one backoff; a longer Retry-After is not retried
 	UserAgent  string        // ARTEX_TARGET_USER_AGENT, set on requests that have none; "" = unchanged
+	MinRPS     float64       // adaptive profile: lower bound per host
+	MaxRPS     float64       // adaptive profile: upper bound per host
 }
 
 // MaxJitter caps the jitter of one send.
@@ -56,6 +58,7 @@ var Profiles = map[string]Profile{
 	"quiet":      {Name: "quiet", RPS: 2, Burst: 4, MaxPerHost: 1, MaxGlobal: 8, Jitter: 0.5, CacheTTL: time.Minute, MaxRetries: 3, BaseDelay: 2 * time.Second, MaxDelay: time.Minute},
 	"balanced":   {Name: "balanced", RPS: 5, Burst: 10, MaxPerHost: 2, MaxGlobal: 16, Jitter: 0.2, CacheTTL: 30 * time.Second, MaxRetries: 3, BaseDelay: time.Second, MaxDelay: 30 * time.Second},
 	"aggressive": {Name: "aggressive", RPS: 20, Burst: 40, MaxPerHost: 4, MaxGlobal: 32, Jitter: 0.1, CacheTTL: 10 * time.Second, MaxRetries: 2, BaseDelay: 500 * time.Millisecond, MaxDelay: 10 * time.Second},
+	"adaptive":   {Name: "adaptive", RPS: 5, Burst: 10, MaxPerHost: 2, MaxGlobal: 16, Jitter: 0.2, CacheTTL: 30 * time.Second, MaxRetries: 3, BaseDelay: time.Second, MaxDelay: 30 * time.Second, MinRPS: 1, MaxRPS: 20},
 }
 
 // ProfileByName returns the profile name names (off, quiet, balanced or
@@ -156,6 +159,7 @@ type Governor struct {
 type hostState struct {
 	slots     chan struct{}
 	tokens    float64
+	rps       float64
 	last      time.Time
 	notBefore time.Time // end of a 429/503 backoff
 	// noise counter of the current minute, and the peak per minute so far
@@ -201,18 +205,18 @@ func HostKey(u *url.URL) string {
 	return net.JoinHostPort(h, p)
 }
 
-func (g *Governor) jitterBound() time.Duration {
-	return min(time.Duration(g.p.Jitter/g.p.RPS*float64(time.Second)), MaxJitter)
+func (g *Governor) jitterBound(h *hostState) time.Duration {
+	return min(time.Duration(g.p.Jitter/h.rps*float64(time.Second)), MaxJitter)
 }
 
-func (g *Governor) jitter() time.Duration { return rand.N(g.jitterBound() + 1) }
+func (g *Governor) jitter(h *hostState) time.Duration { return rand.N(g.jitterBound(h) + 1) }
 
 func (g *Governor) host(key string) *hostState {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	h := g.hosts[key]
 	if h == nil {
-		h = &hostState{slots: make(chan struct{}, max(g.p.MaxPerHost, 1)), tokens: float64(g.p.Burst), last: time.Now()}
+		h = &hostState{slots: make(chan struct{}, max(g.p.MaxPerHost, 1)), tokens: float64(g.p.Burst), rps: g.p.RPS, last: time.Now()}
 		g.hosts[key] = h
 	}
 	return h
@@ -228,7 +232,7 @@ func (g *Governor) acquire(ctx context.Context, key string) (release func(), err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if err = sleep(ctx, g.reserve(h)+g.jitter()); err == nil {
+	if err = sleep(ctx, g.reserve(h)+g.jitter(h)); err == nil {
 		select {
 		case g.global <- struct{}{}:
 		case <-ctx.Done():
@@ -255,9 +259,29 @@ func (g *Governor) reserve(h *hostState) time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
-	h.tokens = min(float64(g.p.Burst), h.tokens+now.Sub(h.last).Seconds()*g.p.RPS) - 1
+	h.tokens = min(float64(g.p.Burst), h.tokens+now.Sub(h.last).Seconds()*h.rps) - 1
 	h.last = now
-	return max(time.Duration(-h.tokens/g.p.RPS*float64(time.Second)), h.notBefore.Sub(now), 0)
+	return max(time.Duration(-h.tokens/h.rps*float64(time.Second)), h.notBefore.Sub(now), 0)
+}
+
+func (g *Governor) reward(host string) {
+	if g.p.Name != "adaptive" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	h := g.hosts[host]
+	h.rps = min(g.p.MaxRPS, h.rps+0.5)
+}
+
+func (g *Governor) punish(host string) {
+	if g.p.Name != "adaptive" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	h := g.hosts[host]
+	h.rps = max(g.p.MinRPS, h.rps/2)
 }
 
 // backoff is the wait after a 429/503: Retry-After (seconds or HTTP date), else
@@ -541,8 +565,10 @@ func (t *transport) send(req *http.Request) (*http.Response, error) {
 		}
 		resp.Body = &releaseBody{resp.Body, release}
 		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+			t.g.reward(host)
 			return resp, nil
 		}
+		t.g.punish(host)
 		d, ok := t.g.backoff(resp.Header, attempt)
 		t.g.mu.Lock()
 		h := t.g.hosts[host]

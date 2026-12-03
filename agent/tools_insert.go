@@ -732,7 +732,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// third_party_intel facts (never auto-scoped).
 		t.ingestBbot(),
 		// scanner output (nmap -oX) by path, without the raw output.
-		t.ingestScanOutput(),
+		t.ingestScanOutput(), t.raceReplay(),
 		// Task credentials (#3): reuse user-declared test accounts, record
 		// self-registered ones so they are not forgotten.
 		t.saveTaskCredential(), t.listTaskCredentials(),

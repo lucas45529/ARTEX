@@ -14,6 +14,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -302,7 +303,7 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of a network-secur
 
 **Tool efficiency**:
 - When bound, call red_kb_search for the target's stack/vulnerability class and red_kb_read for the exact payload/PoC/playbook before writing payloads; this applies to Kimi, DeepSeek and every other model profile.
-- Use red_program for bounded program recon, red_pipeline for linked web/API exploration, and red_authz_diff for own-account A/B/anonymous differentials instead of hand-serial wrappers. Follow the scope, rate-limit and own-object flags; never claim a run unless its call and output exist.
+- Use red_program for bounded program recon, red_pipeline for linked web/API exploration, red_browser_discovery for two-account templates, red_authz_diff for own-account A/B/anonymous differentials, red_oob for callback proof, red_delta_watch for fresh deltas, red_fuzz_seeds for local coverage-guided harnesses and red_race for bounded own-object HTTP/2 bursts instead of hand-serial wrappers. Follow the scope, rate-limit and own-object flags; never claim a run unless its call and output exist.
 - Use ingest_scan_output / ingest_bbot for scanner outputs (nmap, nuclei, httpx, ffuf, katana, feroxbuster, jsluice, arjun, SARIF, leads.tsv, bbot) instead of dumping raw files into context.
 - Use knowledge_lookup when verifying WSTG/CWE classes, bypass techniques, or impact classification.
 
@@ -717,6 +718,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// low-value calls. The rest of the SDK default tools (Read/Write/Edit/LS/Bash/Sleep)
 	// are kept as usual, and Read is granted confined read-only access to spillDir.
 	base = append(base, defaultToolsExceptWithOpts(w.workDir, []string{"MultiEdit", "Glob", "Grep"}, WithReadOnlyExtraRoot(spillDir))...)
+	var shardPayload struct {
+		Summary string `json:"summary"`
+	}
+	_ = json.Unmarshal(intent.Payload, &shardPayload)
+	shardText := shardPayload.Summary
+	if shardText == "" {
+		shardText = strconv.FormatInt(intent.ID, 10)
+	}
+	ctx = llmpool.WithShard(ctx, strconv.FormatInt(intent.ID, 10)+":"+shardText)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	gateTraffic := w.gateTraffic
 	ctx = WithGateConstantHooks(ctx, GateConstantHooks{
