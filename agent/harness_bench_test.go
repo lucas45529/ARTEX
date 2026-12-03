@@ -10,6 +10,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // TestHarnessCachePrefixStability verifies that sibling workers and planner
@@ -236,5 +237,70 @@ func BenchmarkHarnessSkillRAG(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = RankSkillsForQuery(skills, "Test JWT alg:none and IDOR on /rest/basket", SkillListingMaxBytes)
+	}
+}
+
+func assembleWorkerToolSchemas(ts *ToolSet) []llm.ToolSchema {
+	tools := append(ts.WorkerTools(), actool.DefaultTools()...)
+	schemas := make([]llm.ToolSchema, 0, len(tools))
+	for _, tl := range tools {
+		schemas = append(schemas, llm.ToolSchema{
+			Name:        tl.Name(),
+			Description: tl.Description(),
+			InputSchema: tl.InputSchema(),
+		})
+	}
+	return schemas
+}
+
+// TestHarnessWorkerToolSchemaBaselineAndBudget measures the serialized schema
+// footprint of WorkerTools() + DefaultTools() and guards against unbounded schema
+// bloat on every worker turn.
+func TestHarnessWorkerToolSchemaBaselineAndBudget(t *testing.T) {
+	const maxWorkerToolSchemaBytes = 40 << 10 // 40 KiB budget ceiling over ~32 KiB baseline
+
+	tsx := NewToolSet(nil, "work#1")
+	schemas := assembleWorkerToolSchemas(tsx)
+	if len(schemas) == 0 {
+		t.Fatal("expected non-empty worker tool schemas")
+	}
+
+	seen := make(map[string]bool, len(schemas))
+	for _, s := range schemas {
+		if strings.TrimSpace(s.Name) == "" {
+			t.Fatalf("worker tool schema has empty name: %+v", s)
+		}
+		if strings.TrimSpace(s.Description) == "" {
+			t.Fatalf("worker tool %q has empty description", s.Name)
+		}
+		if s.InputSchema == nil {
+			t.Fatalf("worker tool %q has nil InputSchema", s.Name)
+		}
+		if seen[s.Name] {
+			t.Fatalf("duplicate worker tool name %q", s.Name)
+		}
+		seen[s.Name] = true
+	}
+
+	m := llmrec.MeasureContext(llm.CompletionRequest{Tools: schemas})
+	if m.ToolCount != len(schemas) {
+		t.Fatalf("MeasureContext ToolCount = %d, want %d", m.ToolCount, len(schemas))
+	}
+	if m.ToolsBytes <= 0 {
+		t.Fatalf("MeasureContext ToolsBytes = %d, want > 0", m.ToolsBytes)
+	}
+	t.Logf("worker_tool_schema tool_count=%d tools_bytes=%d budget_bytes=%d",
+		m.ToolCount, m.ToolsBytes, maxWorkerToolSchemaBytes)
+	if m.ToolsBytes > maxWorkerToolSchemaBytes {
+		t.Fatalf("worker tool schemas exceed budget: got %d bytes, max %d", m.ToolsBytes, maxWorkerToolSchemaBytes)
+	}
+}
+
+func BenchmarkHarnessWorkerToolAssembly(b *testing.B) {
+	tsx := NewToolSet(nil, "work#1")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		schemas := assembleWorkerToolSchemas(tsx)
+		_ = llmrec.MeasureContext(llm.CompletionRequest{Tools: schemas})
 	}
 }

@@ -462,6 +462,9 @@ type triggerLookup struct {
 	// factOnly renders the «proved but not registered» block: intents that produced
 	// facts and no finding. Nil in tests that do not care about it.
 	factOnly func(dataEnvelope) string
+	// targetFingerprint renders the compact Round-1 target_fingerprint summary
+	// inside env when no intents exist yet and facts <= 2. Nil when unused.
+	targetFingerprint func(dataEnvelope) string
 }
 
 const (
@@ -531,19 +534,21 @@ func (c *plannerRoundCache) ensureLoaded() {
 
 func storeTriggerLookup(ts *db.ExplorationStore) triggerLookup {
 	return triggerLookup{
-		intentSummary: func(id int64) string { return intentSummary(ts, id) },
-		workerOutput:  func(id int64) string { return workerOutput(ts, id) },
-		factIDs:       func(id int64) string { return factIDsYielded(ts, id) },
-		factOnly:      func(env dataEnvelope) string { return factOnlyBlock(ts, env) },
+		intentSummary:     func(id int64) string { return intentSummary(ts, id) },
+		workerOutput:      func(id int64) string { return workerOutput(ts, id) },
+		factIDs:           func(id int64) string { return factIDsYielded(ts, id) },
+		factOnly:          func(env dataEnvelope) string { return factOnlyBlock(ts, env) },
+		targetFingerprint: func(env dataEnvelope) string { return targetFingerprintBlockWithCache(ts, env, nil) },
 	}
 }
 
 func (p *Planner) storeTriggerLookup(ts *db.ExplorationStore, cache *plannerRoundCache) triggerLookup {
 	return triggerLookup{
-		intentSummary: func(id int64) string { return intentSummary(ts, id) },
-		workerOutput:  func(id int64) string { return workerOutput(ts, id) },
-		factIDs:       func(id int64) string { return factIDsYielded(ts, id) },
-		factOnly:      func(env dataEnvelope) string { return factOnlyBlockWithCache(ts, env, cache) },
+		intentSummary:     func(id int64) string { return intentSummary(ts, id) },
+		workerOutput:      func(id int64) string { return workerOutput(ts, id) },
+		factIDs:           func(id int64) string { return factIDsYielded(ts, id) },
+		factOnly:          func(env dataEnvelope) string { return factOnlyBlockWithCache(ts, env, cache) },
+		targetFingerprint: func(env dataEnvelope) string { return targetFingerprintBlockWithCache(ts, env, cache) },
 	}
 }
 
@@ -832,6 +837,275 @@ func factOnlyBlockWithCache(ts *db.ExplorationStore, env dataEnvelope, cache *pl
 	return b.String()
 }
 
+type inlineTargetFingerprint struct {
+	URL           string          `json:"url"`
+	FinalURL      string          `json:"final_url"`
+	Status        int             `json:"status"`
+	ContentType   string          `json:"content_type"`
+	Title         string          `json:"title"`
+	Server        string          `json:"server"`
+	Links         []string        `json:"links"`
+	ProbePaths    map[string]int  `json:"probe_paths"`
+	ProbeExists   map[string]bool `json:"probe_exists"`
+	CanonicalHost string          `json:"canonical_host"`
+	Warnings      []string        `json:"warnings"`
+}
+
+type inlineTargetFingerprintPayload struct {
+	Subtype     string                   `json:"subtype"`
+	Fingerprint *inlineTargetFingerprint `json:"fingerprint"`
+	Warnings    []string                 `json:"warnings"`
+	Summary     string                   `json:"summary"`
+	Evidence    string                   `json:"evidence"`
+}
+
+func overviewIntCount(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func overviewSliceLen(v any) (int, bool) {
+	switch s := v.(type) {
+	case []map[string]any:
+		return len(s), true
+	case []any:
+		return len(s), true
+	default:
+		return 0, false
+	}
+}
+
+func isRound1Overview(data map[string]any) bool {
+	if len(data) == 0 {
+		return true
+	}
+	for _, k := range []string{"frontier_open", "done_intents_total", "paused_intents_total"} {
+		if n, ok := overviewIntCount(data[k]); ok && n > 0 {
+			return false
+		}
+	}
+	for _, k := range []string{"open_intents", "running_intents", "paused_intents", "recent_done_intents"} {
+		if n, ok := overviewSliceLen(data[k]); ok && n > 0 {
+			return false
+		}
+	}
+	if n, ok := overviewIntCount(data["facts"]); ok && n > 2 {
+		return false
+	}
+	return true
+}
+
+func truncInlineText(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+func formatProbeSummary(probePaths map[string]int, probeExists map[string]bool) string {
+	if len(probePaths) == 0 {
+		return "root-only"
+	}
+	canonical := []string{"/login", "/signup", "/app", "/docs"}
+	seen := make(map[string]bool, len(probePaths))
+	ordered := make([]string, 0, len(probePaths))
+	for _, p := range canonical {
+		if _, ok := probePaths[p]; ok {
+			ordered = append(ordered, p)
+			seen[p] = true
+		}
+	}
+	var extra []string
+	for p := range probePaths {
+		if !seen[p] {
+			extra = append(extra, p)
+		}
+	}
+	// Deterministic lexicographical sort without importing sort.
+	for i := 1; i < len(extra); i++ {
+		for j := i; j > 0 && extra[j] < extra[j-1]; j-- {
+			extra[j], extra[j-1] = extra[j-1], extra[j]
+		}
+	}
+	ordered = append(ordered, extra...)
+
+	parts := make([]string, 0, len(ordered))
+	var found []string
+	for _, p := range ordered {
+		st := probePaths[p]
+		if probeExists[p] {
+			parts = append(parts, fmt.Sprintf("%s:%d(found)", p, st))
+			found = append(found, p)
+		} else {
+			parts = append(parts, fmt.Sprintf("%s:%d", p, st))
+		}
+	}
+	out := strings.Join(parts, ", ")
+	if len(found) > 0 {
+		out += " [found: " + strings.Join(found, ", ") + "]"
+	}
+	return out
+}
+
+func selectTargetFingerprintNode(factNodes []*db.Node) *db.Node {
+	if len(factNodes) == 0 || len(factNodes) > 2 {
+		return nil
+	}
+	for _, n := range factNodes {
+		if n == nil || len(n.Payload) == 0 {
+			continue
+		}
+		sub, _ := factPayloadMeta(n)
+		if sub == db.FactSubtypeTargetFingerprint {
+			return n
+		}
+	}
+	return nil
+}
+
+func renderTargetFingerprintBlock(factID int64, rawPayload []byte, env dataEnvelope) string {
+	if len(rawPayload) == 0 {
+		return ""
+	}
+	var payload inlineTargetFingerprintPayload
+	if json.Unmarshal(rawPayload, &payload) != nil || strings.TrimSpace(payload.Subtype) != db.FactSubtypeTargetFingerprint {
+		return ""
+	}
+
+	fp := payload.Fingerprint
+	if fp == nil && strings.TrimSpace(payload.Evidence) != "" {
+		var parsed inlineTargetFingerprint
+		if json.Unmarshal([]byte(payload.Evidence), &parsed) == nil && (parsed.URL != "" || parsed.Status != 0 || len(parsed.ProbePaths) > 0 || len(parsed.Links) > 0) {
+			fp = &parsed
+		}
+	}
+
+	var body strings.Builder
+	if fp != nil {
+		targetURL := strings.TrimSpace(fp.URL)
+		finalURL := strings.TrimSpace(fp.FinalURL)
+		if targetURL == "" {
+			targetURL = finalURL
+		}
+		if finalURL != "" && finalURL != targetURL {
+			fmt.Fprintf(&body, "url: %s (final: %s)\n", truncInlineText(targetURL, 200), truncInlineText(finalURL, 200))
+		} else if targetURL != "" {
+			fmt.Fprintf(&body, "url: %s\n", truncInlineText(targetURL, 200))
+		}
+		fmt.Fprintf(&body, "http_status: %d", fp.Status)
+		if ct := truncInlineText(fp.ContentType, 80); ct != "" {
+			fmt.Fprintf(&body, " (%s)", ct)
+		}
+		if srv := truncInlineText(fp.Server, 60); srv != "" {
+			fmt.Fprintf(&body, " server=%q", srv)
+		}
+		body.WriteByte('\n')
+		if title := truncInlineText(fp.Title, 120); title != "" {
+			fmt.Fprintf(&body, "title: %q\n", title)
+		}
+		fmt.Fprintf(&body, "probes: %s\n", formatProbeSummary(fp.ProbePaths, fp.ProbeExists))
+		if len(fp.Links) > 0 {
+			const maxLinks = 12
+			shown := fp.Links
+			extra := 0
+			if len(shown) > maxLinks {
+				extra = len(shown) - maxLinks
+				shown = shown[:maxLinks]
+			}
+			linkParts := make([]string, 0, len(shown))
+			for _, l := range shown {
+				if trimmed := truncInlineText(l, 120); trimmed != "" {
+					linkParts = append(linkParts, trimmed)
+				}
+			}
+			if len(linkParts) > 0 {
+				fmt.Fprintf(&body, "links: %s", strings.Join(linkParts, ", "))
+				if extra > 0 {
+					fmt.Fprintf(&body, " (+%d more)", extra)
+				}
+				body.WriteByte('\n')
+			}
+		}
+		if ch := truncInlineText(fp.CanonicalHost, 120); ch != "" {
+			fmt.Fprintf(&body, "canonical_host: %s\n", ch)
+		}
+		warnings := fp.Warnings
+		if len(warnings) == 0 {
+			warnings = payload.Warnings
+		}
+		if len(warnings) > 0 {
+			wParts := make([]string, 0, len(warnings))
+			for _, w := range warnings {
+				if tw := truncInlineText(w, 160); tw != "" {
+					wParts = append(wParts, tw)
+				}
+			}
+			if len(wParts) > 0 {
+				fmt.Fprintf(&body, "warnings: %s\n", strings.Join(wParts, " | "))
+			}
+		}
+	} else if sm := truncInlineText(payload.Summary, 400); sm != "" {
+		body.WriteString(sm)
+		body.WriteByte('\n')
+	}
+
+	rendered := strings.TrimSpace(body.String())
+	if rendered == "" {
+		return ""
+	}
+	return fmt.Sprintf("\n\n[Round 1 target_fingerprint (fact #%d; full JSON via node_detail(%d) only if needed)]:\n%s\n",
+		factID, factID, env.wrap("target_fingerprint", rendered))
+}
+
+func targetFingerprintBlockWithCache(ts *db.ExplorationStore, env dataEnvelope, cache *plannerRoundCache) string {
+	if ts == nil {
+		return ""
+	}
+	if intents, err := ts.ListByKind(db.KindIntent, 1); err != nil || len(intents) > 0 {
+		return ""
+	}
+	var factNodes []*db.Node
+	if cache != nil && cache.loaded {
+		if len(cache.factsByID) == 0 || len(cache.factsByID) > 2 {
+			return ""
+		}
+		factNodes = make([]*db.Node, 0, len(cache.factsByID))
+		for _, n := range cache.factsByID {
+			factNodes = append(factNodes, n)
+		}
+		for i := 1; i < len(factNodes); i++ {
+			for j := i; j > 0 && factNodes[j].ID > factNodes[j-1].ID; j-- {
+				factNodes[j], factNodes[j-1] = factNodes[j-1], factNodes[j]
+			}
+		}
+	} else {
+		var err error
+		factNodes, err = ts.ListByKind(db.KindFact, 3)
+		if err != nil || len(factNodes) == 0 || len(factNodes) > 2 {
+			return ""
+		}
+	}
+
+	fpNode := selectTargetFingerprintNode(factNodes)
+	if fpNode == nil {
+		return ""
+	}
+	return renderTargetFingerprintBlock(fpNode.ID, fpNode.Payload, env)
+}
+
 // plannerSituational is the planner's situational block for one round: the
 // envelope intro, the triggers, then the overview, all framed with env.
 func plannerSituational(evs []TriggerEvent, look triggerLookup, data map[string]any, env dataEnvelope) string {
@@ -839,7 +1113,11 @@ func plannerSituational(evs []TriggerEvent, look triggerLookup, data map[string]
 	if look.factOnly != nil {
 		block = look.factOnly(env)
 	}
-	return env.intro() + renderTriggers(evs, env, look) + renderGraphOverview(data, env) + block
+	fpBlock := ""
+	if look.targetFingerprint != nil && isRound1Overview(data) {
+		fpBlock = look.targetFingerprint(env)
+	}
+	return env.intro() + renderTriggers(evs, env, look) + renderGraphOverview(data, env) + fpBlock + block
 }
 
 // plannerDefaultTmpl is the built-in EDITABLE body (section [A]) of the planner
@@ -854,6 +1132,7 @@ Task goal: {{.Goal}}
 - **Hard floor (top priority)**: as long as [the goal is unmet] AND [there are currently no open or running intents] (frontier_open=0 and running_intents is empty), this round [must] produce at least one intent advancing toward the goal — with no running work to wait for and no queued direction, producing 0 intents = the task stalls; even if every known direction appears only in recent_done, open a new one or re-dispatch one per the done/exhausted/blocked judgment below.
 - Beyond the hard floor, **producing 0 intents is a normal outcome, but it needs a legitimate reason** (not "fewer is safer" as a default): ①**Already covered** — every direction you can think of is already handled by intents still open/running (re-emitting an existing intent in different wording is a serious error); ②**Waiting on a dependency** — the next step depends on the output of currently running work that isn't out yet (dispatching now would leave the downstream spinning without its prerequisite; wait for the next wake after the graph updates).
 - Conversely: when there IS a genuinely [uncovered, and not dependent on running work] new direction, or the goal is unmet and untested surfaces remain in scope, dispatch it — don't make 0 intents the lazy default.
+- **Round 1 fast-start**: when recent_facts (or the inline Round 1 target_fingerprint summary below) already contains target_fingerprint — or the goal and target URL are already clear — and frontier_open=0 with running_intents=[], dispatch 1–3 concrete, non-overlapping initial intents in **one add_intent batch call on Turn 1** (skip redundant list_assets/list_untested_assets/knowledge_lookup/TodoWrite pre-calls on Round 1); use parallel intents for independent routes or exploit angles on separate route prefixes.
 
 **Decision flow for each wake**:
 
@@ -885,7 +1164,7 @@ Task goal: {{.Goal}}
 
    - **Task time budget discipline**: check remaining_seconds in the user prompt; when remaining_seconds is below 25% of budget_seconds, dispatch focused high-yield verification/exploitation intents only, NOT broad exploration seeds.
 
-   - **Discovery quality gate**: never declare a route space exhausted after a shallow root wordlist or N root 404s; require a worker record_coverage artifact with (a) real wordlist run (/app/skills/api-recon/wordlists/api.txt), (b) nested paths under every discovered route, (c) parameters tested, (d) HTTP method matrix, and (e) static docs/JS review. Also check target_fingerprint warnings at task start for vhost/console mismatches.
+   - **Discovery quality gate**: a wordlist run (/app/skills/api-recon/wordlists/api.txt) is required **only before declaring an unknown route space exhausted** — NOT when the target's vulnerable endpoint/surface is already identified from the goal, HTML, JS, or target_fingerprint (test identified surfaces directly without waiting for a broad wordlist run). When declaring an unknown route space exhausted, never do so after a shallow root wordlist or N root 404s; require a worker record_coverage artifact with (a) real wordlist run (/app/skills/api-recon/wordlists/api.txt), (b) nested paths under every discovered route, (c) parameters tested, (d) HTTP method matrix, and (e) static docs/JS review. Also check target_fingerprint warnings at task start for vhost/console mismatches.
 
    - **Constant-gate / negative-result discipline (gate_constant)**: when graph_overview lists a gate_constant fact, NEVER brute-force or sweep additional values on that host+path — close/avoid that hypothesis, switch hypothesis class (source the identity or credential from another surface), and cite the gate_constant fact id. In strict/CTF mode, pass hypothesis_id (or reopen_reason + new_evidence) on add_intent.
 
