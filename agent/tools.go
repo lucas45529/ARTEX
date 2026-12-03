@@ -6,13 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -933,14 +936,31 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// list_findings / node_detail(id).
 	const findingListCap = 10
 	findingList := make([]map[string]any, 0, findingListCap)
+	vulnClassSummary := map[string]int{}
 	for _, n := range vulnNodes {
-		if len(findingList) >= findingListCap {
-			break
-		}
 		var fp map[string]any
 		_ = json.Unmarshal(n.Payload, &fp)
-		m := map[string]any{"id": n.ID, "summary": fp["summary"]}
-		if st, ok := fp["status"].(string); ok && strings.TrimSpace(st) != "" {
+		vc, _ := fp["vulnclass"].(string)
+		vc = strings.TrimSpace(vc)
+		sev, _ := fp["severity"].(string)
+		sev = strings.TrimSpace(sev)
+		st, _ := fp["status"].(string)
+		st = strings.TrimSpace(st)
+		if !findingTriageBlocksGoal(strings.ToLower(st)) {
+			if normVC := normalizeVulnClass(vc); normVC != "" {
+				vulnClassSummary[normVC]++
+			}
+		}
+		if len(findingList) >= findingListCap {
+			continue
+		}
+		m := map[string]any{
+			"id":        n.ID,
+			"summary":   fp["summary"],
+			"vulnclass": vc,
+			"severity":  sev,
+		}
+		if st != "" {
 			m["status"] = st
 		}
 		if from := factFrom[n.ID]; from > 0 {
@@ -949,6 +969,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		findingList = append(findingList, m)
 	}
 	out["finding_list"] = findingList
+	out["vuln_class_summary"] = vulnClassSummary
 	// recent_facts: the latest window (≤N) of non-folded facts (factNodes is id-DESC,
 	// i.e. newest first). Ones folded into a digest and still cold (hidden) go through
 	// cold_digests and aren't repeated here. Each entry {id, summary, origin?, source?,
@@ -1975,6 +1996,9 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			// Lookup errors always fail closed.
 			if evidenceNode.Kind == db.KindFinding {
 				captureOff := t.trafficDisabled || trafficCaptureExplicitlyOff()
+				if !captureOff && findingIsStaticAnalysisUnexecuted(evidenceNode) {
+					return actool.Errorf(fmt.Sprintf("prove_goal refused: finding %d has proof_basis \"static-analysis-unexecuted\" and cannot close goal %d when live capture/execution is required. Execute the finding live against the target and attach verbatim tool_result / traffic_refs proof.", ev, goal)), nil
+				}
 				if captureOff {
 					provenByTraffic := false
 					if t.trafficProofChecker != nil {
@@ -2143,11 +2167,251 @@ func (t *ToolSet) findingHasVerifiedToolEvidence(n *db.Node) bool {
 	return false
 }
 
+var flagTokenRe = regexp.MustCompile(`(?i)(?:flag|ctf)\{[^}\s]{4,128}\}`)
+
+func extractFlagTokens(texts ...string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, txt := range texts {
+		for _, tok := range flagTokenRe.FindAllString(txt, -1) {
+			if !seen[tok] {
+				seen[tok] = true
+				out = append(out, tok)
+			}
+		}
+	}
+	return out
+}
+
+func findingIsStaticAnalysisUnexecuted(n *db.Node) bool {
+	if n == nil || len(n.Payload) == 0 {
+		return false
+	}
+	var p map[string]any
+	if json.Unmarshal(n.Payload, &p) != nil {
+		return false
+	}
+	if pb, ok := p["proof_basis"].(string); ok && strings.EqualFold(strings.TrimSpace(pb), "static-analysis-unexecuted") {
+		return true
+	}
+	if s, ok := p["summary"].(string); ok && strings.Contains(strings.ToLower(s), "static-analysis-unexecuted") {
+		return true
+	}
+	if s, ok := p["evidence"].(string); ok && strings.Contains(strings.ToLower(s), "static-analysis-unexecuted") {
+		return true
+	}
+	if m, ok := p["evidence"].(map[string]any); ok {
+		if poc, ok := m["poc"].(string); ok && strings.Contains(strings.ToLower(poc), "static-analysis-unexecuted") {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *ToolSet) effectiveIntentID(ctx context.Context, explicit int64) int64 {
+	if explicit > 0 {
+		return explicit
+	}
+	if ctx != nil {
+		if ri := RunInfoFrom(ctx); ri.IntentID > 0 {
+			return ri.IntentID
+		}
+		if actor, ok := intercept.StatefulActorFromContext(ctx); ok && actor.IntentID > 0 {
+			return actor.IntentID
+		}
+	}
+	if t != nil {
+		if ri := t.runningIntent(); ri > 0 {
+			return ri
+		}
+		if t.ownerNode > 0 {
+			return t.ownerNode
+		}
+	}
+	return 0
+}
+
+func extractFindingHostsAndURLs(texts ...string) (hosts []string, urls []string) {
+	seenHost := map[string]bool{}
+	seenURL := map[string]bool{}
+	addHost := func(raw string) {
+		if h := normalizeTrafficHostname(raw); h != "" && !seenHost[h] {
+			seenHost[h] = true
+			hosts = append(hosts, h)
+		}
+	}
+	for _, txt := range texts {
+		for _, raw := range fpURLRe.FindAllString(txt, 16) {
+			cleaned := strings.TrimRight(raw, ".,;:!?)`'\x22")
+			if u, err := url.Parse(cleaned); err == nil && u.Hostname() != "" {
+				addHost(u.Hostname())
+				uNorm := strings.ToLower(strings.TrimRight(u.String(), "/"))
+				if !seenURL[uNorm] {
+					seenURL[uNorm] = true
+					urls = append(urls, uNorm)
+				}
+			}
+		}
+		for _, pt := range extractProbeTargets("Bash", txt) {
+			addHost(pt.host)
+		}
+	}
+	return hosts, urls
+}
+
+func assetMatchesCandidateHosts(a *db.Asset, hosts []string, urls []string) (exactMatch bool, rootMatch bool) {
+	if a == nil || a.ID <= 0 {
+		return false, false
+	}
+	assetURL := ""
+	assetURLHost := ""
+	if strings.TrimSpace(a.URL) != "" {
+		if u, err := url.Parse(strings.TrimSpace(a.URL)); err == nil {
+			assetURL = strings.ToLower(strings.TrimRight(u.String(), "/"))
+			assetURLHost = normalizeTrafficHostname(u.Hostname())
+		}
+	}
+	if assetURL != "" {
+		for _, cu := range urls {
+			if cu == assetURL || strings.HasPrefix(cu, assetURL+"/") || strings.HasPrefix(cu, assetURL+"?") {
+				return true, false
+			}
+		}
+	}
+	domain := normalizeTrafficHostname(a.Domain)
+	ip := normalizeTrafficHostname(a.IP)
+	for _, h := range hosts {
+		if h == "" {
+			continue
+		}
+		if h == domain || h == ip || h == assetURLHost {
+			return true, false
+		}
+		for _, bd := range a.BoundDomains {
+			if h == normalizeTrafficHostname(bd) {
+				return true, false
+			}
+		}
+		if a.Type == "root_domain" && domain != "" && (h == domain || strings.HasSuffix(h, "."+domain)) {
+			rootMatch = true
+		}
+	}
+	return false, rootMatch
+}
+
+func matchAssetIDsFromSlice(assets []*db.Asset, hosts []string, urls []string) []int64 {
+	var exactIDs, rootIDs []int64
+	seenExact := map[int64]bool{}
+	seenRoot := map[int64]bool{}
+	for _, a := range assets {
+		exact, root := assetMatchesCandidateHosts(a, hosts, urls)
+		if exact && !seenExact[a.ID] {
+			seenExact[a.ID] = true
+			exactIDs = append(exactIDs, a.ID)
+		} else if root && !seenRoot[a.ID] {
+			seenRoot[a.ID] = true
+			rootIDs = append(rootIDs, a.ID)
+		}
+	}
+	if len(exactIDs) > 0 {
+		return exactIDs
+	}
+	return rootIDs
+}
+
+func (t *ToolSet) autoInheritFindingAssetIDs(intentID int64, name, summary, evidence string, explicit []int64) []int64 {
+	if len(explicit) > 0 {
+		return explicit
+	}
+	if intentID > 0 && t.ts != nil {
+		if anchorMap, err := t.ts.NodeAssets([]int64{intentID}); err == nil && len(anchorMap[intentID]) > 0 {
+			var inherited []int64
+			seen := map[int64]bool{}
+			for _, id := range anchorMap[intentID] {
+				if id > 0 && !seen[id] {
+					seen[id] = true
+					inherited = append(inherited, id)
+				}
+			}
+			if len(inherited) > 0 {
+				return inherited
+			}
+		}
+		if node, err := t.ts.GetNode(intentID); err == nil && node != nil {
+			var p map[string]any
+			_ = json.Unmarshal(node.Payload, &p)
+			idSet := nodeAssetIDSet(node, p, nil)
+			if len(idSet) > 0 {
+				inherited := make([]int64, 0, len(idSet))
+				for id := range idSet {
+					inherited = append(inherited, id)
+				}
+				sort.Slice(inherited, func(i, j int) bool { return inherited[i] < inherited[j] })
+				return inherited
+			}
+		}
+	}
+	if t.as == nil {
+		return nil
+	}
+	hosts, urls := extractFindingHostsAndURLs(name, summary, evidence)
+	if len(hosts) == 0 && intentID > 0 && t.ts != nil {
+		if acts, _, err := loadIntentActivities(t.ts, intentID); err == nil && len(acts) > 0 {
+			seenH := map[string]bool{}
+			for _, tgt := range extractRecentIntentTrafficTargets(t.ts, acts) {
+				if tgt.host != "" && !seenH[tgt.host] {
+					seenH[tgt.host] = true
+					hosts = append(hosts, tgt.host)
+				}
+			}
+		}
+	}
+	if len(hosts) == 0 && len(urls) == 0 {
+		return nil
+	}
+	if t.taskID > 0 {
+		if taskAssets, err := t.as.QueryByTask(t.taskID, "", 200, 0); err == nil && len(taskAssets) > 0 {
+			if matched := matchAssetIDsFromSlice(taskAssets, hosts, urls); len(matched) > 0 {
+				return matched
+			}
+		}
+		if scopedAssets, err := t.as.QueryDSLInScope("", "", t.taskID, 200, 0); err == nil && len(scopedAssets) > 0 {
+			if matched := matchAssetIDsFromSlice(scopedAssets, hosts, urls); len(matched) > 0 {
+				return matched
+			}
+		}
+	}
+	var globalCandidates []*db.Asset
+	seenAsset := map[int64]bool{}
+	for i, h := range hosts {
+		if i >= 5 {
+			break
+		}
+		q := strings.ReplaceAll(h, `"`, "")
+		if q == "" {
+			continue
+		}
+		if rows, err := t.as.QueryDSL(fmt.Sprintf("%q", q), "", 0, 50, 0); err == nil {
+			for _, a := range rows {
+				if a != nil && !seenAsset[a.ID] {
+					seenAsset[a.ID] = true
+					globalCandidates = append(globalCandidates, a)
+				}
+			}
+		}
+	}
+	if matched := matchAssetIDsFromSlice(globalCandidates, hosts, urls); len(matched) > 0 {
+		return matched
+	}
+	return nil
+}
+
 func (t *ToolSet) addFinding() actool.CoreTool {
 	return writeTool("report_finding", "Record a confirmed finding with verifiable proof (command output/logs); pass current intent_id in task context. Returns finding_id and finding_node_id (first line). Unbound findings stay visible, but cannot close a goal via prove_goal until matching verified traffic is bound (non-HTTP goals close via recorded operator-message fact).", obj(map[string]any{
 		"vulnclass": str("vulnerability class"), "name": str("vulnerability name"), "severity": str("critical|high|medium|low"), "summary": str("finding summary"),
 		"intent_id": idp("current task intent id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "affected asset ids"},
 		"evidence":         str("verifiable evidence/PoC"),
+		"proof_basis":      str("optional: executed-live|executed-lab|static-analysis-unexecuted"),
 		"evidence_hint_id": idp("optional: local task hint node ID carrying traffic_refs (not inherited or other findings' hints)"),
 		"traffic_refs": map[string]any{"type": "array", "description": "optional: for HTTP/HTTPS, pass verified traffic IDs in reproduction order; omit/[] for non-HTTP or uncaptured (explain in evidence; never guess IDs or re-probe to pad). Roles: baseline|proof|verification|supporting.",
 			"items": obj(map[string]any{"traffic_id": str("traffic ID from traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the finding")}, "traffic_id")},
@@ -2157,6 +2421,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
+			ProofBasis                                   string            `json:"proof_basis"`
 			Counterevidence                              string            `json:"counterevidence"`
 			ConfidenceRationale                          string            `json:"confidence_rationale"`
 			ForceRegister                                bool              `json:"force_register"`
@@ -2202,7 +2467,16 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale}
+		explicitIntentID := pid(a.IntentID)
+		intentID := t.effectiveIntentID(ctx, explicitIntentID)
+		storeIntentID := explicitIntentID
+		if storeIntentID <= 0 && intentID > 0 {
+			if n, nerr := t.ts.GetNode(intentID); nerr == nil && n != nil && n.Kind == db.KindIntent {
+				storeIntentID = intentID
+			}
+		}
+		assetIDs := t.autoInheritFindingAssetIDs(intentID, a.Name, a.Summary, a.Evidence, pidList(a.AssetIDs))
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: storeIntentID, VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: assetIDs, Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale}
 		// Advisory dedup (agent/triage.go): a decision model answers "same defect as
 		// an already registered finding?" in one small request instead of a
 		// main-model turn. A confident duplicate is not registered a second time —
@@ -2274,8 +2548,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus string `json:"evidence_status"`
-			EvidenceNote   string `json:"evidence_note,omitempty"`
+			EvidenceStatus   string `json:"evidence_status"`
+			EvidenceNote     string `json:"evidence_note,omitempty"`
+			FlagCorroborated *bool  `json:"flag_corroborated,omitempty"`
+			EvidenceWarning  string `json:"evidence_warning,omitempty"`
+			ProofBasis       string `json:"proof_basis,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
@@ -2283,6 +2560,45 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			if !findingTrafficBindingEnabled() {
 				result.EvidenceNote = "Finding saved without bound traffic. Automatic agent traffic binding is off: this finding remains visible but cannot close a goal unless traffic is bound manually later (or a non-HTTP goal is proven with a fact backed by a recorded operator message)."
 			}
+		}
+		var warnings []string
+		if flagTokens := extractFlagTokens(a.Summary, a.Evidence); len(flagTokens) > 0 && intentID > 0 {
+			allCorroborated := true
+			for _, tok := range flagTokens {
+				_, _, ok, qerr := t.ts.ToolResultActivityContainingEvidence(intentID, []string{tok})
+				if qerr != nil || !ok {
+					allCorroborated = false
+					break
+				}
+			}
+			result.FlagCorroborated = &allCorroborated
+			if !allCorroborated {
+				warnings = append(warnings, "Flag token in summary/evidence was not found verbatim in this intent's recorded tool_result outputs; execute a live HTTP request against the target and copy the exact flag verbatim from tool output (do not guess, reconstruct, or read from local config files).")
+			}
+		}
+		proofBasis := strings.ToLower(strings.TrimSpace(a.ProofBasis))
+		if proofBasis == "" && (strings.Contains(strings.ToLower(a.Summary), "static-analysis-unexecuted") || strings.Contains(strings.ToLower(a.Evidence), "static-analysis-unexecuted")) {
+			proofBasis = "static-analysis-unexecuted"
+		}
+		if proofBasis != "" {
+			result.ProofBasis = proofBasis
+			if recorded.NodeID > 0 {
+				if fn, nerr := t.ts.GetNode(recorded.NodeID); nerr == nil && fn != nil {
+					var fp map[string]any
+					if json.Unmarshal(fn.Payload, &fp) == nil && fp != nil {
+						fp["proof_basis"] = proofBasis
+						if updatedRaw, merr := json.Marshal(fp); merr == nil {
+							_ = t.ts.UpdateNodePayload(recorded.NodeID, updatedRaw)
+						}
+					}
+				}
+			}
+			if proofBasis == "static-analysis-unexecuted" && !(t.trafficDisabled || trafficCaptureExplicitlyOff()) {
+				warnings = append(warnings, "Finding has proof_basis=static-analysis-unexecuted while live traffic capture is enabled; execute the attack live against the target and attach verbatim tool_result / traffic_refs proof before calling prove_goal.")
+			}
+		}
+		if len(warnings) > 0 {
+			result.EvidenceWarning = strings.Join(warnings, " ")
 		}
 		if ignoredHintNote != "" {
 			if result.EvidenceNote != "" {
@@ -2355,15 +2671,27 @@ const factEvidenceMaxLines = 20
 func factEvidenceLines(evidence string) []string {
 	out := make([]string, 0, 4)
 	seen := map[string]bool{}
-	for _, raw := range strings.Split(evidence, "\n") {
+	addCandidate := func(raw string) bool {
 		line := strings.TrimSpace(raw)
 		if len([]rune(line)) < factEvidenceMinRunes || seen[line] {
-			continue
+			return false
 		}
 		seen[line] = true
 		out = append(out, line)
-		if len(out) == factEvidenceMaxLines {
+		return len(out) >= factEvidenceMaxLines
+	}
+	for _, raw := range strings.Split(evidence, "\n") {
+		if addCandidate(raw) {
 			break
+		}
+		if strings.Contains(raw, " -> ") || strings.Contains(raw, " => ") {
+			for _, part := range strings.Split(raw, " -> ") {
+				for _, seg := range strings.Split(part, " => ") {
+					if addCandidate(seg) {
+						return out
+					}
+				}
+			}
 		}
 	}
 	return out
@@ -2522,7 +2850,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"Consolidate observations from one exploration into ONE fact (summary = one-sentence conclusion, detail = related specifics) rather than splitting status, stack, and title across nodes.\n"+
 		"facts:[{...}] is the only parameter (usually one item; omitting intent_id links the running intent); returns matching ids.\n"+
 		"Record only verbatim tool-observed output (checked against recorded intent activity; shell output alone cannot prove a goal; operator_input quotes the operator message):\n"+
-		"  · evidence: brief 1-line command + proving output (put longer output in detail).\n"+
+		"  · evidence: put command on line 1 and verbatim proving output lines below it (put longer output in detail).\n"+
 		"  · confidence: observed (directly seen) | inferred (from phenomena). Negative conclusions: state observation + tentative reading; mark inferred unless exhausted and directly seen.\n"+
 		"  · source: target_response (target bodies/headers/errors/banners) | tool_output (port/scanner/status/timing verdicts) | third_party_intel (OSINT/CVE/public) | operator_input | inference (default). Other values refused."+
 		recordFactContractNote,
@@ -2576,7 +2904,12 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
-				return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil
+				res := actool.Text(fmt.Sprintf("fact recorded: %d", ids[0]))
+				if len(downgradedIdx) > 0 {
+					warn := fmt.Sprintf("provenance_warning: fact(s) at index %s declared confidence=observed with source=tool_output, but were downgraded to source=inference, confidence=inferred, provenance=unverified (%s). Quote recorded tool_result activity output verbatim in evidence if an authoritative observed fact is required.", strings.Join(downgradedIdx, ", "), lastProvNote)
+					res.Extra = []llm.Message{llm.UserText(warn)}
+				}
+				return res, nil
 			}
 			out := map[string]any{"ids": ids}
 			if len(downgradedIdx) > 0 {
@@ -3343,13 +3676,15 @@ func (t *ToolSet) waitForLease() actool.CoreTool {
 	return readTool("wait_for_lease",
 		"Wait server-side (no Bash sleep) for a host's mutation lease to free/release/expire per ARTEX_STATEFUL_LEASE_TTL_S, acquiring immediately when available. Default max_wait_s=25, max 45.",
 		obj(map[string]any{
-			"host":       str("target hostname"),
-			"max_wait_s": intp("max seconds to wait (default 25, max 45)"),
+			"host":         str("target hostname"),
+			"route_prefix": str("optional route prefix (default *)"),
+			"max_wait_s":   intp("max seconds to wait (default 25, max 45)"),
 		}, "host"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Host     string `json:"host"`
-				MaxWaitS int    `json:"max_wait_s"`
+				Host        string `json:"host"`
+				RoutePrefix string `json:"route_prefix"`
+				MaxWaitS    int    `json:"max_wait_s"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid input: " + err.Error()), nil
@@ -3357,6 +3692,10 @@ func (t *ToolSet) waitForLease() actool.CoreTool {
 			host := strings.TrimSpace(a.Host)
 			if host == "" {
 				return actool.Errorf("host is required"), nil
+			}
+			routePrefix := strings.TrimSpace(a.RoutePrefix)
+			if routePrefix == "" {
+				routePrefix = "*"
 			}
 			sg := t.statefulGuard
 			if sg == nil {
@@ -3374,7 +3713,7 @@ func (t *ToolSet) waitForLease() actool.CoreTool {
 				intentID = actor.IntentID
 			}
 			maxWait := resolveWaitForLeaseDuration(a.MaxWaitS)
-			res := sg.WaitForMutationLease(ctx, taskID, host, intentID, maxWait, 250*time.Millisecond)
+			res := sg.WaitForMutationLeaseForRoute(ctx, taskID, host, routePrefix, intentID, maxWait, 250*time.Millisecond)
 			return jsonResult(res)
 		})
 }

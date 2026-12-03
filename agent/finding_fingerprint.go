@@ -39,7 +39,9 @@ var (
 	fpAuthAdminRe  = regexp.MustCompile(`(?i)\b(?:as\s+(?:an?\s+)?admin(?:istrator)?|authenticated\s+as\s+(?:an?\s+)?admin(?:istrator)?|logged[\s-]+in\s+as\s+(?:an?\s+)?admin(?:istrator)?|with\s+admin(?:istrator)?\s+(?:privileges?|role|access|session|token|jwt|credentials?)|admin(?:istrator)?\s+(?:user|account|role|session|token|jwt|privileges?|context|credentials?)|privileged\s+(?:user|account)|superuser)\b`)
 
 	fpPreambleRe = regexp.MustCompile(`(?i)\b(?:after\s+(?:log(?:ging)?\s*in|authenticating|auth|signing\s*in)|once\s+(?:logged\s*in|authenticated)|first\s+(?:log\s*in|login|authenticate)|log(?:ged|ging)?\s*in\s+(?:via|at|to|through|using)|authenticat(?:e|ed|ing)\s+(?:via|at|to|through|using)|sign(?:ing|ed)?\s*in\s+(?:via|at|to)|obtain(?:ed|ing)?\s+(?:a\s+)?(?:token|jwt|session|cookie)|get\s+(?:a\s+)?(?:token|jwt|session)|fetch(?:ing|ed)?\s+(?:a\s+)?(?:token|jwt|session)|acquir(?:e|ed|ing)\s+(?:a\s+)?(?:token|jwt|session)|starting\s+(?:from|at)|navigat(?:e|ed|ing)\s+from|redirected\s+from|prerequisite|precondition|setup\s*:|step\s+1\b)`)
-	fpVulnHintRe = regexp.MustCompile(`(?i)\b(?:vulnerable|injectable|sqli|sql\s+injection|xss|cross-site\s+scripting|idor|bola|ssrf|mass\s+assignment|exploited|exploitable|leaks?|dumps?|exposes?|bypasses?|unauthorized|returns?\s+another|tamper(?:ing|ed)?)\b`)
+	fpVulnHintRe = regexp.MustCompile(`(?i)\b(?:vulnerable|injectable|sqli|sql\s+injection|nosqli?|nosql\s+injection|xss|cross-site\s+scripting|idor|bola|ssrf|ssti|template\s+injection|rce|command\s+injection|auth\s+bypass|file\s+upload|open\s+redirect|race\s+condition|deserialization|prototype\s+pollution|sensitive\s+data|information\s+disclosure|mass\s+assignment|exploited|exploitable|leaks?|dumps?|exposes?|bypasses?|unauthorized|returns?\s+another|tamper(?:ing|ed)?)\b`)
+	fpUUIDSegRe  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	fpHexIDSegRe = regexp.MustCompile(`^[0-9a-f]{16,}$`)
 )
 
 // FindingFingerprint returns a deterministic SHA-256 fingerprint for a finding
@@ -101,29 +103,88 @@ var vulnClassExactAliases = map[string]string{
 	"mass_assignment":                   "mass_assignment",
 	"bopla":                             "mass_assignment",
 	"broken_object_property_level_authorization": "mass_assignment",
-	"cwe_915":                    "mass_assignment",
-	"csrf":                       "csrf",
-	"cross_site_request_forgery": "csrf",
-	"cwe_352":                    "csrf",
-	"xxe":                        "xxe",
-	"xml_external_entity":        "xxe",
-	"cwe_611":                    "xxe",
-	"path_traversal":             "path_traversal",
-	"directory_traversal":        "path_traversal",
-	"cwe_22":                     "path_traversal",
+	"cwe_915":                            "mass_assignment",
+	"csrf":                               "csrf",
+	"cross_site_request_forgery":         "csrf",
+	"cwe_352":                            "csrf",
+	"xxe":                                "xxe",
+	"xml_external_entity":                "xxe",
+	"cwe_611":                            "xxe",
+	"path_traversal":                     "path_traversal",
+	"directory_traversal":                "path_traversal",
+	"cwe_22":                             "path_traversal",
+	"ssti":                               "ssti",
+	"server_side_template_injection":     "ssti",
+	"template_injection":                 "ssti",
+	"cwe_1336":                           "ssti",
+	"rce":                                "rce",
+	"remote_code_execution":              "rce",
+	"command_injection":                  "rce",
+	"os_command_injection":               "rce",
+	"cmdi":                               "rce",
+	"code_injection":                     "rce",
+	"remote_command_execution":           "rce",
+	"cwe_78":                             "rce",
+	"cwe_94":                             "rce",
+	"nosqli":                             "nosqli",
+	"nosql":                              "nosqli",
+	"nosql_injection":                    "nosqli",
+	"cwe_943":                            "nosqli",
+	"auth_bypass":                        "auth_bypass",
+	"authentication_bypass":              "auth_bypass",
+	"improper_authentication":            "auth_bypass",
+	"broken_authentication":              "auth_bypass",
+	"cwe_287":                            "auth_bypass",
+	"sensitive_data_exposure":            "sensitive_data_exposure",
+	"information_disclosure":             "sensitive_data_exposure",
+	"info_disclosure":                    "sensitive_data_exposure",
+	"data_exposure":                      "sensitive_data_exposure",
+	"exposure_of_sensitive_information":  "sensitive_data_exposure",
+	"cwe_200":                            "sensitive_data_exposure",
+	"file_upload":                        "file_upload",
+	"unrestricted_file_upload":           "file_upload",
+	"arbitrary_file_upload":              "file_upload",
+	"malicious_file_upload":              "file_upload",
+	"cwe_434":                            "file_upload",
+	"open_redirect":                      "open_redirect",
+	"url_redirection":                    "open_redirect",
+	"unvalidated_redirect":               "open_redirect",
+	"unvalidated_redirects_and_forwards": "open_redirect",
+	"cwe_601":                            "open_redirect",
+	"race_condition":                     "race_condition",
+	"toctou":                             "race_condition",
+	"concurrent_execution":               "race_condition",
+	"cwe_362":                            "race_condition",
+	"deserialization":                    "deserialization",
+	"insecure_deserialization":           "deserialization",
+	"deserialization_of_untrusted_data":  "deserialization",
+	"cwe_502":                            "deserialization",
+	"prototype_pollution":                "prototype_pollution",
+	"cwe_1321":                           "prototype_pollution",
 }
 
 var cweToVulnClass = map[string]string{
-	"89":  "sqli",
-	"639": "idor",
-	"79":  "xss",
-	"918": "ssrf",
-	"345": "jwt",
-	"347": "jwt",
-	"915": "mass_assignment",
-	"352": "csrf",
-	"611": "xxe",
-	"22":  "path_traversal",
+	"89":   "sqli",
+	"639":  "idor",
+	"79":   "xss",
+	"918":  "ssrf",
+	"345":  "jwt",
+	"347":  "jwt",
+	"915":  "mass_assignment",
+	"352":  "csrf",
+	"611":  "xxe",
+	"22":   "path_traversal",
+	"1336": "ssti",
+	"78":   "rce",
+	"94":   "rce",
+	"943":  "nosqli",
+	"287":  "auth_bypass",
+	"200":  "sensitive_data_exposure",
+	"434":  "file_upload",
+	"601":  "open_redirect",
+	"362":  "race_condition",
+	"502":  "deserialization",
+	"1321": "prototype_pollution",
 }
 
 func normalizeVulnClass(s string) string {
@@ -143,8 +204,8 @@ func normalizeVulnClass(s string) string {
 	}
 	padded := "_" + tok + "_"
 	// Keep NoSQL injection distinct from SQLi.
-	if strings.Contains(padded, "_nosql_") || strings.Contains(padded, "_nosqli_") {
-		return tok
+	if strings.Contains(padded, "_nosql_") || strings.Contains(padded, "_nosqli_") || strings.Contains(padded, "_nosql_injection_") {
+		return "nosqli"
 	}
 	switch {
 	case strings.Contains(padded, "_sqli_") || strings.Contains(padded, "_sql_injection_"):
@@ -169,6 +230,34 @@ func normalizeVulnClass(s string) string {
 		return "xxe"
 	case strings.Contains(padded, "_path_traversal_") || strings.Contains(padded, "_directory_traversal_"):
 		return "path_traversal"
+	case strings.Contains(padded, "_ssti_") || strings.Contains(padded, "_server_side_template_injection_") ||
+		strings.Contains(padded, "_template_injection_"):
+		return "ssti"
+	case strings.Contains(padded, "_rce_") || strings.Contains(padded, "_remote_code_execution_") ||
+		strings.Contains(padded, "_command_injection_") || strings.Contains(padded, "_os_command_injection_") ||
+		strings.Contains(padded, "_cmdi_") || strings.Contains(padded, "_code_injection_") ||
+		strings.Contains(padded, "_remote_command_execution_"):
+		return "rce"
+	case strings.Contains(padded, "_auth_bypass_") || strings.Contains(padded, "_authentication_bypass_") ||
+		strings.Contains(padded, "_improper_authentication_") || strings.Contains(padded, "_broken_authentication_"):
+		return "auth_bypass"
+	case strings.Contains(padded, "_sensitive_data_exposure_") || strings.Contains(padded, "_information_disclosure_") ||
+		strings.Contains(padded, "_info_disclosure_") || strings.Contains(padded, "_data_exposure_") ||
+		strings.Contains(padded, "_exposure_of_sensitive_information_"):
+		return "sensitive_data_exposure"
+	case strings.Contains(padded, "_file_upload_") || strings.Contains(padded, "_unrestricted_file_upload_") ||
+		strings.Contains(padded, "_arbitrary_file_upload_") || strings.Contains(padded, "_malicious_file_upload_"):
+		return "file_upload"
+	case strings.Contains(padded, "_open_redirect_") || strings.Contains(padded, "_url_redirection_") ||
+		strings.Contains(padded, "_unvalidated_redirect_"):
+		return "open_redirect"
+	case strings.Contains(padded, "_race_condition_") || strings.Contains(padded, "_toctou_"):
+		return "race_condition"
+	case strings.Contains(padded, "_deserialization_") || strings.Contains(padded, "_insecure_deserialization_") ||
+		strings.Contains(padded, "_deserialization_of_untrusted_data_"):
+		return "deserialization"
+	case strings.Contains(padded, "_prototype_pollution_"):
+		return "prototype_pollution"
 	}
 	return tok
 }
@@ -580,6 +669,32 @@ func splitPathAndQuery(raw string) (string, []string) {
 	return normalizeEndpointPath(pathPart), sortedQueryParamNames(queryPart)
 }
 
+func normalizeEndpointSegment(seg string) string {
+	if seg == "" {
+		return ""
+	}
+	if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") && len(seg) > 2 {
+		return "{id}"
+	}
+	if strings.HasPrefix(seg, ":") && len(seg) > 1 {
+		return "{id}"
+	}
+	allDigits := true
+	for i := 0; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return "{id}"
+	}
+	if fpUUIDSegRe.MatchString(seg) || fpHexIDSegRe.MatchString(seg) {
+		return "{id}"
+	}
+	return seg
+}
+
 func normalizeEndpointPath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" || p == "/" {
@@ -593,7 +708,14 @@ func normalizeEndpointPath(p string) string {
 	if p == "" {
 		return ""
 	}
-	return p
+	segs := strings.Split(p, "/")
+	for i, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		segs[i] = normalizeEndpointSegment(seg)
+	}
+	return strings.Join(segs, "/")
 }
 
 func sortedQueryParamNames(rawQuery string) []string {

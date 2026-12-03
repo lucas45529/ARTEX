@@ -519,3 +519,65 @@ func TestFindingWorkflowAutoBindRecentFindingTrafficPublicHooks(t *testing.T) {
 		t.Fatalf("expected (false, nil) with nil exploration store, got (%v, %v)", bound, err)
 	}
 }
+
+func TestFindingWorkflowSleepNonTrafficAndExchangeScoring(t *testing.T) {
+	if isCandidateTrafficActivity(db.Activity{Kind: "tool_use", Tool: "sleep"}) {
+		t.Fatal("expected lowercase sleep tool to be treated as non-traffic")
+	}
+
+	oldCapture := TrafficCaptureEnabled()
+	SetTrafficCaptureEnabled(func() bool { return true })
+	t.Cleanup(func() { SetTrafficCaptureEnabled(oldCapture) })
+
+	now := time.Now()
+	intentID := int64(88)
+	actReader := &stubActivityReader{
+		nodes: map[int64]*db.Node{
+			intentID: {ID: intentID, Kind: db.KindIntent},
+		},
+		acts: []db.Activity{
+			{ID: 1, NodeID: &intentID, Kind: "tool_use", Tool: "Bash", CreatedAt: now.Add(-15 * time.Second)},
+		},
+		details: map[int64]string{
+			1: `{"command":"curl -s -X POST http://app.example.test/api/items?id=2"}`,
+		},
+	}
+	lookup := &stubTrafficLookup{
+		byHost: map[string][]RecentTrafficExchange{
+			"app.example.test": {
+				// Older proof exchange (POST 201 with matching query id=2).
+				{ID: "ex-proof-201", TS: now.Add(-10 * time.Second).Unix(), Host: "app.example.test", Method: "POST", URL: "http://app.example.test/api/items?id=2", Status: 201},
+				// Newer benign cleanup call (DELETE 200) and newer 404 probe.
+				{ID: "ex-cleanup-del", TS: now.Add(-4 * time.Second).Unix(), Host: "app.example.test", Method: "DELETE", URL: "http://app.example.test/api/items?id=9", Status: 200},
+				{ID: "ex-newer-404", TS: now.Add(-2 * time.Second).Unix(), Host: "app.example.test", Method: "GET", URL: "http://app.example.test/api/items?id=999", Status: 404},
+			},
+		},
+	}
+	binder := &stubTrafficBinder{}
+	assetReader := &stubAssetReader{
+		assets: map[int64]*db.Asset{
+			10: {ID: 10, Domain: "app.example.test"},
+		},
+	}
+
+	ts := NewToolSet(nil, "worker-score")
+	recorded := &db.RecordedFinding{
+		FindingID: 77,
+		NodeID:    88,
+		Traffic:   &db.FindingTraffic{FindingID: 77, Bindings: []db.FindingTrafficBinding{}},
+	}
+	input := db.RecordFindingInput{
+		IntentID: intentID,
+		Summary:  "Mass assignment via POST http://app.example.test/api/items?id=2 returned HTTP 201",
+		Evidence: "POST /api/items?id=2 -> 201 Created",
+		AssetIDs: []int64{10},
+	}
+
+	bound, err := ts.autoBindRecentFindingTrafficWithDeps(t.Context(), input, recorded, actReader, assetReader, binder, lookup)
+	if err != nil || !bound {
+		t.Fatalf("expected bind to succeed: bound=%v err=%v", bound, err)
+	}
+	if len(binder.refs) == 0 || binder.refs[0].TrafficID != "ex-proof-201" {
+		t.Fatalf("expected proof-matching non-404 exchange ex-proof-201, got %+v", binder.refs)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -435,10 +436,7 @@ func (t *ToolSet) autoBindRecentFindingTrafficWithDeps(
 	if actReader == nil || binder == nil || lookup == nil {
 		return false, nil
 	}
-	intentID := input.IntentID
-	if intentID <= 0 {
-		intentID = t.ownerNode
-	}
+	intentID := t.effectiveIntentID(ctx, input.IntentID)
 	if intentID <= 0 {
 		return false, nil
 	}
@@ -472,6 +470,7 @@ func (t *ToolSet) autoBindRecentFindingTrafficWithDeps(
 	}
 
 	targets = prioritizeTargetsForFinding(targets, input.Summary, input.Evidence)
+	signals := extractFindingTrafficSignals(input.Name, input.Summary, input.Evidence)
 
 	byHost := map[string][]RecentTrafficExchange{}
 	var refs []db.TrafficRef
@@ -492,7 +491,7 @@ func (t *ToolSet) autoBindRecentFindingTrafficWithDeps(
 			byHost[tgt.host] = rows
 			exchanges = rows
 		}
-		match, found := matchExchangeForTarget(exchanges, tgt, intentStartTS, seenIDs)
+		match, found := matchExchangeForTarget(exchanges, tgt, intentStartTS, seenIDs, signals)
 		if !found {
 			continue
 		}
@@ -632,7 +631,7 @@ var nonTrafficTools = map[string]bool{
 	"LS":                    true,
 	"Glob":                  true,
 	"Grep":                  true,
-	"Sleep":                 true,
+	"sleep":                 true,
 	"TodoWrite":             true,
 	"report_finding":        true,
 	"record_fact":           true,
@@ -827,8 +826,211 @@ func prioritizeTargetsForFinding(targets []intentTrafficTarget, summary, evidenc
 	return append(preferred, rest...)
 }
 
-func matchExchangeForTarget(exchanges []RecentTrafficExchange, tgt intentTrafficTarget, sinceTS int64, seen map[string]bool) (RecentTrafficExchange, bool) {
-	var fallback *RecentTrafficExchange
+var (
+	fwMethodTokenRe     = regexp.MustCompile(`\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b`)
+	fwMethodPathTokenRe = regexp.MustCompile(`(?i)\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:/|https?://)`)
+	fwStatusHTTPRe      = regexp.MustCompile(`(?i)\bHTTP(?:/\d(?:\.\d)?)?\s+([1-5]\d{2})\b`)
+	fwStatusLabelRe     = regexp.MustCompile(`(?i)\b(?:status(?:\s+code)?|code|http)\s*[:=]?\s*([1-5]\d{2})\b`)
+	fwStatusArrowRe     = regexp.MustCompile(`(?:->|=>)\s*([1-5]\d{2})\b`)
+	fwStatusPhraseRe    = regexp.MustCompile(`(?i)\b([1-5]\d{2})\s+(?:OK|Created|Accepted|No Content|Moved|Found|Redirect|Bad Request|Unauthorized|Forbidden|Not Found|Method Not Allowed|Conflict|Unprocessable|Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable)\b`)
+	fwTokenRe           = regexp.MustCompile(`[a-z0-9_.-]{4,}`)
+)
+
+type findingTrafficSignals struct {
+	rawLower    string
+	methods     map[string]bool
+	statuses    map[int]bool
+	pathQueries map[string]bool
+	queryPairs  map[string]bool
+	queryKeys   map[string]bool
+	proofTokens []string
+}
+
+func extractFindingTrafficSignals(name, summary, evidence string) findingTrafficSignals {
+	corpus := strings.TrimSpace(strings.Join([]string{name, summary, evidence}, "\n"))
+	sig := findingTrafficSignals{
+		rawLower:    strings.ToLower(corpus),
+		methods:     map[string]bool{},
+		statuses:    map[int]bool{},
+		pathQueries: map[string]bool{},
+		queryPairs:  map[string]bool{},
+		queryKeys:   map[string]bool{},
+	}
+	if corpus == "" {
+		return sig
+	}
+	for _, m := range fwMethodTokenRe.FindAllStringSubmatch(corpus, -1) {
+		if len(m) >= 2 {
+			sig.methods[strings.ToUpper(m[1])] = true
+		}
+	}
+	for _, m := range fwMethodPathTokenRe.FindAllStringSubmatch(corpus, -1) {
+		if len(m) >= 2 {
+			sig.methods[strings.ToUpper(m[1])] = true
+		}
+	}
+	for _, re := range []*regexp.Regexp{fwStatusHTTPRe, fwStatusLabelRe, fwStatusArrowRe, fwStatusPhraseRe} {
+		for _, m := range re.FindAllStringSubmatch(corpus, -1) {
+			if len(m) >= 2 {
+				if code, err := strconv.Atoi(m[1]); err == nil && code >= 100 && code <= 599 {
+					sig.statuses[code] = true
+				}
+			}
+		}
+	}
+	addQuery := func(rawQuery string) {
+		for _, pair := range strings.Split(rawQuery, "&") {
+			if pair == "" {
+				continue
+			}
+			k, v, hasEq := strings.Cut(pair, "=")
+			if dec, err := url.QueryUnescape(k); err == nil {
+				k = dec
+			}
+			k = strings.ToLower(strings.TrimSpace(k))
+			if k != "" {
+				sig.queryKeys[k] = true
+			}
+			if hasEq {
+				if dec, err := url.QueryUnescape(v); err == nil {
+					v = dec
+				}
+				v = strings.ToLower(strings.TrimSpace(v))
+				if k != "" && v != "" {
+					sig.queryPairs[k+"="+v] = true
+				}
+			}
+		}
+	}
+	for _, raw := range fpURLRe.FindAllString(corpus, 16) {
+		raw = strings.TrimRight(raw, ".,;:!?)`'\x22")
+		if u, err := url.Parse(raw); err == nil {
+			p := u.Path
+			if p == "" {
+				p = "/"
+			}
+			if u.RawQuery != "" {
+				sig.pathQueries[strings.ToLower(p+"?"+u.RawQuery)] = true
+				addQuery(u.RawQuery)
+			}
+		}
+	}
+	for _, m := range fpBarePathRe.FindAllStringSubmatch(corpus, 16) {
+		if len(m) == 2 {
+			raw := strings.TrimRight(m[1], ".,;:!?)`'\x22")
+			if p, q, ok := strings.Cut(raw, "?"); ok && q != "" {
+				if p == "" {
+					p = "/"
+				}
+				sig.pathQueries[strings.ToLower(p+"?"+q)] = true
+				addQuery(q)
+			}
+		}
+	}
+	seenTok := map[string]bool{}
+	for _, tok := range fwTokenRe.FindAllString(sig.rawLower, 64) {
+		if fpNameGenericTokens[tok] || seenTok[tok] {
+			continue
+		}
+		seenTok[tok] = true
+		sig.proofTokens = append(sig.proofTokens, tok)
+		if len(sig.proofTokens) >= 32 {
+			break
+		}
+	}
+	return sig
+}
+
+func scoreExchangeForTargetAndSignals(ex RecentTrafficExchange, exactPath bool, signals findingTrafficSignals) int {
+	score := 0
+	if exactPath {
+		score += 100
+	} else {
+		score += 40
+	}
+
+	if ex.Status == 404 && !signals.statuses[404] {
+		score -= 80
+	} else if ex.Status > 0 && ex.Status != 404 {
+		score += 20
+		if ex.Status >= 200 && ex.Status < 400 {
+			score += 10
+		}
+	}
+	if ex.Status > 0 && signals.statuses[ex.Status] {
+		score += 50
+	}
+
+	if m := strings.ToUpper(strings.TrimSpace(ex.Method)); m != "" && len(signals.methods) > 0 {
+		if signals.methods[m] {
+			score += 40
+		} else {
+			score -= 20
+		}
+	}
+
+	if u, err := url.Parse(strings.TrimSpace(ex.URL)); err == nil {
+		p := u.Path
+		if p == "" {
+			p = "/"
+		}
+		if u.RawQuery != "" {
+			pq := strings.ToLower(p + "?" + u.RawQuery)
+			if signals.pathQueries[pq] {
+				score += 60
+			}
+			pairHits := 0
+			keyHits := 0
+			for _, pair := range strings.Split(u.RawQuery, "&") {
+				if pair == "" {
+					continue
+				}
+				k, v, hasEq := strings.Cut(pair, "=")
+				if dec, err := url.QueryUnescape(k); err == nil {
+					k = dec
+				}
+				k = strings.ToLower(strings.TrimSpace(k))
+				if hasEq {
+					if dec, err := url.QueryUnescape(v); err == nil {
+						v = dec
+					}
+					v = strings.ToLower(strings.TrimSpace(v))
+					if k != "" && v != "" && pairHits < 3 {
+						kv := k + "=" + v
+						if signals.queryPairs[kv] || strings.Contains(signals.rawLower, kv) {
+							score += 25
+							pairHits++
+							continue
+						}
+					}
+				}
+				if k != "" && keyHits < 3 && signals.queryKeys[k] {
+					score += 10
+					keyHits++
+				}
+			}
+		}
+	}
+
+	exCorpus := strings.ToLower(ex.URL + " " + ex.URLTemplate)
+	tokHits := 0
+	for _, tok := range signals.proofTokens {
+		if strings.Contains(exCorpus, tok) {
+			score += 10
+			tokHits++
+			if tokHits >= 4 {
+				break
+			}
+		}
+	}
+	return score
+}
+
+func matchExchangeForTarget(exchanges []RecentTrafficExchange, tgt intentTrafficTarget, sinceTS int64, seen map[string]bool, signals findingTrafficSignals) (RecentTrafficExchange, bool) {
+	var best RecentTrafficExchange
+	bestScore := -1 << 30
+	found := false
+
 	for i := range exchanges {
 		ex := exchanges[i]
 		if ex.ID == "" || seen[ex.ID] {
@@ -844,29 +1046,30 @@ func matchExchangeForTarget(exchanges []RecentTrafficExchange, tgt intentTraffic
 		if tgt.port != "" && !portsMatch(ex.URL, exPort, tgt.port) {
 			continue
 		}
+		exactPath := true
 		if tgt.path != "" {
-			if exPath == tgt.path {
-				return ex, true
+			if exPath != tgt.path {
+				if len(tgt.path) > 1 && (strings.TrimRight(exPath, "/") == strings.TrimRight(tgt.path, "/") || ex.URLTemplate == tgt.path) {
+					exactPath = false
+				} else {
+					continue
+				}
 			}
-			if fallback == nil && len(tgt.path) > 1 && (strings.TrimRight(exPath, "/") == strings.TrimRight(tgt.path, "/") || ex.URLTemplate == tgt.path) {
-				cp := ex
-				fallback = &cp
-			}
-			continue
-		}
-		if tgt.contains != "" {
+		} else if tgt.contains != "" {
 			needle := strings.ToLower(tgt.contains)
-			if strings.Contains(strings.ToLower(ex.URL), needle) || strings.Contains(strings.ToLower(ex.URLTemplate), needle) {
-				return ex, true
+			if !strings.Contains(strings.ToLower(ex.URL), needle) && !strings.Contains(strings.ToLower(ex.URLTemplate), needle) {
+				continue
 			}
-			continue
+			exactPath = false
 		}
-		return ex, true
+		score := scoreExchangeForTargetAndSignals(ex, exactPath, signals)
+		if !found || score > bestScore || (score == bestScore && (ex.TS > best.TS || (ex.TS == best.TS && ex.ID > best.ID))) {
+			best = ex
+			bestScore = score
+			found = true
+		}
 	}
-	if fallback != nil {
-		return *fallback, true
-	}
-	return RecentTrafficExchange{}, false
+	return best, found
 }
 
 func parseTrafficTargetURL(raw string) (intentTrafficTarget, bool) {
