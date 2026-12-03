@@ -148,6 +148,7 @@ const (
 // OpenAI's public endpoint).
 const FormatOllama llm.Format = "ollama"
 const FormatBedrockGateway llm.Format = "bedrock-gateway"
+const FormatBlindedRelay llm.Format = "blinded-relay"
 
 // DefaultOllamaBaseURL is the base of Ollama's OpenAI-compatible endpoint the
 // provider appends /chat/completions to. Must never end up empty: with an
@@ -287,6 +288,13 @@ func FromEnv() (Config, bool) {
 		if c.BaseURL == "" || c.Model == "" {
 			return Config{}, false
 		}
+	case "blinded-relay":
+		c.Format = FormatBlindedRelay
+		c.APIKey = strings.TrimSpace(os.Getenv("ARTEX_LLM_API_KEY"))
+		c.CustomHeaders = os.Getenv("ARTEX_LLM_CUSTOM_HEADERS")
+		if c.BaseURL == "" || c.Model == "" {
+			return Config{}, false
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		c.APIKey = anthKey
@@ -342,6 +350,10 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		c.Format = FormatBedrockGateway
 		// No public-provider defaults: an absent URL, model or token fails closed.
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(c.BaseURL, "/invoke-with-response-stream"), "/invoke"), "/")
+	case "blinded-relay":
+		c.Format = FormatBlindedRelay
+		// OpenAI-compatible wire format appends /chat/completions; tolerate a full URL.
+		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/chat/completions"), "/")
 	default:
 		c.Format = llm.FormatAnthropic
 		// provider appends "/v1/messages".
@@ -375,6 +387,8 @@ func (c Config) Provider() string {
 		return "ollama"
 	case FormatBedrockGateway:
 		return "bedrock-gateway"
+	case FormatBlindedRelay:
+		return "blinded-relay"
 	}
 	return "anthropic"
 }
@@ -412,6 +426,17 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		wireFormat = llm.FormatAnthropic
 		qt := client.Transport.(quotaAwareTransport)
 		qt.base = &bedrockGatewayTransport{base: qt.base, baseURL: baseURL, token: apiKey, model: c.Model, headers: headers}
+		client.Transport = qt
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	if wireFormat == FormatBlindedRelay {
+		relayPub, err := validateBlindedRelay(baseURL, apiKey, c.Model, c.CustomHeaders)
+		if err != nil {
+			return nil, err
+		}
+		wireFormat = llm.FormatOpenAI
+		qt := client.Transport.(quotaAwareTransport)
+		qt.base = &blindedRelayTransport{base: qt.base, relayPub: relayPub}
 		client.Transport = qt
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
@@ -570,6 +595,9 @@ func isLoopbackDialAddr(addr string) bool {
 	if err != nil {
 		return false
 	}
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		return true
+	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
@@ -580,19 +608,22 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 	if proxy == "" {
 		// Empty = direct (over Mullvad VPN in ARTEX_PRIVATE_MODE=1 without strict Tor);
 		// no fallback to HTTP_PROXY/HTTPS_PROXY env vars. Under ARTEX_TOR_STRICT=1,
-		// non-loopback direct dials fail closed.
+		// non-loopback direct dials fail closed, and .onion dials never fall through
+		// to local DNS.
 		transport.Proxy = nil
-		if envBool("ARTEX_TOR_STRICT") {
-			baseDial := (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-			if transport.DialContext != nil {
-				baseDial = transport.DialContext
+		baseDial := (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		if transport.DialContext != nil {
+			baseDial = transport.DialContext
+		}
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, _ := net.SplitHostPort(addr)
+			if isOnionHost(host) {
+				return nil, errors.New("llm: socks5h proxy required for .onion destination")
 			}
-			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				if envBool("ARTEX_TOR_STRICT") && !isLoopbackDialAddr(addr) {
-					return nil, fmt.Errorf("llm: proxy required in strict Tor mode (refusing direct dial to %s)", addr)
-				}
-				return baseDial(ctx, network, addr)
+			if envBool("ARTEX_TOR_STRICT") && !isLoopbackDialAddr(addr) {
+				return nil, fmt.Errorf("llm: proxy required in strict Tor mode (refusing direct dial to %s)", addr)
 			}
+			return baseDial(ctx, network, addr)
 		}
 	} else {
 		proxyURL, err := url.Parse(proxy)
@@ -645,13 +676,13 @@ func ValidateUserAgent(raw string) (string, error) {
 // SSE stream from flooding the log.
 func logTestConnection(c Config, capt *llmrec.Capture) {
 	attempts := capt.Attempts()
-	if c.Format == FormatBedrockGateway {
+	if c.Format == FormatBedrockGateway || c.Format == FormatBlindedRelay {
 		if len(attempts) == 0 {
-			slog.Warn("[llm-test] bedrock-gateway: no HTTP request was sent")
+			slog.Warn("[llm-test] " + c.Provider() + ": no HTTP request was sent")
 			return
 		}
 		for i, a := range attempts {
-			slog.Info("[llm-test] bedrock-gateway attempt", "attempt", i+1, "attempts", len(attempts), "status", a.Status)
+			slog.Info("[llm-test] "+c.Provider()+" attempt", "attempt", i+1, "attempts", len(attempts), "status", a.Status)
 		}
 		return
 	}
@@ -751,6 +782,17 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 				return lat, "", gwErr
 			}
 			return lat, "", fmt.Errorf("Bedrock gateway connection failed")
+		}
+		if c.Format == FormatBlindedRelay {
+			attempts := capt.Attempts()
+			if len(attempts) > 0 && attempts[len(attempts)-1].Status >= 400 {
+				return lat, "", fmt.Errorf("Blinded relay returned HTTP %d", attempts[len(attempts)-1].Status)
+			}
+			var brErr *blindedRelayError
+			if errors.As(err, &brErr) {
+				return lat, "", brErr
+			}
+			return lat, "", fmt.Errorf("Blinded relay connection failed")
 		}
 		return lat, "", err
 	}

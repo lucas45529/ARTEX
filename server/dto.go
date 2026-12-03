@@ -657,12 +657,20 @@ type LLMProfileDTO struct {
 	PriceCacheWritePerM float64 `json:"price_cache_write_per_m"`
 }
 
-func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
+// MaskedBlindedRelayURL is returned in place of a blinded-relay profile's
+// base_url when private mode is active.
+const MaskedBlindedRelayURL = "blinded-relay://masked"
+
+func llmProfileDTOForMode(p *db.LLMProfile, privateMode bool) LLMProfileDTO {
+	baseURL := p.BaseURL
+	if privateMode && p.Format == "blinded-relay" && baseURL != "" {
+		baseURL = MaskedBlindedRelayURL
+	}
 	return LLMProfileDTO{
 		ID:               i64s(p.ID),
 		Name:             p.Name,
 		Format:           p.Format,
-		BaseURL:          p.BaseURL,
+		BaseURL:          baseURL,
 		Proxy:            maskedSecret(p.Proxy),
 		ProxySet:         p.Proxy != "",
 		Model:            p.Model,
@@ -690,10 +698,23 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 	}
 }
 
+func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
+	return llmProfileDTOForMode(p, isPrivateMode())
+}
+
 func llmProfileDTOs(in []*db.LLMProfile) []LLMProfileDTO {
 	out := make([]LLMProfileDTO, 0, len(in))
 	for _, p := range in {
 		out = append(out, llmProfileDTO(p))
+	}
+	return out
+}
+
+func (s *Server) llmProfileDTOs(in []*db.LLMProfile) []LLMProfileDTO {
+	priv := (s != nil && s.privateMode) || isPrivateMode()
+	out := make([]LLMProfileDTO, 0, len(in))
+	for _, p := range in {
+		out = append(out, llmProfileDTOForMode(p, priv))
 	}
 	return out
 }

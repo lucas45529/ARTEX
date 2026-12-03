@@ -39,7 +39,7 @@ test("openAICompatiblePresetSelected re-derives the preset for a saved openai pr
 });
 
 test("openAICompatiblePresetSelected leaves every other format alone", () => {
-  for (const format of ["anthropic", "openai-responses", "ollama", "bedrock-gateway", "", null, undefined]) {
+  for (const format of ["anthropic", "openai-responses", "ollama", "bedrock-gateway", "blinded-relay", "", null, undefined]) {
     assert.equal(
       openAICompatiblePresetSelected(format, "https://gw.example/v1"),
       false,

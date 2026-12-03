@@ -74,7 +74,7 @@ const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
 };
 // LLM profile formats. The default in the create form is "anthropic"; "ollama" is the
 // keyless local-server format (base URL defaults to http://127.0.0.1:11434/v1).
-type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama" | "bedrock-gateway";
+type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama" | "bedrock-gateway" | "blinded-relay";
 const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: t("Not sent (default)") },
@@ -382,7 +382,11 @@ function ProfileSheet({
     if (!open) return;
     setName(profile?.name ?? "");
     setFormat(
-      profile?.format === "openai" || profile?.format === "openai-responses" || profile?.format === "ollama" || profile?.format === "bedrock-gateway"
+      profile?.format === "openai" ||
+        profile?.format === "openai-responses" ||
+        profile?.format === "ollama" ||
+        profile?.format === "bedrock-gateway" ||
+        profile?.format === "blinded-relay"
         ? profile.format
         : "anthropic",
     );
@@ -518,7 +522,7 @@ function ProfileSheet({
         max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
         session_header_key: sessionHeaderKey.trim(),
         user_agent: userAgent.trim(),
-        custom_headers: format === "bedrock-gateway" ? customHeaders : "",
+        custom_headers: format === "bedrock-gateway" || format === "blinded-relay" ? customHeaders : "",
         clear_custom_headers: clearCustomHeaders,
         retry,
       });
@@ -546,6 +550,10 @@ function ProfileSheet({
   } else if (format === "bedrock-gateway") {
     keyLabel = "Bearer token";
     basePlaceholder = "https://gateway.example.com/bedrock";
+    if (keyHint) keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
+  } else if (format === "blinded-relay") {
+    keyLabel = "Bearer token";
+    basePlaceholder = "http://<onion-or-https-relay>/v1";
     if (keyHint) keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
   } else if (keyHint) {
     keyPlaceholder = t("Set ({hint}); leave empty to keep it", { hint: keyHint });
@@ -611,6 +619,7 @@ function ProfileSheet({
                   <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
                   <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
                   <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
+                  <SelectItem value="blinded-relay">Blinded relay</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -642,7 +651,7 @@ function ProfileSheet({
                     variant="outline"
                     size="icon"
                     className="shrink-0"
-                    disabled={loadingModels || format === "bedrock-gateway"}
+                    disabled={loadingModels || format === "bedrock-gateway" || format === "blinded-relay"}
                     onClick={loadModels}
                     title={t("Load available models from the API")}
                   >
@@ -690,7 +699,13 @@ function ProfileSheet({
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-base-url">{format === "bedrock-gateway" ? "Gateway base URL (required)" : t("Base URL (optional)")}</Label>
+            <Label htmlFor="p-base-url">
+              {format === "bedrock-gateway"
+                ? "Gateway base URL (required)"
+                : format === "blinded-relay"
+                  ? "Relay base URL (required)"
+                  : t("Base URL (optional)")}
+            </Label>
             <Input
               id="p-base-url"
               className="font-mono"
@@ -707,12 +722,42 @@ function ProfileSheet({
             )}
           </div>
 
-          {format === "bedrock-gateway" && (
+          {(format === "bedrock-gateway" || format === "blinded-relay") && (
             <div className="grid gap-2">
-              <Label htmlFor="p-custom-headers">Custom gateway headers (optional)</Label>
-              <textarea id="p-custom-headers" className="min-h-20 w-full rounded-md border bg-background px-3 py-2 font-mono text-sm" placeholder="X-Example-Route: demo" value={customHeaders} onChange={(e) => { setCustomHeaders(e.target.value); setClearCustomHeaders(false); }} spellCheck={false} />
-              <p className="text-muted-foreground text-xs">One Name: Value per line. Values are encrypted and cannot be viewed after saving. Leave blank to keep saved headers.</p>
-              {profile?.custom_headers_set && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={clearCustomHeaders} onChange={(e) => { setClearCustomHeaders(e.target.checked); if (e.target.checked) setCustomHeaders(""); }} />Clear saved custom headers</label>}
+              <Label htmlFor="p-custom-headers">
+                {format === "blinded-relay"
+                  ? "Relay X25519 public key header (optional)"
+                  : "Custom gateway headers (optional)"}
+              </Label>
+              <textarea
+                id="p-custom-headers"
+                className="min-h-20 w-full rounded-md border bg-background px-3 py-2 font-mono text-sm"
+                placeholder={format === "blinded-relay" ? "X-Artex-Relay-PubKey: <base64>" : "X-Example-Route: demo"}
+                value={customHeaders}
+                onChange={(e) => {
+                  setCustomHeaders(e.target.value);
+                  setClearCustomHeaders(false);
+                }}
+                spellCheck={false}
+              />
+              <p className="text-muted-foreground text-xs">
+                {format === "blinded-relay"
+                  ? "Optional X-Artex-Relay-PubKey: <base64> for X25519 E2EE envelope sealing. Leave blank to keep saved value or omit for Tor .onion unsealed mode."
+                  : "One Name: Value per line. Values are encrypted and cannot be viewed after saving. Leave blank to keep saved headers."}
+              </p>
+              {profile?.custom_headers_set && (
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={clearCustomHeaders}
+                    onChange={(e) => {
+                      setClearCustomHeaders(e.target.checked);
+                      if (e.target.checked) setCustomHeaders("");
+                    }}
+                  />
+                  Clear saved custom headers
+                </label>
+              )}
             </div>
           )}
 

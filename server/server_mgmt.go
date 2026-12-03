@@ -2183,7 +2183,7 @@ func (s *Server) pgListProfiles(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"profiles": llmProfileDTOs(ps)})
+	writeJSON(w, 200, map[string]any{"profiles": s.llmProfileDTOs(ps)})
 }
 
 func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
@@ -2228,10 +2228,29 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		p.Proxy = stored.Proxy
 	}
-	if p.Format == "bedrock-gateway" {
-		if _, err := agent.ParseBedrockGatewayHeaders(p.CustomHeaders); err != nil {
-			writeErr(w, 400, err.Error())
+	if strings.TrimSpace(p.BaseURL) == MaskedBlindedRelayURL {
+		if p.Format != "blinded-relay" {
+			writeErr(w, 400, "enter a new base_url when changing away from blinded-relay")
 			return
+		}
+		stored, err := pg.ProfileByID(p.ID)
+		if p.ID == 0 || err != nil || stored == nil || stored.Format != "blinded-relay" {
+			writeErr(w, 400, "base_url is a masked placeholder but no stored blinded-relay base_url to keep; enter the base_url")
+			return
+		}
+		p.BaseURL = stored.BaseURL
+	}
+	if p.Format == "bedrock-gateway" || p.Format == "blinded-relay" {
+		if p.Format == "bedrock-gateway" {
+			if _, err := agent.ParseBedrockGatewayHeaders(p.CustomHeaders); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		} else {
+			if _, err := agent.ParseBlindedRelayHeaders(p.CustomHeaders); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
 		}
 		if p.ID != 0 {
 			stored, err := pg.ProfileByID(p.ID)
@@ -2241,7 +2260,11 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			}
 			if stored != nil && !sameLLMRoute(p.Format, p.BaseURL, p.Proxy, stored.Format, stored.BaseURL, stored.Proxy) {
 				if strings.TrimSpace(p.APIKey) == "" {
-					writeErr(w, 400, "enter the bearer token when changing the Bedrock gateway endpoint or proxy")
+					if p.Format == "bedrock-gateway" {
+						writeErr(w, 400, "enter the bearer token when changing the Bedrock gateway endpoint or proxy")
+					} else {
+						writeErr(w, 400, "enter the bearer token when changing the Blinded relay endpoint or proxy")
+					}
 					return
 				}
 				if p.CustomHeaders == "" {
@@ -2250,7 +2273,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else if p.CustomHeaders != "" {
-		writeErr(w, 400, "custom headers require the Bedrock gateway format")
+		writeErr(w, 400, "custom headers require the Bedrock gateway or Blinded relay format")
 		return
 	} else {
 		p.ClearCustomHeaders = true
@@ -2299,7 +2322,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.UserAgent = ua
-	if p.Format == "bedrock-gateway" {
+	if p.Format == "bedrock-gateway" || p.Format == "blinded-relay" {
 		validate := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 		validate.CustomHeaders = p.CustomHeaders
 		if p.ID != 0 {
@@ -2767,6 +2790,10 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.Provider) == "bedrock-gateway" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "enter the Bedrock model ID manually; this gateway has no model-list endpoint"})
+		return
+	}
+	if strings.TrimSpace(req.Provider) == "blinded-relay" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "enter the blinded relay model alias manually; the relay exposes no model-list endpoint"})
 		return
 	}
 	var storedProfile *db.LLMProfile

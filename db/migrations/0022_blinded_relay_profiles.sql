@@ -1,0 +1,4 @@
+-- Allow blinded-relay LLM profiles (Stufe 2/3 E2EE relay).
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_format_check;
+ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_format_check
+    CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock-gateway','blinded-relay'));

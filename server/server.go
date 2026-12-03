@@ -526,7 +526,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	var sessionHeaderKey string
 	var userAgent string
 	var retry db.RetryOverride
-	clearCustomHeaders := format != "bedrock-gateway"
+	clearCustomHeaders := format != "bedrock-gateway" && format != "blinded-relay"
 	if profs, _ := s.m.pg.ListProfiles(); profs != nil {
 		for _, p := range profs {
 			if p.Name == "default" {
@@ -1579,11 +1579,15 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
+	baseURL := s.llmCfg.BaseURL
+	if (s.privateMode || isPrivateMode()) && s.llmCfg.Format == agent.FormatBlindedRelay && baseURL != "" {
+		baseURL = MaskedBlindedRelayURL
+	}
 	writeJSON(w, 200, map[string]any{
 		"configured":       s.llmOn,
 		"provider":         s.llmCfg.Provider(),
 		"model":            s.llmCfg.Model,
-		"base_url":         s.llmCfg.BaseURL,
+		"base_url":         baseURL,
 		"proxy":            maskedSecret(s.llmCfg.Proxy),
 		"proxy_set":        s.llmCfg.Proxy != "",
 		"key_set":          s.llmCfg.APIKey != "",
@@ -1619,6 +1623,15 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		req.Proxy = s.llmCfg.Proxy
 		s.cfgMu.Unlock()
 	}
+	if strings.TrimSpace(req.BaseURL) == MaskedBlindedRelayURL {
+		if strings.TrimSpace(req.Provider) != "blinded-relay" {
+			writeErr(w, 400, "enter a new base_url when changing away from blinded-relay")
+			return
+		}
+		s.cfgMu.Lock()
+		req.BaseURL = s.llmCfg.BaseURL
+		s.cfgMu.Unlock()
+	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
@@ -1637,7 +1650,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 			cfg.APIKey = s.llmCfg.APIKey
 		}
-		if cfg.CustomHeaders == "" && cfg.Format == agent.FormatBedrockGateway {
+		if cfg.CustomHeaders == "" && (cfg.Format == agent.FormatBedrockGateway || cfg.Format == agent.FormatBlindedRelay) {
 			cfg.CustomHeaders = s.llmCfg.CustomHeaders
 		}
 	}
@@ -1711,6 +1724,24 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			s.cfgMu.Unlock()
 		}
 	}
+	if strings.TrimSpace(req.BaseURL) == MaskedBlindedRelayURL {
+		prov := strings.TrimSpace(req.Provider)
+		if prov == "" && stored != nil {
+			prov = stored.Format
+		}
+		if prov != "blinded-relay" {
+			writeErr(w, 400, "enter a new base_url when changing away from blinded-relay")
+			return
+		}
+		req.BaseURL = ""
+		if stored == nil {
+			s.cfgMu.Lock()
+			if s.llmCfg.Format == agent.FormatBlindedRelay {
+				req.BaseURL = s.llmCfg.BaseURL
+			}
+			s.cfgMu.Unlock()
+		}
+	}
 	if stored != nil {
 		if strings.TrimSpace(req.Provider) == "" {
 			req.Provider = stored.Format
@@ -1718,7 +1749,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(req.Model) == "" {
 			req.Model = stored.Model
 		}
-		if strings.TrimSpace(req.BaseURL) == "" {
+		if strings.TrimSpace(req.BaseURL) == "" && strings.TrimSpace(req.Provider) == stored.Format {
 			req.BaseURL = stored.BaseURL
 		}
 		if strings.TrimSpace(req.Proxy) == "" {
@@ -1784,7 +1815,12 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	if stored != nil && cfg.CustomHeaders == "" && sameLLMCredentialRoute(cfg, stored.Format, stored.BaseURL, stored.Proxy) {
 		cfg.CustomHeaders = stored.CustomHeaders
 	}
-	if _, err := agent.ParseBedrockGatewayHeaders(cfg.CustomHeaders); err != nil {
+	if cfg.Format == agent.FormatBlindedRelay {
+		if _, err := agent.ParseBlindedRelayHeaders(cfg.CustomHeaders); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	} else if _, err := agent.ParseBedrockGatewayHeaders(cfg.CustomHeaders); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
