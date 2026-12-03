@@ -177,7 +177,7 @@ func (s *scanIngest) finalize() {
 		}
 		sampleDetails := make([]any, 0, len(g.entries))
 		for _, e := range g.entries {
-			if k.kind == "httpx" || k.kind == "ffuf" {
+			if k.kind == "httpx" || k.kind == "ffuf" || k.kind == "katana" || k.kind == "feroxbuster" {
 				sampleDetails = append(sampleDetails, map[string]any{"url": e.sample, "detail": e.detail})
 			} else {
 				sampleDetails = append(sampleDetails, e.detail)
@@ -206,6 +206,15 @@ func (s *scanIngest) finalize() {
 				"count":             g.count,
 				"samples":           sampleDetails,
 				"truncated_samples": g.count > len(sampleDetails),
+			}
+			s.fact(summary, detail)
+		case "katana", "feroxbuster":
+			statusInt, _ := strconv.Atoi(k.bucket)
+			summary := fmt.Sprintf("%s: %d endpoints on %s returned status %s (e.g. %s)",
+				k.kind, g.count, k.host, k.bucket, strings.Join(g.sampleKeys, ", "))
+			detail := map[string]any{
+				"host": k.host, "status_code": statusInt, "count": g.count,
+				"samples": sampleDetails, "truncated_samples": g.count > len(sampleDetails),
 			}
 			s.fact(summary, detail)
 		case "nuclei":

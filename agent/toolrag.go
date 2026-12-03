@@ -48,6 +48,13 @@ var toolRAGSynonymGroups = [][]string{
 	{"xxe", "xml"},
 	{"csrf", "xsrf"},
 	{"graphql", "gql"},
+	{"web3", "solidity", "evm", "defi", "vault", "erc4626", "oracle", "flashloan", "bridge", "governance", "reentrancy"},
+	{"ad", "kerberos", "ldap", "smb", "cert", "adcs", "bloodhound"},
+	{"smuggling", "h2c", "cache", "desync", "clte", "tecl"},
+	{"ssti", "template", "csti"},
+	{"race", "toctou", "singlepacket", "lastbytesync"},
+	{"fuzz", "fuzzing", "crash", "panic", "seed", "coverage", "invariant"},
+	{"deserialize", "deserialization", "protobuf", "rlp"},
 }
 
 var toolRAGSynonyms = buildSynonymMap(toolRAGSynonymGroups)
