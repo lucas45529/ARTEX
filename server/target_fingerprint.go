@@ -11,6 +11,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -145,6 +146,11 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 	if err != nil {
 		return nil, 0, err
 	}
+	if resp != nil && s.engine != nil {
+		if sg := s.engine.statefulGuardForTask(); sg != nil {
+			sg.RecordBaseline(t.ID, rootHost)
+		}
+	}
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	resp.Body.Close()
 
@@ -172,7 +178,8 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		seenLinks[l] = true
 		links = append(links, l)
 	}
-	canonicalHost := probe.crossHostRedirect
+	redirectsSnapshot, crossHostRedirect := probe.redirectSnapshot()
+	canonicalHost := crossHostRedirect
 	if m := htmlCanonicalLinkRe.FindStringSubmatch(bodyStr); len(m) == 2 {
 		addLink(m[1])
 		if cu, cerr := url.Parse(m[1]); cerr == nil && cu.Hostname() != "" {
@@ -211,11 +218,8 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 	probeExists := map[string]bool{}
 	if allowFingerprintExtraProbes(t.Goal, t.Description) {
 		originBase := cleanRoot.Scheme + "://" + cleanRoot.Host
-		for _, p := range []string{"/login", "/signup", "/app", "/docs"} {
-			st := probeHeadThenGet(reqCtx, client, originBase+p)
-			probePaths[p] = st
-			probeExists[p] = st > 0 && st != http.StatusNotFound && st != http.StatusGone
-		}
+		probePaths, probeExists = probeFingerprintExtraPaths(reqCtx, client, originBase)
+		redirectsSnapshot, _ = probe.redirectSnapshot()
 	}
 
 	trimmedBody := strings.TrimSpace(bodyStr)
@@ -247,7 +251,7 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		ContentType:   ct,
 		Title:         title,
 		Server:        resp.Header.Get("Server"),
-		Redirects:     probe.redirects,
+		Redirects:     redirectsSnapshot,
 		Links:         links,
 		ProbePaths:    probePaths,
 		ProbeExists:   probeExists,
@@ -298,10 +302,17 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 // policy recorded.
 type targetProbe struct {
 	client *http.Client
+	mu     sync.Mutex
 	// redirects are the Location targets seen, followed or not.
 	redirects []string
 	// crossHostRedirect is the last redirect target outside the scope of the root.
 	crossHostRedirect string
+}
+
+func (p *targetProbe) redirectSnapshot() ([]string, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.redirects...), p.crossHostRedirect
 }
 
 // newTargetProbe builds the client of a fingerprint run for the root URL. ctx
@@ -325,16 +336,20 @@ func (s *Server) newTargetProbe(ctx context.Context, root *url.URL) (*targetProb
 			req.Header.Del("Authorization")
 			req.Header.Del("Cookie")
 			if !sameTargetScope(root, req.URL) {
+				p.mu.Lock()
 				if req.URL.Hostname() != "" {
 					p.crossHostRedirect = strings.ToLower(req.URL.Host)
 				}
 				p.redirects = append(p.redirects, req.URL.String())
+				p.mu.Unlock()
 				return http.ErrUseLastResponse
 			}
 			if len(via) >= 4 {
 				return http.ErrUseLastResponse
 			}
+			p.mu.Lock()
 			p.redirects = append(p.redirects, req.URL.String())
+			p.mu.Unlock()
 			if res := intercept.GateRenderedURL(ctx, "target_fingerprint", req.URL.String()); res.Code != "" {
 				return fmt.Errorf("redirect gated: %s", res.Reason)
 			}
@@ -354,6 +369,31 @@ func (p *targetProbe) close() {
 	if p.client.Transport != nil {
 		p.client.CloseIdleConnections()
 	}
+}
+
+func probeFingerprintExtraPaths(reqCtx context.Context, client *http.Client, originBase string) (map[string]int, map[string]bool) {
+	paths := []string{"/login", "/signup", "/app", "/docs"}
+	statuses := make([]int, len(paths))
+	var wg sync.WaitGroup
+	for i, p := range paths {
+		wg.Add(1)
+		go func(idx int, path string) {
+			defer wg.Done()
+			probeCtx, probeCancel := context.WithTimeout(reqCtx, 1500*time.Millisecond)
+			defer probeCancel()
+			statuses[idx] = probeHeadThenGet(probeCtx, client, originBase+path)
+		}(i, p)
+	}
+	wg.Wait()
+
+	probePaths := make(map[string]int, len(paths))
+	probeExists := make(map[string]bool, len(paths))
+	for i, p := range paths {
+		st := statuses[i]
+		probePaths[p] = st
+		probeExists[p] = st > 0 && st != http.StatusNotFound && st != http.StatusGone
+	}
+	return probePaths, probeExists
 }
 
 func probeHeadThenGet(ctx context.Context, client *http.Client, target string) int {

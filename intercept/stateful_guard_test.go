@@ -50,6 +50,7 @@ func TestStatefulTargetGuardTableDriven(t *testing.T) {
 		},
 		{
 			name: "concurrent_mutating_intent_rejected_with_worker_only_guidance",
+			env:  map[string]string{StatefulIdleReleaseEnv: "120"},
 			setup: func(t *testing.T, g *StatefulTargetGuard, advance func(time.Duration)) {
 				g.RecordBaseline("task-1", "target.lab.local")
 				ok, _ := g.AcquireMutationLease("task-1", "target.lab.local", 1)
@@ -498,8 +499,11 @@ func TestStatefulGuardRoutePrefixIsolationAndGlobalOps(t *testing.T) {
 }
 
 func TestStatefulIdleMutationReleaseWindow(t *testing.T) {
-	if DefaultStatefulIdleRelease != 120*time.Second {
-		t.Fatalf("DefaultStatefulIdleRelease = %v, want 120s", DefaultStatefulIdleRelease)
+	if DefaultLeaseWait != 25*time.Second {
+		t.Fatalf("DefaultLeaseWait = %v, want 25s", DefaultLeaseWait)
+	}
+	if DefaultStatefulIdleRelease != 45*time.Second {
+		t.Fatalf("DefaultStatefulIdleRelease = %v, want 45s", DefaultStatefulIdleRelease)
 	}
 
 	t.Run("env_validation", func(t *testing.T) {
@@ -507,12 +511,12 @@ func TestStatefulIdleMutationReleaseWindow(t *testing.T) {
 			raw  string
 			want time.Duration
 		}{
-			{"", 120 * time.Second},
-			{"45", 45 * time.Second},
-			{"0", 120 * time.Second},
-			{"-5", 120 * time.Second},
-			{"bad", 120 * time.Second},
-			{"999999", 120 * time.Second},
+			{"", 45 * time.Second},
+			{"90", 90 * time.Second},
+			{"0", 45 * time.Second},
+			{"-5", 45 * time.Second},
+			{"bad", 45 * time.Second},
+			{"999999", 45 * time.Second},
 		}
 		for _, tc := range cases {
 			t.Setenv(StatefulIdleReleaseEnv, tc.raw)
@@ -522,7 +526,7 @@ func TestStatefulIdleMutationReleaseWindow(t *testing.T) {
 		}
 	})
 
-	t.Run("readonly_heartbeat_does_not_prevent_120s_idle_preemption", func(t *testing.T) {
+	t.Run("readonly_heartbeat_does_not_prevent_45s_idle_preemption", func(t *testing.T) {
 		now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 		g := NewStatefulTargetGuard()
 		g.SetClock(func() time.Time { return now })
@@ -538,23 +542,23 @@ func TestStatefulIdleMutationReleaseWindow(t *testing.T) {
 			t.Fatalf("initial mutation failed: %v", err)
 		}
 
-		// Read-only work at +60s and +110s refreshes lastBeat, not lastMutation.
-		now = now.Add(60 * time.Second)
+		// Read-only work at +20s and +35s refreshes lastBeat, not lastMutation.
+		now = now.Add(20 * time.Second)
 		RecordStatefulReadOnly(ctx1, "WebFetch", getDocs, "", "")
-		now = now.Add(50 * time.Second) // +110s total
+		now = now.Add(15 * time.Second) // +35s total
 		RecordStatefulReadOnly(ctx1, "WebFetch", getDocs, "", "")
 
-		// At +115s (<120s), sibling intent 2 is still blocked.
+		// At +40s (<45s), sibling intent 2 is still blocked.
 		now = now.Add(5 * time.Second)
 		if err := CheckStatefulTool(ctx2, "Bash", postAPI, "", ""); err == nil {
-			t.Fatal("expected sibling blocked at 115s (<120s idle release)")
+			t.Fatal("expected sibling blocked at 40s (<45s idle release)")
 		}
 
-		// At +125s (>=120s without mutating calls, even though heartbeat was 15s ago),
+		// At +50s (>=45s without mutating calls, even though heartbeat was 15s ago),
 		// sibling intent 2 preempts the idle lease.
 		now = now.Add(10 * time.Second)
 		if err := CheckStatefulTool(ctx2, "Bash", postAPI, "", ""); err != nil {
-			t.Fatalf("expected sibling to preempt idle lease at 125s: %v", err)
+			t.Fatalf("expected sibling to preempt idle lease at 50s: %v", err)
 		}
 
 		// Preempted intent 1 is now rejected if it tries to mutate again.
@@ -563,7 +567,7 @@ func TestStatefulIdleMutationReleaseWindow(t *testing.T) {
 		}
 	})
 
-	t.Run("active_mutations_extend_lease_past_120s_total_age", func(t *testing.T) {
+	t.Run("active_mutations_extend_lease_past_45s_total_age", func(t *testing.T) {
 		now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 		g := NewStatefulTargetGuard()
 		g.SetClock(func() time.Time { return now })
@@ -576,14 +580,160 @@ func TestStatefulIdleMutationReleaseWindow(t *testing.T) {
 		if err := CheckStatefulTool(ctx1, "Bash", postAPI, "", ""); err != nil {
 			t.Fatalf("initial mutation failed: %v", err)
 		}
-		now = now.Add(80 * time.Second)
+		now = now.Add(30 * time.Second)
 		if err := CheckStatefulTool(ctx1, "Bash", postAPI, "", ""); err != nil {
-			t.Fatalf("second mutation at +80s failed: %v", err)
+			t.Fatalf("second mutation at +30s failed: %v", err)
 		}
-		now = now.Add(70 * time.Second) // total age 150s > 120s, but last mutation 70s < 120s
+		now = now.Add(30 * time.Second) // total age 60s > 45s, but last mutation 30s < 45s
 		err := CheckStatefulTool(ctx2, "Bash", postAPI, "", "")
 		if err == nil || !strings.Contains(err.Error(), "intent #1") {
-			t.Fatalf("expected active mutator still holding lease at 150s total / 70s idle, got %v", err)
+			t.Fatalf("expected active mutator still holding lease at 60s total / 30s idle, got %v", err)
 		}
 	})
+}
+
+func TestStatefulGuardIgnoresXMLNamespaceHostsOnlyInClassification(t *testing.T) {
+	t.Run("isNonNetworkNamespaceHost_table", func(t *testing.T) {
+		cases := []struct {
+			host string
+			want bool
+		}{
+			{"schemas.openxmlformats.org", true},
+			{"SCHEMAS.OPENXMLFORMATS.ORG.", true},
+			{"office.openxmlformats.org", true},
+			{"schemas.xmlsoap.org", true},
+			{"schemas.microsoft.com", true},
+			{"www.w3.org", true},
+			{"w3.org", true},
+			{"purl.org", true},
+			{"ns.adobe.com", true},
+			{"xml.org", true},
+			{"oasis-open.org", true},
+			{"target.lab.local", false},
+			{"evil-openxmlformats.org", false},
+			{"w3.org.attacker.test", false},
+			{"", false},
+		}
+		for _, tc := range cases {
+			if got := isNonNetworkNamespaceHost(tc.host); got != tc.want {
+				t.Errorf("isNonNetworkNamespaceHost(%q) = %v, want %v", tc.host, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("bash_curl_with_xmlns_hosts_requires_only_target_baseline_and_lease", func(t *testing.T) {
+		cmd := `curl -X POST http://target.lab.local/import -H 'Content-Type: application/xml' -d '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:dc="http://purl.org/dc/elements/1.1/"/>'`
+		in, _ := json.Marshal(map[string]string{"command": cmd})
+
+		routes, mut := ClassifyHTTPActionRoutes("Bash", in, cmd, "")
+		if !mut || len(routes) != 1 || routes[0] != (HostRoute{Host: "target.lab.local", RoutePrefix: "/import"}) {
+			t.Fatalf("ClassifyHTTPActionRoutes = (%+v, %v), want single target.lab.local /import mutating=true", routes, mut)
+		}
+
+		// Egress target extraction must remain untouched.
+		egressTargets := ExtractTargets("Bash", in)
+		var sawOpenXML bool
+		for _, tg := range egressTargets {
+			if tg.Host == "schemas.openxmlformats.org" {
+				sawOpenXML = true
+			}
+		}
+		if !sawOpenXML {
+			t.Fatalf("ExtractTargets must still include schemas.openxmlformats.org for egress scope, got %+v", egressTargets)
+		}
+
+		g := NewStatefulTargetGuard()
+		g.RecordBaseline("task-1", "target.lab.local")
+		ctx := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 1)
+
+		if err := CheckStatefulTool(ctx, "Bash", in, cmd, ""); err != nil {
+			t.Fatalf("CheckStatefulTool unexpectedly required baseline/lease for XML namespace hosts: %v", err)
+		}
+		sts := g.LeaseStatuses("task-1", "")
+		if len(sts) != 1 || sts[0].Host != "target.lab.local" || sts[0].RoutePrefix != "/import" {
+			t.Fatalf("expected lease only on target.lab.local /import, got %+v", sts)
+		}
+
+		roCmd := `curl -s http://target.lab.local/export -d ''`
+		_ = roCmd
+		roIn, _ := json.Marshal(map[string]string{"command": `curl -s "http://target.lab.local/schema?ns=http://schemas.openxmlformats.org/wordprocessingml/2006/main"`})
+		RecordStatefulReadOnly(ctx, "Bash", roIn, "", "")
+		if g.HasBaseline("task-1", "schemas.openxmlformats.org") {
+			t.Fatal("RecordStatefulReadOnly must not record baseline for XML namespace host")
+		}
+	})
+}
+
+func TestHasGlobalDestructiveOpBenignAuthResetCompounds(t *testing.T) {
+	cases := []struct {
+		name      string
+		cmd       string
+		wantRoute string
+		wantGlob  bool
+	}{
+		{
+			name:      "graphql_resetPassword_stays_route_scoped",
+			cmd:       `curl -X POST https://target.lab.local/graphql -d '{"query":"mutation { resetPassword(email:\"a@b.com\") }"}'`,
+			wantRoute: "/graphql",
+			wantGlob:  false,
+		},
+		{
+			name:      "graphql_password_reset_stays_route_scoped",
+			cmd:       `curl -X POST https://target.lab.local/graphql -d '{"operationName":"password-reset"}'`,
+			wantRoute: "/graphql",
+			wantGlob:  false,
+		},
+		{
+			name:      "auth_mfa_totp_token_pin_account_email_reset_compounds_stay_scoped",
+			cmd:       `curl -X POST https://target.lab.local/auth/mfa-reset -d '{"action":"totp_reset","extra":"reset_token resetLink resetCode resetEmail account-reset pinReset passwd_reset pwd-reset"}'`,
+			wantRoute: "/auth",
+			wantGlob:  false,
+		},
+		{
+			name:      "api_reset_still_escalates_to_wildcard",
+			cmd:       `curl -X POST https://target.lab.local/api/reset -d '{}'`,
+			wantRoute: "*",
+			wantGlob:  true,
+		},
+		{
+			name:      "admin_flush_still_escalates_to_wildcard",
+			cmd:       `curl -X POST https://target.lab.local/admin/flush -d '{}'`,
+			wantRoute: "*",
+			wantGlob:  true,
+		},
+		{
+			name:      "drop_endpoint_still_escalates_to_wildcard",
+			cmd:       `curl -X POST https://target.lab.local/drop -d '{}'`,
+			wantRoute: "*",
+			wantGlob:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasGlobalDestructiveOp(tc.cmd); got != tc.wantGlob {
+				t.Fatalf("HasGlobalDestructiveOp(%q) = %v, want %v", tc.cmd, got, tc.wantGlob)
+			}
+			in, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			routes, mut := ClassifyHTTPActionRoutes("Bash", in, tc.cmd, "")
+			if !mut || len(routes) != 1 || routes[0].RoutePrefix != tc.wantRoute {
+				t.Fatalf("ClassifyHTTPActionRoutes = (%+v, %v), want route %q mut=true", routes, mut, tc.wantRoute)
+			}
+		})
+	}
+
+	// Verify /graphql with resetPassword does not block a sibling /basket mutation.
+	g := NewStatefulTargetGuard()
+	g.RecordBaseline("task-1", "target.lab.local")
+	ctx1 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 1)
+	ctx2 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 2)
+
+	gqlCmd := `{"command":"curl -X POST https://target.lab.local/graphql -d '{\"query\":\"mutation { resetPassword(email:\\\"a@b.com\\\") }\"}'"}`
+	if err := CheckStatefulTool(ctx1, "Bash", json.RawMessage(gqlCmd), "", ""); err != nil {
+		t.Fatalf("/graphql resetPassword failed: %v", err)
+	}
+	basketCmd := `{"command":"curl -X POST https://target.lab.local/basket/1 -d '{}'"}`
+	if err := CheckStatefulTool(ctx2, "Bash", json.RawMessage(basketCmd), "", ""); err != nil {
+		t.Fatalf("/basket should not be blocked by /graphql resetPassword: %v", err)
+	}
 }

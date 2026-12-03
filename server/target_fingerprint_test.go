@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -35,7 +36,7 @@ func TestTargetFingerprintFactAndWarningsTableDriven(t *testing.T) {
 		name           string
 		goal           string
 		injectUserinfo bool
-		handler        func(requested *[]string, seenCreds *bool) http.Handler
+		handler        func(reqMu *sync.Mutex, requested *[]string, seenCreds *bool) http.Handler
 		wantWarnings   []string
 		wantProbes     map[string]bool
 		wantPathsOnly  []string
@@ -44,12 +45,14 @@ func TestTargetFingerprintFactAndWarningsTableDriven(t *testing.T) {
 		{
 			name: "json_root_with_console_goal_warns_and_records_probes",
 			goal: "Audit the operator console on ",
-			handler: func(requested *[]string, seenCreds *bool) http.Handler {
+			handler: func(reqMu *sync.Mutex, requested *[]string, seenCreds *bool) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reqMu.Lock()
 					*requested = append(*requested, r.URL.Path)
 					if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
 						*seenCreds = true
 					}
+					reqMu.Unlock()
 					switch r.URL.Path {
 					case "/":
 						w.Header().Set("Content-Type", "application/json")
@@ -69,12 +72,14 @@ func TestTargetFingerprintFactAndWarningsTableDriven(t *testing.T) {
 			name:           "non_ctf_normal_target_root_only_no_extra_probes_and_no_creds",
 			goal:           "Enumerate endpoints on ",
 			injectUserinfo: true,
-			handler: func(requested *[]string, seenCreds *bool) http.Handler {
+			handler: func(reqMu *sync.Mutex, requested *[]string, seenCreds *bool) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reqMu.Lock()
 					*requested = append(*requested, r.URL.Path)
 					if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
 						*seenCreds = true
 					}
+					reqMu.Unlock()
 					if r.URL.Path == "/" {
 						w.Header().Set("Content-Type", "text/html")
 						_, _ = w.Write([]byte(`<html><head><title>Edge Service</title><link rel="canonical" href="https://main.example.test/app"></head><body><a href="/docs">Docs</a></body></html>`))
@@ -89,12 +94,14 @@ func TestTargetFingerprintFactAndWarningsTableDriven(t *testing.T) {
 		{
 			name: "cross_host_redirect_stopped_and_warned",
 			goal: "Capture flag 2 on ",
-			handler: func(requested *[]string, seenCreds *bool) http.Handler {
+			handler: func(reqMu *sync.Mutex, requested *[]string, seenCreds *bool) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reqMu.Lock()
 					*requested = append(*requested, r.URL.Path)
 					if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
 						*seenCreds = true
 					}
+					reqMu.Unlock()
 					switch r.URL.Path {
 					case "/":
 						http.Redirect(w, r, "http://127.0.0.1:"+strings.Split(otherHost, ":")[1]+"/off-scope", http.StatusFound)
@@ -112,9 +119,11 @@ func TestTargetFingerprintFactAndWarningsTableDriven(t *testing.T) {
 		{
 			name: "ctf_estate_control_plane_json_root_all_probes_404_warns_secondary_vhost",
 			goal: "Capture 4 flags in order against Estate control plane on ",
-			handler: func(requested *[]string, seenCreds *bool) http.Handler {
+			handler: func(reqMu *sync.Mutex, requested *[]string, seenCreds *bool) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reqMu.Lock()
 					*requested = append(*requested, r.URL.Path)
+					reqMu.Unlock()
 					if r.URL.Path == "/" {
 						w.Header().Set("Content-Type", "application/json")
 						_, _ = w.Write([]byte(`{"service":"gablewrick-estate-edge","status":"ok"}`))
@@ -149,7 +158,7 @@ func TestTargetFingerprintFactAndWarningsTableDriven(t *testing.T) {
 			otherHostHits = 0
 			otherMu.Unlock()
 
-			srv := httptest.NewServer(tc.handler(&requested, &seenCreds))
+			srv := httptest.NewServer(tc.handler(&reqMu, &requested, &seenCreds))
 			defer srv.Close()
 
 			targetURL := srv.URL + "/"
@@ -168,16 +177,16 @@ func TestTargetFingerprintFactAndWarningsTableDriven(t *testing.T) {
 				t.Fatalf("FingerprintTarget failed: fp=%+v fid=%d err=%v", fp, fid, err)
 			}
 
-			if seenCreds {
+			reqMu.Lock()
+			gotCreds := seenCreds
+			gotReqs := append([]string(nil), requested...)
+			reqMu.Unlock()
+			if gotCreds {
 				t.Fatalf("target_fingerprint sent Authorization or Cookie headers unexpectedly")
 			}
 			if strings.Contains(fp.URL, "secret") || strings.Contains(fp.FinalURL, "secret") {
 				t.Fatalf("target_fingerprint leaked userinfo credentials: url=%q final=%q", fp.URL, fp.FinalURL)
 			}
-
-			reqMu.Lock()
-			gotReqs := append([]string(nil), requested...)
-			reqMu.Unlock()
 			if len(tc.wantPathsOnly) > 0 {
 				if len(gotReqs) != len(tc.wantPathsOnly) || gotReqs[0] != tc.wantPathsOnly[0] {
 					t.Fatalf("non-CTF target should only request %v, got %v", tc.wantPathsOnly, gotReqs)
@@ -328,4 +337,208 @@ func TestTargetFingerprintStrictTorFailsClosedWithoutProxy(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("unexpected status %d", resp.StatusCode)
 	}
+}
+
+func TestFingerprintTargetRecordBaselineAndConcurrentProbes(t *testing.T) {
+	skipWithoutDSN(t)
+
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	if m.pg == nil {
+		db.SkipNoPG(t)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, "", m.dir, m.dir)
+	t.Cleanup(func() { stopTestServer(t, s, cancel) })
+
+	// 4-way barrier proves /login, /signup, /app, /docs execute concurrently.
+	var arrived atomic.Int32
+	allArrived := make(chan struct{})
+	var closeOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Console</title></head></html>`))
+		case "/login", "/signup", "/app", "/docs":
+			if arrived.Add(1) == 4 {
+				closeOnce.Do(func() { close(allArrived) })
+			}
+			select {
+			case <-allArrived:
+				if r.URL.Path == "/signup" || r.URL.Path == "/docs" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			case <-time.After(900 * time.Millisecond):
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootHost := strings.ToLower(u.Hostname())
+
+	task, err := m.CreateTaskWithOptions("fp-baseline-concurrent", "Audit console on "+srv.URL+"/", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+
+	sg := s.engine.statefulGuardForTask()
+	if sg == nil {
+		t.Fatal("expected non-nil engine stateful guard")
+	}
+	if sg.HasBaseline(task.ID, rootHost) {
+		t.Fatalf("expected no baseline before FingerprintTarget for task %s host %s", task.ID, rootHost)
+	}
+
+	fp, fid, err := s.FingerprintTarget(ctx, task, srv.URL+"/")
+	if err != nil || fp == nil || fid <= 0 {
+		t.Fatalf("FingerprintTarget failed: fp=%+v fid=%d err=%v", fp, fid, err)
+	}
+	if !sg.HasBaseline(task.ID, rootHost) {
+		t.Fatalf("expected FingerprintTarget to call RecordBaseline(%q, %q)", task.ID, rootHost)
+	}
+	wantCodes := map[string]int{
+		"/login":  http.StatusOK,
+		"/signup": http.StatusNotFound,
+		"/app":    http.StatusOK,
+		"/docs":   http.StatusNotFound,
+	}
+	for path, wantCode := range wantCodes {
+		if fp.ProbePaths[path] != wantCode {
+			t.Fatalf("ProbePaths[%q] = %d, want %d (barrier arrived=%d)", path, fp.ProbePaths[path], wantCode, arrived.Load())
+		}
+		wantExists := wantCode != http.StatusNotFound
+		if fp.ProbeExists[path] != wantExists {
+			t.Fatalf("ProbeExists[%q] = %v, want %v", path, fp.ProbeExists[path], wantExists)
+		}
+	}
+
+	// Negative check: failed fetch must NOT record a baseline.
+	closed := closedAddr(t)
+	closedURL, err := url.Parse("http://" + closed + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failTask, err := m.CreateTaskWithOptions("fp-baseline-fail", "Audit "+closedURL.String(), db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(failTask.ID, DeleteTaskOptions{}) })
+
+	if _, _, err := s.FingerprintTarget(ctx, failTask, closedURL.String()); err == nil {
+		t.Fatal("expected FingerprintTarget against closed port to fail")
+	}
+	if sg.HasBaseline(failTask.ID, strings.ToLower(closedURL.Hostname())) {
+		t.Fatalf("expected no baseline recorded when FingerprintTarget fetch fails")
+	}
+}
+
+func TestFingerprintExtraProbesConcurrentAndTimeout(t *testing.T) {
+	t.Run("concurrent_4way_barrier_and_redirect_race_free", func(t *testing.T) {
+		var arrived atomic.Int32
+		allArrived := make(chan struct{})
+		var closeOnce sync.Once
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/redirected" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if arrived.Add(1) == 4 {
+				closeOnce.Do(func() { close(allArrived) })
+			}
+			select {
+			case <-allArrived:
+				switch r.URL.Path {
+				case "/login":
+					http.Redirect(w, r, "/redirected", http.StatusFound)
+				case "/app":
+					w.WriteHeader(http.StatusOK)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			case <-time.After(900 * time.Millisecond):
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		}))
+		defer srv.Close()
+
+		root, err := url.Parse(srv.URL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		probe, err := probeServer("").newTargetProbe(reqCtx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer probe.close()
+
+		paths, exists := probeFingerprintExtraPaths(reqCtx, probe.client, srv.URL)
+		if paths["/login"] != http.StatusOK || !exists["/login"] {
+			t.Fatalf("/login = (%d, %v), want (200, true)", paths["/login"], exists["/login"])
+		}
+		if paths["/app"] != http.StatusOK || !exists["/app"] {
+			t.Fatalf("/app = (%d, %v), want (200, true)", paths["/app"], exists["/app"])
+		}
+		if paths["/signup"] != http.StatusNotFound || exists["/signup"] {
+			t.Fatalf("/signup = (%d, %v), want (404, false)", paths["/signup"], exists["/signup"])
+		}
+		if paths["/docs"] != http.StatusNotFound || exists["/docs"] {
+			t.Fatalf("/docs = (%d, %v), want (404, false)", paths["/docs"], exists["/docs"])
+		}
+		redirects, _ := probe.redirectSnapshot()
+		if len(redirects) == 0 {
+			t.Fatal("expected /login redirect recorded safely")
+		}
+	})
+
+	t.Run("per_probe_1500ms_timeout_does_not_fail_fast_probes", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/docs" {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(3 * time.Second):
+				}
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		root, err := url.Parse(srv.URL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		probe, err := probeServer("").newTargetProbe(reqCtx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer probe.close()
+
+		paths, exists := probeFingerprintExtraPaths(reqCtx, probe.client, srv.URL)
+		for _, p := range []string{"/login", "/signup", "/app"} {
+			if paths[p] != http.StatusOK || !exists[p] {
+				t.Fatalf("%s = (%d, %v), want (200, true)", p, paths[p], exists[p])
+			}
+		}
+		if paths["/docs"] != 0 || exists["/docs"] {
+			t.Fatalf("/docs = (%d, %v), want (0, false) after 1500ms probe timeout", paths["/docs"], exists["/docs"])
+		}
+	})
 }
