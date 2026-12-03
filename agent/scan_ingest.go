@@ -30,6 +30,47 @@ const scanNotableMax = 20
 // it are counted, not ingested, and the result is marked truncated.
 const scanMaxItems = 50000
 
+const (
+	// scanFactGroupThreshold is the per-group entry count above which httpx,
+	// ffuf, and nuclei records are aggregated into one grouped summary fact
+	// instead of one fact per entry.
+	scanFactGroupThreshold = 10
+
+	// scanGroupSummarySamples caps sample URLs/templates shown in a grouped
+	// fact's summary/evidence line.
+	scanGroupSummarySamples = 5
+
+	// scanGroupDetailSamples caps sample records kept in a grouped fact's
+	// detail JSON so a 50,000-endpoint scan stays compact.
+	scanGroupDetailSamples = 20
+
+	// scanGroupTemplateDetailMax caps unique template IDs listed in a grouped
+	// nuclei fact's detail JSON.
+	scanGroupTemplateDetailMax = 50
+)
+
+type scanGroupKey struct {
+	kind   string // "httpx", "ffuf", "nuclei"
+	host   string
+	bucket string // decimal status code for httpx/ffuf, severity for nuclei
+}
+
+type scanGroupEntry struct {
+	summary string
+	detail  any
+	sample  string // sanitized URL (httpx/ffuf) or template ID (nuclei)
+}
+
+type scanFactGroup struct {
+	key        scanGroupKey
+	count      int
+	entries    []scanGroupEntry
+	sampleKeys []string
+	sampleSeen map[string]bool
+	templates  []string
+	tmplSeen   map[string]bool
+}
+
 // scanIngest is what one scanner file yields: counters, the insert_assets
 // items, the facts, and a capped list of notable items per type.
 type scanIngest struct {
@@ -39,10 +80,18 @@ type scanIngest struct {
 	Assets                                     []assetInputItem
 	Facts                                      []factItem
 	Notable                                    map[string][]string
+	pendingFacts                               int
+	groupOrder                                 []scanGroupKey
+	groups                                     map[scanGroupKey]*scanFactGroup
 }
 
 func newScanIngest() *scanIngest {
-	return &scanIngest{hosts: map[string]bool{}, urls: map[string]bool{}, Notable: map[string][]string{}}
+	return &scanIngest{
+		hosts:   map[string]bool{},
+		urls:    map[string]bool{},
+		Notable: map[string][]string{},
+		groups:  map[scanGroupKey]*scanFactGroup{},
+	}
 }
 
 func (s *scanIngest) note(kind, item string) {
@@ -55,7 +104,7 @@ func (s *scanIngest) note(kind, item string) {
 // in OverCap and dropped. It is checked once per record, so the last record
 // admitted may take the total slightly past the cap.
 func (s *scanIngest) full() bool {
-	if len(s.Assets)+len(s.Facts) < scanMaxItems {
+	if len(s.Assets)+len(s.Facts)+s.pendingFacts < scanMaxItems {
 		return false
 	}
 	s.OverCap++
@@ -65,10 +114,117 @@ func (s *scanIngest) full() bool {
 
 // fact records a tool_output fact: the summary is built by the caller from
 // typed fields only, the detail is the compact JSON of detail as one Go-quoted
-// inert string.
+// inert string, and Evidence/Confidence preserve observed tool_output provenance.
 func (s *scanIngest) fact(summary string, detail any) {
 	b, _ := json.Marshal(detail)
-	s.Facts = append(s.Facts, factItem{Summary: summary, Detail: strconv.Quote(string(b)), Source: factSourceToolOutput})
+	s.Facts = append(s.Facts, factItem{
+		Summary:    summary,
+		Detail:     strconv.Quote(string(b)),
+		Evidence:   summary,
+		Confidence: "observed",
+		Source:     factSourceToolOutput,
+	})
+}
+
+func (s *scanIngest) queueGroupedFact(key scanGroupKey, entry scanGroupEntry, templateID string) {
+	if s.groups == nil {
+		s.groups = map[scanGroupKey]*scanFactGroup{}
+	}
+	g, ok := s.groups[key]
+	if !ok {
+		g = &scanFactGroup{
+			key:        key,
+			sampleSeen: map[string]bool{},
+			tmplSeen:   map[string]bool{},
+		}
+		s.groups[key] = g
+		s.groupOrder = append(s.groupOrder, key)
+	}
+	g.count++
+	if g.count <= scanFactGroupThreshold {
+		s.pendingFacts++
+	} else if g.count == scanFactGroupThreshold+1 {
+		// Collapse the 10 pending individual facts into 1 grouped summary fact.
+		s.pendingFacts -= scanFactGroupThreshold - 1
+	}
+	if len(g.entries) < scanGroupDetailSamples {
+		g.entries = append(g.entries, entry)
+	}
+	if entry.sample != "" && !g.sampleSeen[entry.sample] && len(g.sampleKeys) < scanGroupSummarySamples {
+		g.sampleSeen[entry.sample] = true
+		g.sampleKeys = append(g.sampleKeys, entry.sample)
+	}
+	if templateID != "" && !g.tmplSeen[templateID] && len(g.templates) < scanGroupTemplateDetailMax {
+		g.tmplSeen[templateID] = true
+		g.templates = append(g.templates, templateID)
+	}
+}
+
+// finalize flushes buffered httpx/ffuf/nuclei groups into s.Facts in insertion
+// order, aggregating groups above scanFactGroupThreshold into compact summary
+// facts. Safe to call multiple times.
+func (s *scanIngest) finalize() {
+	for _, k := range s.groupOrder {
+		g := s.groups[k]
+		if g == nil {
+			continue
+		}
+		if g.count <= scanFactGroupThreshold {
+			for _, e := range g.entries {
+				s.fact(e.summary, e.detail)
+			}
+			continue
+		}
+		sampleDetails := make([]any, 0, len(g.entries))
+		for _, e := range g.entries {
+			if k.kind == "httpx" || k.kind == "ffuf" {
+				sampleDetails = append(sampleDetails, map[string]any{"url": e.sample, "detail": e.detail})
+			} else {
+				sampleDetails = append(sampleDetails, e.detail)
+			}
+		}
+		switch k.kind {
+		case "httpx":
+			statusInt, _ := strconv.Atoi(k.bucket)
+			summary := fmt.Sprintf("httpx: %d endpoints on %s responded with status %s (e.g. %s)",
+				g.count, k.host, k.bucket, strings.Join(g.sampleKeys, ", "))
+			detail := map[string]any{
+				"host":              k.host,
+				"status_code":       statusInt,
+				"count":             g.count,
+				"samples":           sampleDetails,
+				"truncated_samples": g.count > len(sampleDetails),
+			}
+			s.fact(summary, detail)
+		case "ffuf":
+			statusInt, _ := strconv.Atoi(k.bucket)
+			summary := fmt.Sprintf("ffuf: %d endpoints on %s returned status %s (e.g. %s)",
+				g.count, k.host, k.bucket, strings.Join(g.sampleKeys, ", "))
+			detail := map[string]any{
+				"host":              k.host,
+				"status":            statusInt,
+				"count":             g.count,
+				"samples":           sampleDetails,
+				"truncated_samples": g.count > len(sampleDetails),
+			}
+			s.fact(summary, detail)
+		case "nuclei":
+			summary := fmt.Sprintf("nuclei: %d %s matches on %s (templates: %s); unverified scanner results",
+				g.count, k.bucket, k.host, strings.Join(g.sampleKeys, ", "))
+			detail := map[string]any{
+				"host":              k.host,
+				"severity":          k.bucket,
+				"count":             g.count,
+				"templates":         g.templates,
+				"samples":           sampleDetails,
+				"truncated_samples": g.count > len(sampleDetails),
+			}
+			s.fact(summary, detail)
+		}
+	}
+	s.groupOrder = nil
+	s.groups = nil
+	s.pendingFacts = 0
 }
 
 // scanHost returns h as a lower-case IP or hostname, "" when it is neither.
@@ -363,9 +519,16 @@ func (s *scanIngest) addNuclei(line []byte) {
 		s.Assets = append(s.Assets, assetInputItem{Type: "subdomain", Domain: host})
 	}
 	s.note("results", tid+" ("+sev+") on "+host)
-	s.fact(fmt.Sprintf("nuclei: template %s (severity %s) matched on %s; unverified scanner result", tid, sev, host),
-		map[string]any{"name": r.Info.Name, "host": stripUserinfo(r.Host), "matched_at": stripUserinfo(r.MatchedAt),
-			"matcher_name": r.MatcherName, "extracted_results": r.Extracted})
+	s.queueGroupedFact(
+		scanGroupKey{kind: "nuclei", host: host, bucket: sev},
+		scanGroupEntry{
+			summary: fmt.Sprintf("nuclei: template %s (severity %s) matched on %s; unverified scanner result", tid, sev, host),
+			detail: map[string]any{"name": r.Info.Name, "host": stripUserinfo(r.Host), "matched_at": stripUserinfo(r.MatchedAt),
+				"matcher_name": r.MatcherName, "extracted_results": r.Extracted},
+			sample: tid,
+		},
+		tid,
+	)
 }
 
 // ---- httpx -json ----
@@ -414,9 +577,16 @@ func (s *scanIngest) addHttpx(line []byte) {
 	}
 	s.Assets = append(s.Assets, item)
 	s.note("urls", fmt.Sprintf("%s %d", u, r.StatusCode))
-	s.fact(fmt.Sprintf("httpx: %s responded with status %d", u, r.StatusCode),
-		map[string]any{"title": r.Title, "tech": r.Tech, "webserver": r.Webserver, "content_length": r.ContentLength,
-			"host": stripUserinfo(r.Host), "ip": r.IP, "tls": r.TLS})
+	s.queueGroupedFact(
+		scanGroupKey{kind: "httpx", host: host, bucket: strconv.Itoa(r.StatusCode)},
+		scanGroupEntry{
+			summary: fmt.Sprintf("httpx: %s responded with status %d", u, r.StatusCode),
+			detail: map[string]any{"title": r.Title, "tech": r.Tech, "webserver": r.Webserver, "content_length": r.ContentLength,
+				"host": stripUserinfo(r.Host), "ip": r.IP, "tls": r.TLS},
+			sample: u,
+		},
+		"",
+	)
 }
 
 // ---- ffuf -of json ----
@@ -435,6 +605,7 @@ type ffufResult struct {
 // a time. Other keys are skipped. A file cut short keeps the results read
 // before the cut and is marked truncated.
 func readFfufJSON(r io.Reader, s *scanIngest) error {
+	defer s.finalize()
 	dec := json.NewDecoder(r)
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return errors.New("not a JSON object")
@@ -501,6 +672,13 @@ func (s *scanIngest) addFfuf(raw json.RawMessage) {
 	}
 	s.Assets = append(s.Assets, item)
 	s.note("urls", fmt.Sprintf("%s %d", u, r.Status))
-	s.fact(fmt.Sprintf("ffuf: %s returned status %d, %d bytes, %d words, %d lines", u, r.Status, r.Length, r.Words, r.Lines),
-		map[string]any{"input": r.Input, "redirectlocation": stripUserinfo(r.Redirect)})
+	s.queueGroupedFact(
+		scanGroupKey{kind: "ffuf", host: host, bucket: strconv.Itoa(r.Status)},
+		scanGroupEntry{
+			summary: fmt.Sprintf("ffuf: %s returned status %d, %d bytes, %d words, %d lines", u, r.Status, r.Length, r.Words, r.Lines),
+			detail:  map[string]any{"input": r.Input, "redirectlocation": stripUserinfo(r.Redirect)},
+			sample:  u,
+		},
+		"",
+	)
 }
