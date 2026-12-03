@@ -245,7 +245,13 @@ func (h *healthSync) loop(ctx context.Context) {
 // provider cache so every agent pointing at the same profile shares one provider
 // (hence one rate limiter). Returns nil when the profile can't be built.
 func (s *Server) poolMember(p *db.LLMProfile, rank int) *llmpool.Member {
-	prov, cfg, ok := s.providerForProfile(p.ID)
+	return s.poolMemberWithOverrides(p, rank, agent.RoleOverrides{})
+}
+
+// poolMemberWithOverrides mirrors poolMember while applying role-level thinking
+// and effort overrides to the member provider.
+func (s *Server) poolMemberWithOverrides(p *db.LLMProfile, rank int, ov agent.RoleOverrides) *llmpool.Member {
+	prov, cfg, ok := s.providerForProfileWithOverrides(p.ID, ov)
 	if !ok {
 		return nil
 	}
@@ -268,6 +274,12 @@ func (s *Server) poolMember(p *db.LLMProfile, rank int) *llmpool.Member {
 // Returns nil when failover is off or the chain has fewer than two usable members
 // — callers then use the bare provider, which is byte-for-byte the old behavior.
 func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Config) *llmpool.Pool {
+	return s.poolChainWithOverrides(headID, headProv, headCfg, agent.RoleOverrides{})
+}
+
+// poolChainWithOverrides mirrors poolChain while applying role-level overrides
+// to every fallback member in the failover chain.
+func (s *Server) poolChainWithOverrides(headID int64, headProv llm.Provider, headCfg agent.Config, ov agent.RoleOverrides) *llmpool.Pool {
 	if s.m == nil || s.m.pg == nil || !s.m.LLMPoolEnabled() {
 		return nil
 	}
@@ -305,7 +317,7 @@ func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Co
 		if p.IsDefault {
 			rank = llmpool.RankActive - 1
 		}
-		if m := s.poolMember(p, rank); m != nil {
+		if m := s.poolMemberWithOverrides(p, rank, ov); m != nil {
 			members = append(members, m)
 		}
 	}
@@ -330,15 +342,30 @@ func (s *Server) poolForActive(activeID int64, prov llm.Provider, cfg agent.Conf
 	return pool
 }
 
+// poolForActiveWithOverrides mirrors poolForActive while applying role overrides
+// to failover chain members.
+func (s *Server) poolForActiveWithOverrides(activeID int64, prov llm.Provider, cfg agent.Config, ov agent.RoleOverrides) llm.Provider {
+	if pool := s.poolChainWithOverrides(activeID, prov, cfg, ov); pool != nil {
+		return pool
+	}
+	return prov
+}
+
 // poolForBinding wraps a BOUND profile's provider so it falls back to the chain.
 // Only active when both the failover master switch and the bound-fallback switch
 // are on; otherwise a bound profile stays exclusive (fails hard), which is the
 // default and the documented precedence.
 func (s *Server) poolForBinding(id int64, prov llm.Provider, cfg agent.Config) llm.Provider {
+	return s.poolForBindingWithOverrides(id, prov, cfg, agent.RoleOverrides{})
+}
+
+// poolForBindingWithOverrides mirrors poolForBinding while applying role
+// overrides to failover chain members.
+func (s *Server) poolForBindingWithOverrides(id int64, prov llm.Provider, cfg agent.Config, ov agent.RoleOverrides) llm.Provider {
 	if s.m == nil || !s.m.LLMPoolEnabled() || !s.m.LLMPoolBindFallback() {
 		return prov
 	}
-	if pool := s.poolChain(id, prov, cfg); pool != nil {
+	if pool := s.poolChainWithOverrides(id, prov, cfg, ov); pool != nil {
 		return pool
 	}
 	return prov
