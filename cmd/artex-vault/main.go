@@ -73,10 +73,13 @@ func hasForbiddenSecretFlag(args []string) bool {
 	return false
 }
 
+const maxVaultPlaintextBytes = 16 << 20
+
 func runEncrypt(args []string, stdin *os.File, stderr io.Writer) int {
 	fs := flag.NewFlagSet("encrypt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	filePath := fs.String("file", "", "target file to encrypt in-place")
+	filePath := fs.String("file", "", "target encrypted vault file path")
+	fromStdin := fs.Bool("stdin", false, "read plaintext from stdin instead of reading --file (requires --passphrase-fd > 0)")
 	passFD := fs.Int("passphrase-fd", -1, "file descriptor to read passphrase from")
 	prompt := fs.Bool("prompt", false, "prompt for passphrase on TTY")
 	if err := fs.Parse(args); err != nil {
@@ -84,6 +87,10 @@ func runEncrypt(args []string, stdin *os.File, stderr io.Writer) int {
 	}
 	if fs.NArg() != 0 || strings.TrimSpace(*filePath) == "" {
 		fmt.Fprintln(stderr, "error: --file is required")
+		return 2
+	}
+	if *fromStdin && (*passFD <= 0 || *prompt) {
+		fmt.Fprintln(stderr, "error: --stdin requires --passphrase-fd with fd > 0")
 		return 2
 	}
 	if *passFD >= 0 && *prompt {
@@ -97,10 +104,28 @@ func runEncrypt(args []string, stdin *os.File, stderr io.Writer) int {
 	}
 	defer privvault.ZeroBytes(pass)
 
-	plain, err := os.ReadFile(*filePath)
-	if err != nil {
-		fmt.Fprintf(stderr, "error reading file: %v\n", err)
-		return 1
+	var (
+		plain []byte
+		err   error
+	)
+	if *fromStdin {
+		plain, err = io.ReadAll(io.LimitReader(stdin, maxVaultPlaintextBytes+1))
+		if err != nil {
+			privvault.ZeroBytes(plain)
+			fmt.Fprintf(stderr, "error reading stdin plaintext: %v\n", err)
+			return 1
+		}
+		if len(plain) > maxVaultPlaintextBytes {
+			privvault.ZeroBytes(plain)
+			fmt.Fprintln(stderr, "error: stdin plaintext exceeds maximum size")
+			return 1
+		}
+	} else {
+		plain, err = os.ReadFile(*filePath)
+		if err != nil {
+			fmt.Fprintf(stderr, "error reading file: %v\n", err)
+			return 1
+		}
 	}
 	defer privvault.ZeroBytes(plain)
 
@@ -351,6 +376,9 @@ func readFDTrimmed(fd int) ([]byte, error) {
 }
 
 func atomicWrite0600(target string, data []byte) error {
+	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refusing to write through symlink")
+	}
 	dir := filepath.Dir(target)
 	tmp, err := os.CreateTemp(dir, ".artex-vault-*.tmp")
 	if err != nil {

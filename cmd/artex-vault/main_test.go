@@ -139,3 +139,104 @@ func TestVaultCLIEncryptDecryptKeygenAndMintToken(t *testing.T) {
 		t.Fatalf("VerifyToken minted token: %v", err)
 	}
 }
+
+func TestVaultCLIEncryptFromStdinCreatesNewVaultAndRefusesInvalidFlags(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "artex-vault")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build artex-vault: %v\n%s", err, out)
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "new-vault.bin")
+	orig := []byte(`[{"name":"anon-1","api_key":"sk-stdin-secret"}]`)
+
+	// Invalid flag combinations with --stdin must exit with code 2.
+	for _, args := range [][]string{
+		{"encrypt", "--stdin", "--file", target},
+		{"encrypt", "--stdin", "--file", target, "--passphrase-fd", "0"},
+		{"encrypt", "--stdin", "--file", target, "--prompt"},
+	} {
+		cmd := exec.Command(bin, args...)
+		cmd.Stdin = bytes.NewReader(orig)
+		err := cmd.Run()
+		if err == nil {
+			t.Fatalf("args %v unexpectedly succeeded", args)
+		}
+		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 {
+			t.Fatalf("args %v exit = %v, want exit code 2", args, err)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Fatalf("args %v created target file unexpectedly", args)
+		}
+	}
+
+	// Refuse symlink target.
+	symTarget := filepath.Join(dir, "sym-vault.bin")
+	if err := os.Symlink(filepath.Join(dir, "real.bin"), symTarget); err != nil {
+		t.Fatal(err)
+	}
+	prSym, pwSym, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = pwSym.WriteString("pass-123\n")
+	_ = pwSym.Close()
+	symCmd := exec.Command(bin, "encrypt", "--stdin", "--file", symTarget, "--passphrase-fd", "3")
+	symCmd.Stdin = bytes.NewReader(orig)
+	symCmd.ExtraFiles = []*os.File{prSym}
+	err = symCmd.Run()
+	_ = prSym.Close()
+	if err == nil {
+		t.Fatalf("expected symlink target to fail")
+	}
+
+	// Valid --stdin creation onto non-existent target.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = pw.WriteString("stdin-vault-pass-99\n")
+	_ = pw.Close()
+
+	encCmd := exec.Command(bin, "encrypt", "--stdin", "--file", target, "--passphrase-fd", "3")
+	encCmd.Stdin = bytes.NewReader(orig)
+	encCmd.ExtraFiles = []*os.File{pr}
+	if out, err := encCmd.CombinedOutput(); err != nil {
+		_ = pr.Close()
+		t.Fatalf("encrypt --stdin: %v\n%s", err, out)
+	}
+	_ = pr.Close()
+
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("vault mode = %o, want 0600", info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) == 0 || len(raw)%privvault.VaultBucketSize != 0 || bytes.Contains(raw, []byte("sk-stdin-secret")) {
+		t.Fatalf("unexpected vault size=%d or leaked secret", len(raw))
+	}
+
+	pr2, pw2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = pw2.WriteString("stdin-vault-pass-99\n")
+	_ = pw2.Close()
+	decCmd := exec.Command(bin, "decrypt", "--file", target, "--passphrase-fd", "3")
+	decCmd.ExtraFiles = []*os.File{pr2}
+	decOut, err := decCmd.Output()
+	_ = pr2.Close()
+	if err != nil {
+		t.Fatalf("decrypt: %v", err)
+	}
+	if !bytes.Equal(decOut, orig) {
+		t.Fatalf("decrypt mismatch: got %q want %q", decOut, orig)
+	}
+}
