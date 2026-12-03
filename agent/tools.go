@@ -2144,16 +2144,16 @@ func (t *ToolSet) findingHasVerifiedToolEvidence(n *db.Node) bool {
 }
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "Record a confirmed finding, with evidence providing verifiable proof such as command output and logs. In a task context, pass the current intent_id. The returned finding_id is the standalone finding record ID; finding_node_id is the exploration node ID (the first line keeps that node number). A finding without bound traffic stays recorded and visible, but cannot close a goal via prove_goal until verified traffic matching its asset host is bound (for non-HTTP goals, prove with a fact backed by a recorded operator message).", obj(map[string]any{
+	return writeTool("report_finding", "Record a confirmed finding with verifiable proof (command output/logs); pass current intent_id in task context. Returns finding_id and finding_node_id (first line). Unbound findings stay visible, but cannot close a goal via prove_goal until matching verified traffic is bound (non-HTTP goals close via recorded operator-message fact).", obj(map[string]any{
 		"vulnclass": str("vulnerability class"), "name": str("vulnerability name"), "severity": str("critical|high|medium|low"), "summary": str("finding summary"),
-		"intent_id": idp("the current task's intent id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "affected asset ids"},
-		"evidence":         str("evidence/PoC text"),
-		"evidence_hint_id": idp("optional: the hint node ID in this task corresponding to this finding; automatically carries its structured traffic_refs; cannot reference an inherited hint or another finding's hint"),
-		"traffic_refs": map[string]any{"type": "array", "description": "optional; for HTTP/HTTPS findings, first search and verify entry by entry that the requests/responses actually support the finding's conclusion, then fill in real IDs in reproduction order. For TCP and other non-HTTP findings, or when nothing was captured or no exact record is found, omit or pass [] — it does not block reporting; explain why in evidence and provide other verifiable evidence. Don't guess IDs, infer association by domain/time, or re-probe just to pad the packet count. Roles: baseline = normal control / proof = vulnerability proof / verification = supplementary verification / supporting = auxiliary evidence.",
-			"items": obj(map[string]any{"traffic_id": str("a real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the finding's conclusion")}, "traffic_id")},
-		"counterevidence":      str("optional: what you tested that did not work (variants, paths, or bypasses that were blocked or came back negative). Fill it when your confidence is not high; omitting it never blocks reporting."),
-		"confidence_rationale": str("optional: why the conclusion holds (which observation rules out the benign explanation). Fill it when your confidence is not high; omitting it never blocks reporting."),
-		"force_register":       map[string]any{"type": "boolean", "description": "optional: register even though the advisory duplicate check would suppress this finding. Use it only after a suppression when the new evidence is in fact a distinct defect (different endpoint, parameter or root cause); the suppression answer says so and names the finding it matched."},
+		"intent_id": idp("current task intent id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "affected asset ids"},
+		"evidence":         str("verifiable evidence/PoC"),
+		"evidence_hint_id": idp("optional: local task hint node ID carrying traffic_refs (not inherited or other findings' hints)"),
+		"traffic_refs": map[string]any{"type": "array", "description": "optional: for HTTP/HTTPS, pass verified traffic IDs in reproduction order; omit/[] for non-HTTP or uncaptured (explain in evidence; never guess IDs or re-probe to pad). Roles: baseline|proof|verification|supporting.",
+			"items": obj(map[string]any{"traffic_id": str("traffic ID from traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the finding")}, "traffic_id")},
+		"counterevidence":      str("optional: failed variants/bypasses or negatives; fill when confidence is not high (never blocks)"),
+		"confidence_rationale": str("optional: observation ruling out benign cause; fill when confidence is not high (never blocks)"),
+		"force_register":       map[string]any{"type": "boolean", "description": "optional: bypass advisory duplicate suppression only after suppression when evidence proves a distinct defect"},
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
@@ -2518,15 +2518,13 @@ func (t *ToolSet) runningIntent() int64 {
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
-	return t.writeExpToolRaw("record_fact", "Write an exploration [fact/conclusion] into the exploration graph, linked to the intent that produced it (intent_id). Used to record exploration results — both [positive conclusions] like fingerprinting/enumeration, and [negative conclusions] like 'port closed'/'parameter not injectable'/'no login entry found'.\n"+
-		"⚠️Multiple observations from one exploration must be [consolidated into ONE fact], not split into many; whenever they can be merged into one fact, use one: summary = a one-sentence summary of this conclusion, detail = the related details (may contain multiple concrete items). Example: a fingerprinting intent → one fact {summary:'identified the tech stack and response characteristics of site X', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}, rather than one fact each for status code, fingerprint, and title. One intent usually produces exactly one fact; splitting too finely bloats the graph endlessly.\n"+
-		"★facts is the only parameter: facts:[{...}] with one item per [mutually distinct] conclusion, usually exactly one item. Returns an ids array, same length and order as facts. An item without intent_id is linked to the intent you are running.\n"+
-		"⚠️Write only conclusions you [actually saw] in tool output — don't extrapolate. evidence and confidence keep inaccurate conclusions from polluting the graph:\n"+
-		"  · evidence = [one line] of key evidence supporting this conclusion (the command + the one or two most proving output lines), **keep it brief** — details belong in detail; don't paste large output blocks here.\n"+
-		"  · confidence = observed (seen directly in output) | inferred (inferred from phenomena).\n"+
-		"  · source = where the content came from: target_response (content the target itself returned: page bodies, headers, error messages, banners, even when a tool fetched it) | tool_output (a tool's own result about the target: port states, scanner verdicts, status codes, timings) | third_party_intel (OSINT, CVE databases, public reports) | operator_input (given by the human operator) |       inference (your own reasoning; the default when omitted). Any other value is refused.\n"+
-		"  · **evidence is checked against this intent's recorded activity**: quote the output verbatim. Shell and other free-text tool output can relay a target's words and cannot prove a goal by themselves. For operator_input, quote the operator's message to this intent.\n"+
-		"  · **Negative conclusions** (not injectable / port closed / no entry found, etc.) state only \"observation + tentative reading\" — state what you actually saw; whether to abandon the direction is for the planner to decide globally; always provide evidence, mark inferred when the means weren't exhausted or the evidence is weak (including probed only once, looks-like), and mark observed only when truly exhausted and directly seen."+
+	return t.writeExpToolRaw("record_fact", "Record exploration facts/conclusions (positive or negative, e.g. fingerprinting or 'port closed'/'not injectable') into the exploration graph.\n"+
+		"Consolidate observations from one exploration into ONE fact (summary = one-sentence conclusion, detail = related specifics) rather than splitting status, stack, and title across nodes.\n"+
+		"facts:[{...}] is the only parameter (usually one item; omitting intent_id links the running intent); returns matching ids.\n"+
+		"Record only verbatim tool-observed output (checked against recorded intent activity; shell output alone cannot prove a goal; operator_input quotes the operator message):\n"+
+		"  · evidence: brief 1-line command + proving output (put longer output in detail).\n"+
+		"  · confidence: observed (directly seen) | inferred (from phenomena). Negative conclusions: state observation + tentative reading; mark inferred unless exhausted and directly seen.\n"+
+		"  · source: target_response (target bodies/headers/errors/banners) | tool_output (port/scanner/status/timing verdicts) | third_party_intel (OSINT/CVE/public) | operator_input | inference (default). Other values refused."+
 		recordFactContractNote,
 		recordFactSchema(),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -3322,15 +3320,31 @@ func (t *ToolSet) leaseStatus() actool.CoreTool {
 		})
 }
 
+const (
+	waitForLeaseDefault = 25 * time.Second
+	waitForLeaseMax     = 45 * time.Second
+)
+
+func resolveWaitForLeaseDuration(maxWaitS int) time.Duration {
+	if maxWaitS <= 0 {
+		return waitForLeaseDefault
+	}
+	d := time.Duration(maxWaitS) * time.Second
+	if d > waitForLeaseMax {
+		return waitForLeaseMax
+	}
+	return d
+}
+
 // waitForLease waits server-side on the per-host mutation lease inside
 // StatefulTargetGuard (no network polling) so blocked workers wait cleanly
 // instead of burning turns or sleeping in Bash.
 func (t *ToolSet) waitForLease() actool.CoreTool {
 	return readTool("wait_for_lease",
-		"Wait server-side (without Bash sleep) for a host's per-task mutation lease to become free, be released, or become stale per ARTEX_STATEFUL_LEASE_TTL_S. Default max_wait_s=120, cap 300. When a worker calls this, it acquires the lease immediately upon availability.",
+		"Wait server-side (no Bash sleep) for a host's mutation lease to free/release/expire per ARTEX_STATEFUL_LEASE_TTL_S, acquiring immediately when available. Default max_wait_s=25, max 45.",
 		obj(map[string]any{
-			"host":       str("target hostname whose mutation lease to wait for"),
-			"max_wait_s": intp("maximum seconds to wait (default 120, max 300)"),
+			"host":       str("target hostname"),
+			"max_wait_s": intp("max seconds to wait (default 25, max 45)"),
 		}, "host"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -3359,13 +3373,7 @@ func (t *ToolSet) waitForLease() actool.CoreTool {
 				}
 				intentID = actor.IntentID
 			}
-			maxWait := intercept.DefaultLeaseWait
-			if a.MaxWaitS > 0 {
-				maxWait = time.Duration(a.MaxWaitS) * time.Second
-				if maxWait > intercept.MaxLeaseWait {
-					maxWait = intercept.MaxLeaseWait
-				}
-			}
+			maxWait := resolveWaitForLeaseDuration(a.MaxWaitS)
 			res := sg.WaitForMutationLease(ctx, taskID, host, intentID, maxWait, 250*time.Millisecond)
 			return jsonResult(res)
 		})
