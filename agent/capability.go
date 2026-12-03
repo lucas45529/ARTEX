@@ -173,9 +173,16 @@ func (t *ToolSet) recordCapability() actool.CoreTool {
 }
 
 func (t *ToolSet) checkIntentCapabilities(it intentItem) (warning string, err error) {
-	// Reject/flag assuming a closed capability.
+	var nodes []*db.Node
 	if t.ts != nil && len(it.Consumes) > 0 {
-		nodes, _ := t.ts.ListByKind(db.KindFact, 500)
+		nodes, _ = listFactsBySubtype(t.ts, db.FactSubtypeCapability)
+	}
+	return checkIntentCapabilitiesFromNodes(nodes, it)
+}
+
+func checkIntentCapabilitiesFromNodes(nodes []*db.Node, it intentItem) (warning string, err error) {
+	// Reject/flag assuming a closed capability.
+	if len(nodes) > 0 && len(it.Consumes) > 0 {
 		closedByID := map[int64]capabilityPayload{}
 		for _, n := range nodes {
 			if p, ok := isCapabilityNode(n); ok && p.Status == "closed" {
@@ -211,10 +218,14 @@ func (t *ToolSet) capabilityOverview() (held, required, closed []map[string]any)
 	if t.ts == nil {
 		return nil, nil, nil
 	}
-	nodes, err := t.ts.ListByKind(db.KindFact, 500)
+	nodes, err := listFactsBySubtype(t.ts, db.FactSubtypeCapability)
 	if err != nil {
 		return nil, nil, nil
 	}
+	return buildCapabilityOverview(nodes)
+}
+
+func buildCapabilityOverview(nodes []*db.Node) (held, required, closed []map[string]any) {
 	for _, n := range nodes {
 		p, ok := isCapabilityNode(n)
 		if !ok {

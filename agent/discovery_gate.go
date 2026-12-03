@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -75,6 +76,7 @@ func (a DiscoveryArtifact) CompactSummary() string {
 
 var (
 	routeExhaustionClaimRe = regexp.MustCompile(`(?i)\b(route(?:\s+space)?\s+exhaust(?:ed|ion)?|exhaust(?:ed|ion)\s+(?:all\s+)?routes|no\s+(?:more\s+)?(?:api\s+)?routes|endpoint(?:\s+space)?\s+exhaust(?:ed|ion)?|(?:all|404)\s+(?:on\s+)?\d+\s+root\s+nouns?|wordlist\s+exhaust(?:ed|ion)?|surface\s+exhaust(?:ed|ion)?)\b`)
+	discoveryClaimURLRe    = regexp.MustCompile(`(?i)https?://(?:\[[0-9a-f:]+\]|[^\s"'<>\\)\];|&:/?#]+)(?::\d+)?(?:[^\s"'<>\\)\];|&]*)`)
 	dottedHostTokenRe      = regexp.MustCompile(`(?i)\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)\b`)
 )
 
@@ -111,11 +113,45 @@ func normalizeDiscoverySurfaceHost(surface string) string {
 	return strings.TrimSuffix(s, ".")
 }
 
+var knownDiscoveryTLDs = map[string]bool{
+	// Standard & common modern IANA gTLDs
+	"com": true, "net": true, "org": true, "edu": true, "gov": true, "mil": true, "int": true,
+	"info": true, "biz": true, "name": true, "pro": true, "coop": true, "aero": true, "museum": true,
+	"io": true, "ai": true, "app": true, "dev": true, "cloud": true, "tech": true, "online": true,
+	"site": true, "web": true, "xyz": true, "top": true, "club": true, "shop": true, "store": true,
+	"blog": true, "news": true, "media": true, "studio": true, "design": true, "agency": true,
+	"digital": true, "network": true, "systems": true, "solutions": true, "services": true,
+	"software": true, "security": true, "finance": true, "capital": true, "group": true,
+	"team": true, "work": true, "zone": true, "space": true, "live": true, "link": true,
+	"click": true, "page": true, "email": true, "run": true, "build": true, "codes": true,
+	"tools": true, "gg": true, "fm": true, "tv": true, "co": true, "cc": true, "ws": true,
+	"bz": true, "nu": true, "la": true, "ly": true, "ac": true, "vc": true, "cx": true,
+	"im": true, "sx": true,
+	// Unambiguous country-code TLDs (avoiding prose/code words like id/in/is/it/to/my/py/go/md/sh)
+	"uk": true, "de": true, "fr": true, "nl": true, "ch": true, "at": true, "eu": true,
+	"us": true, "ca": true, "au": true, "jp": true, "cn": true, "kr": true, "br": true,
+	"ru": true, "es": true, "pl": true, "se": true, "dk": true, "fi": true, "cz": true,
+	"pt": true, "sg": true, "hk": true, "tw": true, "il": true, "za": true, "mx": true,
+	"ar": true, "cl": true, "ua": true, "ro": true, "hu": true, "gr": true, "nz": true,
+	"ie": true, "be": true, "tr": true, "ae": true, "sa": true, "th": true, "vn": true,
+	"ph": true, "eg": true, "ng": true, "ke": true, "pe": true, "ec": true, "uy": true,
+	"sk": true, "bg": true, "hr": true, "si": true, "lt": true, "lv": true, "ee": true,
+	"lu": true, "li": true, "mc": true, "mt": true, "cy": true,
+	// Reserved, local, internal, and lab TLDs
+	"local": true, "localhost": true, "internal": true, "lan": true, "home": true,
+	"corp": true, "intranet": true, "arpa": true, "test": true, "example": true,
+	"invalid": true, "onion": true, "htb": true, "thm": true, "ctf": true, "lab": true,
+}
+
 func isLikelyNonHostFilename(tok string) bool {
 	for _, ext := range []string{
-		".txt", ".js", ".mjs", ".ts", ".json", ".yaml", ".yml", ".xml",
-		".html", ".htm", ".css", ".png", ".jpg", ".svg", ".go", ".py",
-		".sh", ".md", ".csv", ".log", ".pdf",
+		".txt", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".json", ".yaml", ".yml", ".xml",
+		".html", ".htm", ".css", ".scss", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
+		".go", ".py", ".pyc", ".sh", ".bash", ".zsh", ".md", ".csv", ".tsv", ".log", ".pdf",
+		".doc", ".docx", ".sql", ".db", ".sqlite", ".env", ".ini", ".conf", ".cfg", ".toml",
+		".lock", ".pem", ".crt", ".key", ".zip", ".tar", ".gz", ".jar", ".war", ".class",
+		".php", ".rb", ".rs", ".pl", ".java", ".kt", ".swift", ".c", ".cpp", ".h", ".hpp", ".cs",
+		".wasm", ".map",
 	} {
 		if strings.HasSuffix(tok, ext) {
 			return true
@@ -124,10 +160,28 @@ func isLikelyNonHostFilename(tok string) bool {
 	return false
 }
 
+func isValidBareDiscoveryHost(tok string) bool {
+	if isLikelyNonHostFilename(tok) {
+		return false
+	}
+	if net.ParseIP(tok) != nil {
+		return true
+	}
+	dot := strings.LastIndexByte(tok, '.')
+	if dot < 0 || dot == len(tok)-1 {
+		return false
+	}
+	return knownDiscoveryTLDs[tok[dot+1:]]
+}
+
 func extractDiscoveryClaimHosts(text string) []string {
+	const maxHosts = 32
 	seen := map[string]bool{}
 	var hosts []string
 	add := func(h string) {
+		if len(hosts) >= maxHosts {
+			return
+		}
 		h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
 		if h == "" || seen[h] {
 			return
@@ -135,16 +189,23 @@ func extractDiscoveryClaimHosts(text string) []string {
 		seen[h] = true
 		hosts = append(hosts, h)
 	}
-	for _, raw := range probeURLRe.FindAllString(text, 16) {
+	for _, raw := range discoveryClaimURLRe.FindAllString(text, -1) {
 		if u, err := url.Parse(strings.TrimRight(raw, `.,;:'")`)); err == nil && u.Hostname() != "" {
 			add(u.Hostname())
+			if len(hosts) >= maxHosts {
+				return hosts
+			}
 		}
 	}
-	for _, m := range dottedHostTokenRe.FindAllStringSubmatch(text, 16) {
+	proseOnly := discoveryClaimURLRe.ReplaceAllString(text, " ")
+	for _, m := range dottedHostTokenRe.FindAllStringSubmatch(proseOnly, -1) {
 		if len(m) == 2 {
 			tok := strings.ToLower(m[1])
-			if !isLikelyNonHostFilename(tok) {
+			if isValidBareDiscoveryHost(tok) {
 				add(tok)
+				if len(hosts) >= maxHosts {
+					return hosts
+				}
 			}
 		}
 	}
@@ -197,10 +258,17 @@ func hasCompleteDiscoveryCoverageForClaim(ts *db.ExplorationStore, claimText str
 	if ts == nil {
 		return false
 	}
-	nodes, err := ts.ListByKind(db.KindFact, 500)
+	nodes, err := listFactsBySubtype(ts, db.FactSubtypeDiscoveryCoverage)
 	if err != nil {
 		return false
 	}
+	return hasCompleteDiscoveryCoverageWithNodes(nodes, claimText, func() string {
+		desc, goal, _ := ts.Root()
+		return desc + " " + goal
+	})
+}
+
+func hasCompleteDiscoveryCoverageWithNodes(nodes []*db.Node, claimText string, fallbackText func() string) bool {
 	var complete []storedDiscoveryCoverage
 	for _, n := range nodes {
 		if sc, ok := decodeDiscoveryCoverageNode(n); ok && len(sc.art.MissingChecks()) == 0 {
@@ -212,9 +280,8 @@ func hasCompleteDiscoveryCoverageForClaim(ts *db.ExplorationStore, claimText str
 	}
 
 	claimHosts := extractDiscoveryClaimHosts(claimText)
-	if len(claimHosts) == 0 {
-		desc, goal, _ := ts.Root()
-		claimHosts = extractDiscoveryClaimHosts(desc + " " + goal)
+	if len(claimHosts) == 0 && fallbackText != nil {
+		claimHosts = extractDiscoveryClaimHosts(fallbackText())
 	}
 	if len(claimHosts) == 0 {
 		return true
