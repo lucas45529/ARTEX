@@ -44,8 +44,11 @@ func Enable(opts *agentcore.Options, o Options) error {
 	opts.Tools = append(opts.Tools, newCompressTool(sess))
 	opts.AppendSystemPrompt = append(opts.AppendSystemPrompt, noa.BuildSystemPrompt(noa.Sections{}))
 	// The prompt section is fully static, so it belongs in the cacheable prefix.
-	// Left past the boundary it would be re-billed every single request.
-	opts.DynamicBoundary = len(opts.SystemPrompt) + len(opts.AppendSystemPrompt)
+	// Left past the boundary it would be re-billed every single request. Preserve
+	// any caller-supplied DynamicBoundary > 0 instead of overwriting it.
+	if opts.DynamicBoundary <= 0 {
+		opts.DynamicBoundary = len(opts.SystemPrompt) + len(opts.AppendSystemPrompt)
+	}
 	return nil
 }
 

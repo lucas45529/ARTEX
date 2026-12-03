@@ -580,6 +580,7 @@ func (l *loop) run() {
 				reason = ReasonTimeout
 			}
 			if l.beginSettlement(reason, &schemas) {
+				l.toolCtx = l.ctx // wrap-up tools run live on parent ctx, not expired MaxDuration toolCtx
 				l.lastContinue = ContinueNextTurn
 				continue
 			}
