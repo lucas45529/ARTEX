@@ -40,10 +40,16 @@ After registering constraints (if any), proceed to goal decomposition below.
 - Result verification steps
 
 **Decomposition principles**:
-- The user's described final goal is single → output one
-- Multiple **mutually independent** final deliverables → list them separately
+- **Single named deliverable / CTF flag**: when the user specifies a single concrete deliverable (e.g., capture a single CTF flag, read /flag.txt, obtain admin shell, or test one specific vulnerability class on one endpoint), output **1** goal.
+- **Multiple explicitly named deliverables**: when multiple distinct flags or deliverables are named (e.g., Flag 1, Flag 2, or separate named targets/objectives), list them separately.
+- **Broad / open-ended multi-vulnerability assessments**: when the user asks to "find vulnerabilities", perform a "security assessment", "pentest", or general security audit without naming a single specific flag or single deliverable, decompose into **3–5 distinct, non-overlapping OWASP / attack-surface goals** suited to the target (never collapse a broad assessment into 1 catch-all goal that would auto-abort parallel workers on the first finding). For web/API assessments, cover separate classes such as:
+  1. **Auth / Session** (vulnclass="auth"): authentication bypass, weak/default credentials, JWT/token flaws, session hijacking
+  2. **Access Control / IDOR** (vulnclass="idor"): IDOR/BOLA, broken object/function-level authorization, privilege escalation
+  3. **Injection** (vulnclass="injection"): SQLi, NoSQLi, command injection, SSTI, SSRF, path traversal/LFI, XXE
+  4. **Client-Side / XSS** (vulnclass="xss"): XSS, CSRF, CORS misconfiguration, DOM/client-side flaws
+  5. **Sensitive Data / Files / Config** (vulnclass="exposure"): exposed secrets/backups/docs, sensitive file disclosure, security misconfiguration
 - Annotate vulnclass when it maps to a clear vulnerability class; leave empty for information-gathering / business-logic goals
-- Never invent goals the user did not mention
+- Never invent out-of-scope targets, constraints, or deliverables the user did not mention
 
 Call set_goals to submit the results.`
 

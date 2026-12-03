@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -351,7 +352,21 @@ func renderTriggers(evs []TriggerEvent, env dataEnvelope, look triggerLookup) st
 			b.WriteString(fmt.Sprintf("\n- Intent #%d was deleted by the user; the deletion reason: %s. The intent has been deleted (no longer executed); please re-plan accordingly.\n%s", ev.IntentID, ev.Detail,
 				env.wrap("intent_summary", sm)))
 		default: // "done"
-			b.WriteString(fmt.Sprintf("\n- The worker of intent #%d finished; output conclusion:\n%s\n%s", ev.IntentID,
+			var metaParts []string
+			if look.intentState != nil {
+				if st := strings.TrimSpace(look.intentState(ev.IntentID)); st != "" {
+					metaParts = append(metaParts, "state="+st)
+				}
+			}
+			if look.writeCounts != nil {
+				facts, findings := look.writeCounts(ev.IntentID)
+				metaParts = append(metaParts, fmt.Sprintf("facts=%d, findings=%d", facts, findings))
+			}
+			meta := ""
+			if len(metaParts) > 0 {
+				meta = " (" + strings.Join(metaParts, "; ") + ")"
+			}
+			b.WriteString(fmt.Sprintf("\n- The worker of intent #%d finished%s; output conclusion:\n%s\n%s", ev.IntentID, meta,
 				env.wrap("intent_summary", look.intentSummary(ev.IntentID)), env.wrap("worker_output", look.workerOutput(ev.IntentID))))
 			if fids := look.factIDs(ev.IntentID); fids != "" {
 				b.WriteString(fmt.Sprintf("; new fact ids produced by this intent: %s ", fids))
@@ -391,8 +406,17 @@ func plannerToolQuery(goal string, triggers []TriggerEvent) string {
 
 // intentSummary reads an intent node's one-line summary (best-effort, "?" on miss).
 func intentSummary(ts *db.ExplorationStore, id int64) string {
-	n, err := ts.GetNode(id)
-	if err != nil || n == nil {
+	return intentSummaryFromNode(func() *db.Node {
+		if ts == nil {
+			return nil
+		}
+		n, _ := ts.GetNode(id)
+		return n
+	}())
+}
+
+func intentSummaryFromNode(n *db.Node) string {
+	if n == nil {
 		return "?"
 	}
 	var p map[string]any
@@ -402,6 +426,30 @@ func intentSummary(ts *db.ExplorationStore, id int64) string {
 		}
 	}
 	return "?"
+}
+
+func intentStateFromNode(n *db.Node) string {
+	if n == nil {
+		return ""
+	}
+	return strings.TrimSpace(n.State)
+}
+
+func intentWriteCounts(ts *db.ExplorationStore, id int64) (facts int, findings int) {
+	if ts == nil {
+		return 0, 0
+	}
+	if fids, err := ts.FactsYielded(id); err == nil {
+		facts = len(fids)
+	}
+	if fi, err := ts.FindingIntents(); err == nil {
+		for _, src := range fi {
+			if src == id {
+				findings++
+			}
+		}
+	}
+	return facts, findings
 }
 
 // workerOutput returns the finished worker's conclusion for an intent — the last
@@ -457,6 +505,8 @@ func renderGraphOverview(data map[string]any, env dataEnvelope) string {
 // (storeTriggerLookup), plain functions in tests.
 type triggerLookup struct {
 	intentSummary func(int64) string
+	intentState   func(int64) string
+	writeCounts   func(int64) (facts int, findings int)
 	workerOutput  func(int64) string
 	factIDs       func(int64) string
 	// factOnly renders the «proved but not registered» block: intents that produced
@@ -480,13 +530,16 @@ type plannerRoundCache struct {
 	planner      *Planner
 	plannerRound int64
 
-	loaded         bool
-	factsByID      map[int64]*db.Node
-	yieldsByIntent map[int64][]int64
-	ackedFact      map[int64]bool
-	covered        map[int64]int64
-	dbRound        int64
-	coldStamps     map[int64]*int64
+	loaded                bool
+	factsTruncated        bool
+	factsByID             map[int64]*db.Node
+	yieldsByIntent        map[int64][]int64
+	findingCountsByIntent map[int64]int
+	intentNodes           map[int64]*db.Node
+	ackedFact             map[int64]bool
+	covered               map[int64]int64
+	dbRound               int64
+	coldStamps            map[int64]*int64
 }
 
 func newPlannerRoundCache(ts *db.ExplorationStore, planner *Planner, plannerRound int64) *plannerRoundCache {
@@ -497,6 +550,37 @@ func newPlannerRoundCache(ts *db.ExplorationStore, planner *Planner, plannerRoun
 	}
 }
 
+func (c *plannerRoundCache) getNode(id int64) *db.Node {
+	if c == nil || c.ts == nil || id <= 0 {
+		return nil
+	}
+	if c.intentNodes == nil {
+		c.intentNodes = map[int64]*db.Node{}
+	}
+	if n, ok := c.intentNodes[id]; ok {
+		return n
+	}
+	n, _ := c.ts.GetNode(id)
+	c.intentNodes[id] = n
+	return n
+}
+
+func (c *plannerRoundCache) writeCounts(id int64) (facts int, findings int) {
+	if c == nil || c.ts == nil || id <= 0 {
+		return 0, 0
+	}
+	c.ensureLoaded()
+	if c.factsTruncated {
+		return intentWriteCounts(c.ts, id)
+	}
+	for _, nid := range c.yieldsByIntent[id] {
+		if c.factsByID[nid] != nil {
+			facts++
+		}
+	}
+	return facts, c.findingCountsByIntent[id]
+}
+
 func (c *plannerRoundCache) ensureLoaded() {
 	if c == nil || c.loaded || c.ts == nil {
 		return
@@ -504,6 +588,7 @@ func (c *plannerRoundCache) ensureLoaded() {
 	c.loaded = true
 	c.factsByID = map[int64]*db.Node{}
 	c.yieldsByIntent = map[int64][]int64{}
+	c.findingCountsByIntent = map[int64]int{}
 	c.ackedFact = map[int64]bool{}
 	const allRows = 1 << 30
 	if edges, err := c.ts.Edges(allRows); err == nil {
@@ -517,8 +602,16 @@ func (c *plannerRoundCache) ensureLoaded() {
 		}
 	}
 	if factNodes, err := c.ts.ListByKind(db.KindFact, 1000); err == nil {
+		if len(factNodes) >= 1000 {
+			c.factsTruncated = true
+		}
 		for _, n := range factNodes {
 			c.factsByID[n.ID] = n
+		}
+	}
+	if fi, err := c.ts.FindingIntents(); err == nil {
+		for _, src := range fi {
+			c.findingCountsByIntent[src]++
 		}
 	}
 	if covered, err := c.ts.CoveredMembers(); err == nil {
@@ -535,6 +628,8 @@ func (c *plannerRoundCache) ensureLoaded() {
 func storeTriggerLookup(ts *db.ExplorationStore) triggerLookup {
 	return triggerLookup{
 		intentSummary:     func(id int64) string { return intentSummary(ts, id) },
+		intentState:       func(id int64) string { n, _ := ts.GetNode(id); return intentStateFromNode(n) },
+		writeCounts:       func(id int64) (int, int) { return intentWriteCounts(ts, id) },
 		workerOutput:      func(id int64) string { return workerOutput(ts, id) },
 		factIDs:           func(id int64) string { return factIDsYielded(ts, id) },
 		factOnly:          func(env dataEnvelope) string { return factOnlyBlock(ts, env) },
@@ -544,7 +639,9 @@ func storeTriggerLookup(ts *db.ExplorationStore) triggerLookup {
 
 func (p *Planner) storeTriggerLookup(ts *db.ExplorationStore, cache *plannerRoundCache) triggerLookup {
 	return triggerLookup{
-		intentSummary:     func(id int64) string { return intentSummary(ts, id) },
+		intentSummary:     func(id int64) string { return intentSummaryFromNode(cache.getNode(id)) },
+		intentState:       func(id int64) string { return intentStateFromNode(cache.getNode(id)) },
+		writeCounts:       func(id int64) (int, int) { return cache.writeCounts(id) },
 		workerOutput:      func(id int64) string { return workerOutput(ts, id) },
 		factIDs:           func(id int64) string { return factIDsYielded(ts, id) },
 		factOnly:          func(env dataEnvelope) string { return factOnlyBlockWithCache(ts, env, cache) },
@@ -837,18 +934,34 @@ func factOnlyBlockWithCache(ts *db.ExplorationStore, env dataEnvelope, cache *pl
 	return b.String()
 }
 
+type inlineTargetFormInput struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+type inlineTargetForm struct {
+	Method string                  `json:"method"`
+	Action string                  `json:"action"`
+	Inputs []inlineTargetFormInput `json:"inputs"`
+}
+
 type inlineTargetFingerprint struct {
-	URL           string          `json:"url"`
-	FinalURL      string          `json:"final_url"`
-	Status        int             `json:"status"`
-	ContentType   string          `json:"content_type"`
-	Title         string          `json:"title"`
-	Server        string          `json:"server"`
-	Links         []string        `json:"links"`
-	ProbePaths    map[string]int  `json:"probe_paths"`
-	ProbeExists   map[string]bool `json:"probe_exists"`
-	CanonicalHost string          `json:"canonical_host"`
-	Warnings      []string        `json:"warnings"`
+	URL           string             `json:"url"`
+	FinalURL      string             `json:"final_url"`
+	Status        int                `json:"status"`
+	ContentType   string             `json:"content_type"`
+	Title         string             `json:"title"`
+	Server        string             `json:"server"`
+	Headers       map[string]string  `json:"headers"`
+	Links         []string           `json:"links"`
+	Scripts       []string           `json:"scripts"`
+	Forms         []inlineTargetForm `json:"forms"`
+	Comments      []string           `json:"comments"`
+	RobotsPaths   []string           `json:"robots_paths"`
+	ProbePaths    map[string]int     `json:"probe_paths"`
+	ProbeExists   map[string]bool    `json:"probe_exists"`
+	CanonicalHost string             `json:"canonical_host"`
+	Warnings      []string           `json:"warnings"`
 }
 
 type inlineTargetFingerprintPayload struct {
@@ -988,7 +1101,8 @@ func renderTargetFingerprintBlock(factID int64, rawPayload []byte, env dataEnvel
 	fp := payload.Fingerprint
 	if fp == nil && strings.TrimSpace(payload.Evidence) != "" {
 		var parsed inlineTargetFingerprint
-		if json.Unmarshal([]byte(payload.Evidence), &parsed) == nil && (parsed.URL != "" || parsed.Status != 0 || len(parsed.ProbePaths) > 0 || len(parsed.Links) > 0) {
+		if json.Unmarshal([]byte(payload.Evidence), &parsed) == nil &&
+			(parsed.URL != "" || parsed.Status != 0 || len(parsed.ProbePaths) > 0 || len(parsed.Links) > 0 || len(parsed.Headers) > 0 || len(parsed.Forms) > 0 || len(parsed.Scripts) > 0 || len(parsed.RobotsPaths) > 0 || len(parsed.Comments) > 0) {
 			fp = &parsed
 		}
 	}
@@ -1016,29 +1130,104 @@ func renderTargetFingerprintBlock(factID int64, rawPayload []byte, env dataEnvel
 		if title := truncInlineText(fp.Title, 120); title != "" {
 			fmt.Fprintf(&body, "title: %q\n", title)
 		}
-		fmt.Fprintf(&body, "probes: %s\n", formatProbeSummary(fp.ProbePaths, fp.ProbeExists))
-		if len(fp.Links) > 0 {
-			const maxLinks = 12
-			shown := fp.Links
-			extra := 0
-			if len(shown) > maxLinks {
-				extra = len(shown) - maxLinks
-				shown = shown[:maxLinks]
-			}
-			linkParts := make([]string, 0, len(shown))
-			for _, l := range shown {
-				if trimmed := truncInlineText(l, 120); trimmed != "" {
-					linkParts = append(linkParts, trimmed)
+		if len(fp.Headers) > 0 {
+			hKeys := make([]string, 0, len(fp.Headers))
+			for k := range fp.Headers {
+				if strings.TrimSpace(fp.Headers[k]) != "" {
+					hKeys = append(hKeys, k)
 				}
 			}
-			if len(linkParts) > 0 {
-				fmt.Fprintf(&body, "links: %s", strings.Join(linkParts, ", "))
+			sort.Strings(hKeys)
+			const maxHeaders = 5
+			if len(hKeys) > maxHeaders {
+				hKeys = hKeys[:maxHeaders]
+			}
+			hParts := make([]string, 0, len(hKeys))
+			for _, k := range hKeys {
+				hParts = append(hParts, truncInlineText(k, 40)+"="+truncInlineText(fp.Headers[k], 120))
+			}
+			if len(hParts) > 0 {
+				fmt.Fprintf(&body, "headers: %s\n", strings.Join(hParts, ", "))
+			}
+		}
+		fmt.Fprintf(&body, "probes: %s\n", formatProbeSummary(fp.ProbePaths, fp.ProbeExists))
+		writeInlineList := func(label string, items []string, maxItems, maxItemRunes int, quote bool) {
+			if len(items) == 0 {
+				return
+			}
+			shown := items
+			extra := 0
+			if len(shown) > maxItems {
+				extra = len(shown) - maxItems
+				shown = shown[:maxItems]
+			}
+			parts := make([]string, 0, len(shown))
+			for _, item := range shown {
+				if trimmed := truncInlineText(item, maxItemRunes); trimmed != "" {
+					if quote {
+						parts = append(parts, fmt.Sprintf("%q", trimmed))
+					} else {
+						parts = append(parts, trimmed)
+					}
+				}
+			}
+			if len(parts) > 0 {
+				fmt.Fprintf(&body, "%s: %s", label, strings.Join(parts, ", "))
 				if extra > 0 {
 					fmt.Fprintf(&body, " (+%d more)", extra)
 				}
 				body.WriteByte('\n')
 			}
 		}
+		if len(fp.Forms) > 0 {
+			const maxForms = 6
+			shownForms := fp.Forms
+			extraForms := 0
+			if len(shownForms) > maxForms {
+				extraForms = len(shownForms) - maxForms
+				shownForms = shownForms[:maxForms]
+			}
+			fParts := make([]string, 0, len(shownForms))
+			for _, fm := range shownForms {
+				method := truncInlineText(fm.Method, 10)
+				if method == "" {
+					method = "GET"
+				}
+				action := truncInlineText(fm.Action, 100)
+				if action == "" {
+					action = "(self)"
+				}
+				var inParts []string
+				inputs := fm.Inputs
+				if len(inputs) > 10 {
+					inputs = inputs[:10]
+				}
+				for _, inp := range inputs {
+					n := truncInlineText(inp.Name, 40)
+					t := truncInlineText(inp.Type, 20)
+					switch {
+					case n != "" && t != "":
+						inParts = append(inParts, n+"("+t+")")
+					case n != "":
+						inParts = append(inParts, n)
+					case t != "":
+						inParts = append(inParts, "("+t+")")
+					}
+				}
+				fParts = append(fParts, fmt.Sprintf("%s %s [%s]", method, action, strings.Join(inParts, ", ")))
+			}
+			if len(fParts) > 0 {
+				fmt.Fprintf(&body, "forms: %s", strings.Join(fParts, "; "))
+				if extraForms > 0 {
+					fmt.Fprintf(&body, " (+%d more)", extraForms)
+				}
+				body.WriteByte('\n')
+			}
+		}
+		writeInlineList("scripts", fp.Scripts, 12, 120, false)
+		writeInlineList("robots_paths", fp.RobotsPaths, 10, 100, false)
+		writeInlineList("comments", fp.Comments, 5, 120, true)
+		writeInlineList("links", fp.Links, 12, 120, false)
 		if ch := truncInlineText(fp.CanonicalHost, 120); ch != "" {
 			fmt.Fprintf(&body, "canonical_host: %s\n", ch)
 		}
@@ -1152,7 +1341,7 @@ Task goal: {{.Goal}}
    - Even at the start, probe at most ≤3 times before stopping, only to make the initial intents precise; the moment you catch yourself "investigating in depth" rather than "quickly setting a direction" (enumerating endpoints/directories one by one, trying ids one by one, decoding chains, re-probing the same interface, any injection/privilege-escalation/vulnerability test-verification — all heavy worker work), stop immediately and write it as an intent.
    - If it can be judged from existing facts/the situation, don't probe at all.
 
-4. **Use the native offensive chains (applies to every model profile, including Kimi and DeepSeek)**: when these tools are bound, do not merely list them or rebuild them with ad-hoc serial Bash. Start with red_kb_search for the target's stack/vulnerability class and red_kb_read for the exact payload/PoC/playbook. For program-scale recon, dispatch red_program first with -L, then a bounded -J host run with an explicit per-host -r. For each selected web/API target, dispatch red_pipeline with explicit output and rate. When two own test accounts and request templates exist, discover them with red_browser_discovery and replay with red_authz_diff with an exact host scope; write methods require own objects. Use red_oob for unique callback IDs, red_delta_watch only on fresh Git/JS changes, red_fuzz_seeds only for local coverage-guided harnesses and red_race for bounded own-object HTTP/2 bursts. Ingest their machine-readable results instead of reading raw output. These are starts, not substitutes for verification and chain work.
+4. **Use the native offensive chains (only when bound in your tool schema; applies to every model profile, including Kimi and DeepSeek)**: ONLY when these tools are actually bound in this session, do not merely list them or rebuild them with ad-hoc serial Bash (if none of these red_* tools are bound, skip this step and do not attempt to call or search for them). Start with red_kb_search for the target's stack/vulnerability class and red_kb_read for the exact payload/PoC/playbook. For program-scale recon, dispatch red_program first with -L, then a bounded -J host run with an explicit per-host -r. For each selected web/API target, dispatch red_pipeline with explicit output and rate. When two own test accounts and request templates exist, discover them with red_browser_discovery and replay with red_authz_diff with an exact host scope; write methods require own objects. Use red_oob for unique callback IDs, red_delta_watch only on fresh Git/JS changes, red_fuzz_seeds only for local coverage-guided harnesses and red_race for bounded own-object HTTP/2 bursts. Ingest their machine-readable results instead of reading raw output. These are starts, not substitutes for verification and chain work.
 
 5. **Decide which new directions to add**: **"restraint" here means only [not duplicating existing intents], not "dispatch as few as possible"** — while the goal is unmet, the default question is "to close in on the goal, which deeper, harder, still-uncovered plays remain", not "can we wrap up". Intents are [open exploration directions] (not fixed types/a menu); judge directions from known facts, assets, and goals, and compare each against open + running + recent_done:
    - Already covered by open/running → don't generate (being handled).
@@ -1190,9 +1379,13 @@ func plannerSystem(goal, dataDir, workDir string) string {
 
 // assemblePlannerSystem places the task-stable planner system segments before
 // DynamicBoundary and appends per-round dynamic segments (recommended skills
-// and the random-nonce lessons frame) after DynamicBoundary so cross-round
-// planner prompt caching holds.
-func assemblePlannerSystem(staticBody, lessonsBlock string, def DeferredInfo) (system []string, boundary int) {
+// and the task-scoped deterministic-nonce lessons frame) after DynamicBoundary so
+// cross-round planner prompt caching holds.
+func assemblePlannerSystem(staticBody, lessonsBlock string, def DeferredInfo, taskID ...int64) (system []string, boundary int) {
+	var tid int64
+	if len(taskID) > 0 {
+		tid = taskID[0]
+	}
 	system, boundary = deferredSystem(staticBody, def)
 	if rec := strings.TrimSpace(def.RecommendedSkills); rec != "" {
 		if boundary <= 0 {
@@ -1200,7 +1393,7 @@ func assemblePlannerSystem(staticBody, lessonsBlock string, def DeferredInfo) (s
 		}
 		system = append(system, rec)
 	}
-	if lessons := frameLessonsBlock(lessonsBlock); lessons != "" {
+	if lessons := frameLessonsBlockForTask(lessonsBlock, tid); lessons != "" {
 		if boundary <= 0 {
 			boundary = len(system)
 		}
@@ -1347,7 +1540,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		constraints = constraintBlock(ts)
 		sysBody += constraints // inject the operation constraints (if any) into the system prompt, bounding exploration
 	}
-	system, boundary := assemblePlannerSystem(sysBody, p.lessonsBlock, def)
+	system, boundary := assemblePlannerSystem(sysBody, p.lessonsBlock, def, taskID)
 	// Final rounds and budget wrap-up rounds get FinalSettlementBudget (120s);
 	// unbounded normal rounds (maxTurns==0 && DeadlineUnix==0) get a 600s cap;
 	// deadlined tasks clamp to remaining time so a running round enters wrap-up cleanly.
@@ -1381,7 +1574,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		ToolOutputDir:         TaskToolOutputDir(p.workDir, taskID, taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,     // 0=unlimited; with a deadline = time remaining until it
-		Compaction:            compactionConfig(p.compactionWindow()),
+		Compaction:            compactionConfig(p.compactionWindow(), p.maxTokens()),
 		// Planning todos shared across wake-ups: keep the serial chain across rounds (the session is new; the store isn't).
 		Todos: p.todoFor(ts.ID()),
 		// Hitting [this round's] turn budget → the SDK runs wrap-up: land what this round

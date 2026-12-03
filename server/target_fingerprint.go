@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,12 +12,14 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"golang.org/x/net/html"
 )
 
 var (
@@ -33,7 +37,7 @@ func allowFingerprintExtraProbes(goal, desc string) bool {
 	case "0", "false", "off", "no":
 		return false
 	}
-	return fingerprintCTFConsoleRe.MatchString(goal + " " + desc)
+	return true
 }
 
 func sameTargetScope(base, next *url.URL) bool {
@@ -63,21 +67,39 @@ func normalizedHostPort(u *url.URL) string {
 	return host + ":" + port
 }
 
-// TargetFingerprint captures a lightweight read-only GET/HEAD baseline profile
+// TargetFormInput describes a single input/control inside an HTML form.
+type TargetFormInput struct {
+	Name string `json:"name,omitempty"`
+	Type string `json:"type,omitempty"`
+}
+
+// TargetForm describes an HTML form extracted from the root response.
+type TargetForm struct {
+	Method string            `json:"method,omitempty"`
+	Action string            `json:"action,omitempty"`
+	Inputs []TargetFormInput `json:"inputs,omitempty"`
+}
+
+// TargetFingerprint captures a lightweight read-only GET baseline profile
 // of a task's goal URL at creation time.
 type TargetFingerprint struct {
-	URL           string          `json:"url"`
-	FinalURL      string          `json:"final_url"`
-	Status        int             `json:"status"`
-	ContentType   string          `json:"content_type,omitempty"`
-	Title         string          `json:"title,omitempty"`
-	Server        string          `json:"server,omitempty"`
-	Redirects     []string        `json:"redirects,omitempty"`
-	Links         []string        `json:"links,omitempty"`
-	ProbePaths    map[string]int  `json:"probe_paths"`
-	ProbeExists   map[string]bool `json:"probe_exists"`
-	CanonicalHost string          `json:"canonical_host,omitempty"`
-	Warnings      []string        `json:"warnings,omitempty"`
+	URL           string            `json:"url"`
+	FinalURL      string            `json:"final_url"`
+	Status        int               `json:"status"`
+	ContentType   string            `json:"content_type,omitempty"`
+	Title         string            `json:"title,omitempty"`
+	Server        string            `json:"server,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	Redirects     []string          `json:"redirects,omitempty"`
+	Links         []string          `json:"links,omitempty"`
+	Scripts       []string          `json:"scripts,omitempty"`
+	Forms         []TargetForm      `json:"forms,omitempty"`
+	Comments      []string          `json:"comments,omitempty"`
+	RobotsPaths   []string          `json:"robots_paths,omitempty"`
+	ProbePaths    map[string]int    `json:"probe_paths"`
+	ProbeExists   map[string]bool   `json:"probe_exists"`
+	CanonicalHost string            `json:"canonical_host,omitempty"`
+	Warnings      []string          `json:"warnings,omitempty"`
 }
 
 func firstGoalURL(text string) string {
@@ -162,10 +184,12 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 	}
 
 	finalURL := sanitizedURL
+	finalParsed := &cleanRoot
 	if resp.Request != nil && resp.Request.URL != nil {
 		fu := *resp.Request.URL
 		fu.User = nil
 		finalURL = fu.String()
+		finalParsed = &fu
 	}
 
 	seenLinks := map[string]bool{}
@@ -214,11 +238,15 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		}
 	}
 
+	headers := extractFingerprintHeaders(resp.Header)
+	forms, scripts, comments := extractHTMLSignals(bodyStr, finalParsed)
+
 	probePaths := map[string]int{}
 	probeExists := map[string]bool{}
+	var robotsPaths []string
 	if allowFingerprintExtraProbes(t.Goal, t.Description) {
 		originBase := cleanRoot.Scheme + "://" + cleanRoot.Host
-		probePaths, probeExists = probeFingerprintExtraPaths(reqCtx, client, originBase)
+		probePaths, probeExists, robotsPaths = probeFingerprintExtraPathsDetailed(reqCtx, client, originBase)
 		redirectsSnapshot, _ = probe.redirectSnapshot()
 	}
 
@@ -226,8 +254,8 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 	isJSON := strings.Contains(strings.ToLower(ct), "json") || strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[")
 	goalLower := strings.ToLower(t.Goal + " " + t.Description)
 	anyConsolePath := false
-	for _, exists := range probeExists {
-		if exists {
+	for _, p := range []string{"/login", "/signup", "/app", "/docs"} {
+		if probeExists[p] {
 			anyConsolePath = true
 			break
 		}
@@ -251,8 +279,13 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		ContentType:   ct,
 		Title:         title,
 		Server:        resp.Header.Get("Server"),
+		Headers:       headers,
 		Redirects:     redirectsSnapshot,
 		Links:         links,
+		Scripts:       scripts,
+		Forms:         forms,
+		Comments:      comments,
+		RobotsPaths:   robotsPaths,
 		ProbePaths:    probePaths,
 		ProbeExists:   probeExists,
 		CanonicalHost: canonicalHost,
@@ -261,8 +294,20 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 
 	probeDesc := "probes=root-only"
 	if len(probePaths) > 0 {
-		probeDesc = fmt.Sprintf("probes=/login:%d /signup:%d /app:%d /docs:%d",
-			probePaths["/login"], probePaths["/signup"], probePaths["/app"], probePaths["/docs"])
+		keys := make([]string, 0, len(probePaths))
+		for p := range probePaths {
+			keys = append(keys, p)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, p := range keys {
+			if probeExists[p] {
+				parts = append(parts, fmt.Sprintf("%s:%d(found)", p, probePaths[p]))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s:%d", p, probePaths[p]))
+			}
+		}
+		probeDesc = "probes=" + strings.Join(parts, " ")
 	}
 	summary := fmt.Sprintf("Target fingerprint %s: HTTP %d (%s), title=%q, server=%q, %s",
 		sanitizedURL, fp.Status, fp.ContentType, fp.Title, fp.Server, probeDesc)
@@ -371,70 +416,466 @@ func (p *targetProbe) close() {
 	}
 }
 
+func truncFingerprintText(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+func extractFingerprintHeaders(h http.Header) map[string]string {
+	if len(h) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	add := func(key string, maxRunes int) {
+		if v := truncFingerprintText(h.Get(key), maxRunes); v != "" {
+			out[key] = v
+		}
+	}
+	add("X-Powered-By", 120)
+	add("WWW-Authenticate", 160)
+	add("Access-Control-Allow-Origin", 120)
+	add("Content-Security-Policy", 240)
+	if sc := summarizeSetCookies(h.Values("Set-Cookie")); sc != "" {
+		out["Set-Cookie"] = sc
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// summarizeSetCookies extracts cookie names and security/JWT flags without ever
+// recording secret cookie values.
+func summarizeSetCookies(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	const maxCookies = 8
+	var items []string
+	for _, raw := range values {
+		if len(items) >= maxCookies {
+			break
+		}
+		parts := strings.Split(raw, ";")
+		if len(parts) == 0 {
+			continue
+		}
+		nv := strings.TrimSpace(parts[0])
+		if nv == "" {
+			continue
+		}
+		name, val := nv, ""
+		if eq := strings.IndexByte(nv, '='); eq >= 0 {
+			name = strings.TrimSpace(nv[:eq])
+			val = strings.TrimSpace(nv[eq+1:])
+		}
+		if name == "" {
+			continue
+		}
+		name = truncFingerprintText(name, 48)
+		var flags []string
+		for _, attr := range parts[1:] {
+			a := strings.TrimSpace(attr)
+			low := strings.ToLower(a)
+			switch {
+			case low == "httponly":
+				flags = append(flags, "HttpOnly")
+			case low == "secure":
+				flags = append(flags, "Secure")
+			case strings.HasPrefix(low, "samesite="):
+				if ss := strings.TrimSpace(a[len("samesite="):]); ss != "" {
+					flags = append(flags, "SameSite="+truncFingerprintText(ss, 16))
+				}
+			}
+		}
+		if strings.HasPrefix(val, "eyJ") {
+			flags = append(flags, "jwt")
+		}
+		if len(flags) > 0 {
+			items = append(items, name+"("+strings.Join(flags, ",")+")")
+		} else {
+			items = append(items, name)
+		}
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	return truncFingerprintText(strings.Join(items, ", "), 256)
+}
+
+func extractHTMLSignals(body string, base *url.URL) (forms []TargetForm, scripts []string, comments []string) {
+	if strings.TrimSpace(body) == "" {
+		return nil, nil, nil
+	}
+	const (
+		maxForms         = 6
+		maxInputsPerForm = 10
+		maxScripts       = 12
+		maxComments      = 5
+		maxCommentRunes  = 120
+	)
+	z := html.NewTokenizer(strings.NewReader(body))
+	var (
+		inForm       bool
+		curForm      TargetForm
+		seenScripts  = map[string]bool{}
+		seenComments = map[string]bool{}
+	)
+	flushForm := func() {
+		if inForm && len(forms) < maxForms {
+			forms = append(forms, curForm)
+		}
+		inForm = false
+		curForm = TargetForm{}
+	}
+	readAttrs := func() map[string]string {
+		var attrs map[string]string
+		for {
+			k, v, more := z.TagAttr()
+			if len(k) > 0 {
+				if attrs == nil {
+					attrs = map[string]string{}
+				}
+				key := strings.ToLower(string(k))
+				if _, exists := attrs[key]; !exists {
+					attrs[key] = string(v)
+				}
+			}
+			if !more {
+				break
+			}
+		}
+		return attrs
+	}
+	for {
+		tt := z.Next()
+		switch tt {
+		case html.ErrorToken:
+			flushForm()
+			return forms, scripts, comments
+		case html.StartTagToken, html.SelfClosingTagToken:
+			nameBytes, hasAttr := z.TagName()
+			tag := strings.ToLower(string(nameBytes))
+			var attrs map[string]string
+			if hasAttr {
+				attrs = readAttrs()
+			}
+			switch tag {
+			case "form":
+				flushForm()
+				method := strings.ToUpper(strings.TrimSpace(attrs["method"]))
+				if method == "" {
+					method = http.MethodGet
+				}
+				curForm = TargetForm{
+					Method: truncFingerprintText(method, 12),
+					Action: truncFingerprintText(attrs["action"], 200),
+				}
+				inForm = true
+				if tt == html.SelfClosingTagToken {
+					flushForm()
+				}
+			case "input", "textarea", "select":
+				if inForm && len(curForm.Inputs) < maxInputsPerForm {
+					iname := truncFingerprintText(attrs["name"], 80)
+					itype := strings.ToLower(strings.TrimSpace(attrs["type"]))
+					if (tag == "textarea" || tag == "select") && itype == "" {
+						itype = tag
+					}
+					if tag == "input" && itype == "" && iname != "" {
+						itype = "text"
+					}
+					if iname != "" || itype != "" {
+						curForm.Inputs = append(curForm.Inputs, TargetFormInput{
+							Name: iname,
+							Type: truncFingerprintText(itype, 40),
+						})
+					}
+				}
+			case "script":
+				if len(scripts) < maxScripts {
+					src := strings.TrimSpace(attrs["src"])
+					if src != "" && base != nil {
+						if ref, err := url.Parse(src); err == nil {
+							resolved := base.ResolveReference(ref)
+							if resolved != nil && (resolved.Scheme == "http" || resolved.Scheme == "https") && sameTargetScope(base, resolved) {
+								cleaned := truncFingerprintText(src, 200)
+								if cleaned != "" && !seenScripts[cleaned] {
+									seenScripts[cleaned] = true
+									scripts = append(scripts, cleaned)
+								}
+							}
+						}
+					}
+				}
+			}
+		case html.EndTagToken:
+			nameBytes, _ := z.TagName()
+			if strings.ToLower(string(nameBytes)) == "form" {
+				flushForm()
+			}
+		case html.CommentToken:
+			if len(comments) < maxComments {
+				c := strings.Join(strings.Fields(string(z.Text())), " ")
+				c = truncFingerprintText(c, maxCommentRunes)
+				if c != "" && !seenComments[c] {
+					seenComments[c] = true
+					comments = append(comments, c)
+				}
+			}
+		}
+	}
+}
+
+type probeOutcome struct {
+	status      int
+	contentType string
+	sizeBucket  int
+	bodyLen     int
+	body        string
+}
+
+func normalizeMediaType(ct string) string {
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = ct[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(ct))
+}
+
+func bodySizeBucket(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return (n + 255) / 256
+}
+
+func matchesProbeBaseline(r, base probeOutcome) bool {
+	if base.status == 0 || r.status != base.status {
+		return false
+	}
+	if r.contentType != base.contentType {
+		return false
+	}
+	if r.sizeBucket == base.sizeBucket {
+		return true
+	}
+	diff := r.bodyLen - base.bodyLen
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= 64 || diff*10 <= max(r.bodyLen, base.bodyLen)
+}
+
+func isExistingProbeStatus(st int) bool {
+	switch st {
+	case http.StatusOK, http.StatusUnauthorized, http.StatusForbidden, http.StatusFound:
+		return true
+	default:
+		return false
+	}
+}
+
+func random404ProbePath() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return "/__artex_404_check_" + hex.EncodeToString(b[:])
+}
+
+func parseRobotsPaths(body string, limit int) []string {
+	if limit <= 0 || strings.TrimSpace(body) == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, line := range strings.Split(body, "\n") {
+		if len(out) >= limit {
+			break
+		}
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		low := strings.ToLower(line)
+		var val string
+		switch {
+		case strings.HasPrefix(low, "disallow:"):
+			val = strings.TrimSpace(line[len("disallow:"):])
+		case strings.HasPrefix(low, "allow:"):
+			val = strings.TrimSpace(line[len("allow:"):])
+		default:
+			continue
+		}
+		val = truncFingerprintText(val, 120)
+		if val == "" || seen[val] {
+			continue
+		}
+		seen[val] = true
+		out = append(out, val)
+	}
+	return out
+}
+
 func probeFingerprintExtraPaths(reqCtx context.Context, client *http.Client, originBase string) (map[string]int, map[string]bool) {
-	paths := []string{"/login", "/signup", "/app", "/docs"}
-	statuses := make([]int, len(paths))
+	paths, exists, _ := probeFingerprintExtraPathsDetailed(reqCtx, client, originBase)
+	return paths, exists
+}
+
+func probeFingerprintExtraPathsDetailed(reqCtx context.Context, client *http.Client, originBase string) (map[string]int, map[string]bool, []string) {
+	paths := []string{"/robots.txt", "/openapi.json", "/swagger.json", "/graphql", "/login", "/api-docs", "/signup", "/app", "/docs"}
+	baselinePath := random404ProbePath()
+	outcomes := make([]probeOutcome, len(paths))
+	var baseline probeOutcome
+
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		probeCtx, probeCancel := context.WithTimeout(reqCtx, 1500*time.Millisecond)
+		defer probeCancel()
+		baseline = probeGetOutcome(probeCtx, client, originBase+baselinePath, false)
+	}()
+
 	for i, p := range paths {
 		wg.Add(1)
 		go func(idx int, path string) {
 			defer wg.Done()
 			probeCtx, probeCancel := context.WithTimeout(reqCtx, 1500*time.Millisecond)
 			defer probeCancel()
-			statuses[idx] = probeHeadThenGet(probeCtx, client, originBase+path)
+			outcomes[idx] = probeGetOutcome(probeCtx, client, originBase+path, path == "/robots.txt")
 		}(i, p)
 	}
 	wg.Wait()
 
 	probePaths := make(map[string]int, len(paths))
 	probeExists := make(map[string]bool, len(paths))
+	var robotsPaths []string
 	for i, p := range paths {
-		st := statuses[i]
-		probePaths[p] = st
-		probeExists[p] = st > 0 && st != http.StatusNotFound && st != http.StatusGone
-	}
-	return probePaths, probeExists
-}
-
-func probeHeadThenGet(ctx context.Context, client *http.Client, target string) int {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
-	if err != nil {
-		return 0
-	}
-	resp, err := client.Do(req)
-	if err == nil {
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusMethodNotAllowed {
-			return resp.StatusCode
+		res := outcomes[i]
+		probePaths[p] = res.status
+		exists := isExistingProbeStatus(res.status) && !matchesProbeBaseline(res, baseline)
+		probeExists[p] = exists
+		if p == "/robots.txt" && exists && res.status == http.StatusOK && res.contentType == "text/plain" {
+			robotsPaths = parseRobotsPaths(res.body, 10)
 		}
 	}
+	return probePaths, probeExists, robotsPaths
+}
+
+func probeGetOutcome(ctx context.Context, client *http.Client, target string, keepBody bool) probeOutcome {
 	reqGet, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return 0
+		return probeOutcome{}
 	}
 	respGet, err := client.Do(reqGet)
 	if err != nil {
-		return 0
+		return probeOutcome{}
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(respGet.Body, 4096))
+	bodyBytes, _ := io.ReadAll(io.LimitReader(respGet.Body, 64<<10))
 	respGet.Body.Close()
-	return respGet.StatusCode
+	ct := normalizeMediaType(respGet.Header.Get("Content-Type"))
+	out := probeOutcome{
+		status:      respGet.StatusCode,
+		contentType: ct,
+		sizeBucket:  bodySizeBucket(len(bodyBytes)),
+		bodyLen:     len(bodyBytes),
+	}
+	if keepBody && respGet.StatusCode == http.StatusOK && ct == "text/plain" {
+		out.body = string(bodyBytes)
+	}
+	return out
 }
 
-func (s *Server) fingerprintTaskAsync(t *Task, seedText string) {
-	if s == nil || t == nil || s.ctx.Err() != nil {
+type fpTaskRun struct {
+	done      chan struct{}
+	startedAt time.Time
+}
+
+var (
+	fpInflightMu sync.Mutex
+	fpInflight   = map[string]*fpTaskRun{}
+)
+
+func (s *Server) fpInflightKey(t *Task) string {
+	if s == nil || t == nil {
+		return ""
+	}
+	return fmt.Sprintf("%p:%s", s, t.ID)
+}
+
+func (s *Server) clearFingerprintTask(t *Task) {
+	key := s.fpInflightKey(t)
+	if key == "" {
 		return
+	}
+	fpInflightMu.Lock()
+	delete(fpInflight, key)
+	fpInflightMu.Unlock()
+}
+
+func (s *Server) fingerprintTaskAsync(t *Task, seedText string) <-chan struct{} {
+	closed := make(chan struct{})
+	close(closed)
+	if s == nil || t == nil || s.ctx == nil || s.ctx.Err() != nil {
+		return closed
 	}
 	urlStr := firstGoalURL(seedText)
 	if urlStr == "" {
 		urlStr = firstGoalURL(t.Goal + " " + t.Description)
 	}
 	if urlStr == "" {
-		return
+		return closed
 	}
+	key := s.fpInflightKey(t)
+	fpInflightMu.Lock()
+	if existing := fpInflight[key]; existing != nil {
+		fpInflightMu.Unlock()
+		return existing.done
+	}
+	if len(fpInflight) > 32 {
+		cutoff := time.Now().Add(-5 * time.Minute)
+		for k, v := range fpInflight {
+			if v.startedAt.Before(cutoff) {
+				delete(fpInflight, k)
+			}
+		}
+	}
+	entry := &fpTaskRun{done: make(chan struct{}), startedAt: time.Now()}
+	fpInflight[key] = entry
+	fpInflightMu.Unlock()
+
 	go func() {
+		defer close(entry.done)
 		if _, _, err := s.FingerprintTarget(s.ctx, t, urlStr); err != nil {
 			log.Printf("[fingerprint] task %s (%q): %v", t.ID, urlStr, err)
 		}
 	}()
+	return entry.done
+}
+
+func waitFingerprintDone(ctx context.Context, done <-chan struct{}, maxWait time.Duration) {
+	if done == nil || maxWait <= 0 {
+		return
+	}
+	select {
+	case <-done:
+		return
+	default:
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
