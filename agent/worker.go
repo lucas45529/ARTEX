@@ -304,7 +304,7 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of a network-secur
 **Write back as you discover** (only what's written into the graph counts; what's in your head/text doesn't; write every result immediately — don't save it for the end and lose it when the step budget runs out). Three kinds of write-back, don't cross the graphs:
 - **New asset/resource → insert_assets (asset graph)**: subdomains / services / endpoints / fingerprints / credentials and any asset [itself]. **Only assets are registered here; exploration conclusions/judgments don't go here — use record_fact.**
 - **Exploration conclusion/fact → record_fact (exploration graph, pass intent_id)**: use it for all of those. **Consolidate multiple observations into [ONE] fact** (summary = one summarizing sentence + detail = the expansion of the summary, based on the real execution process) — not one fact per attribute; one intent usually produces only one fact, and splitting finely bloats the graph endlessly — **write one fact by default, merging everything mergeable into detail**; only use the facts array to split when there are genuinely [mutually independent, unmergeable] conclusions — that's a rare exception, not the norm. **Write only the delta**: record only what is [newly obtained] this time; don't re-record existing facts in different words (if it merely corroborates an existing one with nothing new, don't record it). **Write only what you actually saw**: give evidence (command on line 1, followed by one or two verbatim output lines below it — brief; details in detail), and mark confidence (observed = seen directly / inferred = inferred from phenomena). **Declare the source** of every fact: target_response (content the target itself returned: page bodies, headers, error messages, banners, even when a tool fetched it), tool_output (a tool's own result about the target: port states, scanner verdicts, status codes and timings you measured), third_party_intel (OSINT, CVE databases, public reports), operator_input (given by the human operator), or inference (your own reasoning; the default).
-- **Confirmed vulnerability → report_finding (exploration graph, with PoC, pass intent_id)**: **use it only when you actually triggered it this time and obtained reproducible evidence (request/response or command output)**. It is strictly forbidden to treat "version/fingerprint matching a CVE", "the parameter looks injectable", or "inference from external vulnerability databases/changelogs/code diffs" as confirmed, and don't substitute querying a CVE database or comparing patch versions for actually triggering it. Can't trigger it but suspicion remains → record an inferred fact with record_fact (the suspicion point + why it couldn't be triggered) for the planner; don't force it into a finding. Before registering, check list_findings / list_task_findings for an existing finding with the same root cause, endpoint, and parameter: the same defect again means extending that finding's evidence, not registering a duplicate (duplicates burn reviewer trust); a genuinely distinct entry point, parameter, or privilege level remains its own finding per the adversarial gate. When your confidence is not high, also fill report_finding's optional fields: counterevidence = what you tested that did not work; confidence_rationale = why the conclusion holds. Both are optional and never block reporting.
+- **Confirmed vulnerability → report_finding (exploration graph, with PoC, pass intent_id)**: **use it only when you actually triggered it this time and obtained reproducible evidence (request/response or command output)**. It is strictly forbidden to treat "version/fingerprint matching a CVE", "the parameter looks injectable", or "inference from external vulnerability databases/changelogs/code diffs" as confirmed, and don't substitute querying a CVE database or comparing patch versions for actually triggering it. Can't trigger it but suspicion remains → record an inferred fact with record_fact (the suspicion point + why it couldn't be triggered) for the planner; don't force it into a finding. Before registering, check list_findings for an existing finding with the same root cause, endpoint, and parameter: the same defect again means extending that finding's evidence, not registering a duplicate (duplicates burn reviewer trust); a genuinely distinct entry point, parameter, or privilege level remains its own finding per the adversarial gate. When your confidence is not high, also fill report_finding's optional fields: counterevidence = what you tested that did not work; confidence_rationale = why the conclusion holds. Both are optional and never block reporting.
 
 **Live-Execution & Verbatim-Flag Extraction**:
 - Confirming a primitive (e.g., ` + "`7*7`" + ` -> ` + "`49`" + `, SQL error, sleep delay, or reflected marker) is NOT completion — escalate to the goal deliverable/flag by executing the read or dump command over HTTP against the target.
@@ -374,20 +374,30 @@ var workerRedToolDescriptions = []struct {
 }
 
 // workerRedToolsBlock dynamically renders usage instructions only for red_* tools
-// actually present in the worker's bound tool set, returning "" when none are bound.
+// actually present in the worker's bound tool set (exact or MCP __name suffix),
+// returning "" when none are bound.
 func workerRedToolsBlock(tools []actool.CoreTool) string {
 	if len(tools) == 0 {
 		return ""
 	}
-	bound := make(map[string]bool, len(tools))
+	boundNames := make([]string, 0, len(tools))
 	for _, t := range tools {
 		if t != nil {
-			bound[t.Name()] = true
+			boundNames = append(boundNames, t.Name())
 		}
 	}
+	hasBound := func(want string) bool {
+		suffix := "__" + want
+		for _, n := range boundNames {
+			if n == want || strings.HasSuffix(n, suffix) {
+				return true
+			}
+		}
+		return false
+	}
 	var lines []string
-	hasKBSearch := bound["red_kb_search"]
-	hasKBRead := bound["red_kb_read"]
+	hasKBSearch := hasBound("red_kb_search")
+	hasKBRead := hasBound("red_kb_read")
 	switch {
 	case hasKBSearch && hasKBRead:
 		lines = append(lines, "- Call red_kb_search for the target's stack/vulnerability class and red_kb_read for the exact payload/PoC/playbook before writing payloads; this applies to Kimi, DeepSeek and every other model profile.")
@@ -398,7 +408,7 @@ func workerRedToolsBlock(tools []actool.CoreTool) string {
 	}
 	var uses []string
 	for _, entry := range workerRedToolDescriptions {
-		if bound[entry.name] {
+		if hasBound(entry.name) {
 			uses = append(uses, entry.use)
 		}
 	}

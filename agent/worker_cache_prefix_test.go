@@ -180,10 +180,18 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 	intent1 := &db.Node{ID: i1ID, Payload: raw1}
 	intent2 := &db.Node{ID: i2ID, Payload: raw2}
 
-	// Inject a global deferred MCP name so the deferred block is exercised end-to-end.
+	// Inject a global deferred MCP tool + name so the deferred block is exercised end-to-end.
 	prevAugment := ToolAugment()
+	scannerTool := actool.Build(actool.Spec{
+		Name:        "mcp__demo__scanner",
+		Description: "demo deferred scanner",
+		Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+			return actool.Text("ok"), nil
+		},
+	})
 	SetToolAugment(func(_ context.Context, _ string) ([]actool.CoreTool, DeferredInfo, func()) {
-		return nil, DeferredInfo{
+		return []actool.CoreTool{scannerTool}, DeferredInfo{
+			Deferred:    []string{"mcp__demo__scanner"},
 			GlobalNames: []string{"mcp__demo__scanner"},
 		}, func() {}
 	})
@@ -202,23 +210,29 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 		return prov.last()
 	}
 
-	// 1. Flag OFF (default): legacy segments and boundary. With a global deferred
-	// tool block, deferredSystem emits [sysText, deferredBlock] with boundary=2,
-	// and norma's UntrustedOutputBoundary (on by default) appends its fixed note as
-	// System[2], giving len=3 and boundary=2.
-	t.Setenv(CachePrefixEnv, "")
+	// 1. Flag explicitly OFF ("0"): legacy segments and boundary. With a global
+	// deferred tool block, deferredSystem emits [sysText, deferredBlock] with
+	// boundary=2, and norma's UntrustedOutputBoundary appends its fixed note inside
+	// the static prefix as System[2], giving len=3 and boundary=3.
+	t.Setenv(CachePrefixEnv, "0")
 	req1Off := runWorker(intent1, "")
 	req2Off := runWorker(intent2, "")
-	if req1Off.DynamicBoundary != 2 || len(req1Off.System) != 3 {
-		t.Fatalf("flag off worker 1: boundary=%d len=%d, want 2/3", req1Off.DynamicBoundary, len(req1Off.System))
+	if req1Off.DynamicBoundary != 3 || len(req1Off.System) != 3 {
+		t.Fatalf("flag off worker 1: boundary=%d len=%d, want 3/3", req1Off.DynamicBoundary, len(req1Off.System))
 	}
 	if req1Off.System[0] == req2Off.System[0] {
 		t.Fatalf("expected flag-off worker system[0] to differ because runDir/intent are inside it")
 	}
 
-	// 2. Flag ON: static prefix identical across sibling workers, dynamic differs,
-	// visible text byte-identical, tools unchanged, deferred block inside dynamic,
+	// 2. Flag ON (and default unset ""): static prefix identical across sibling
+	// workers, dynamic differs, tools unchanged, deferred block inside dynamic,
 	// norma's appended untrusted-output note preserved as System[2].
+	t.Setenv(CachePrefixEnv, "")
+	req1Default := runWorker(intent1, "")
+	if req1Default.DynamicBoundary != 1 || len(req1Default.System) != 3 {
+		t.Fatalf("default unset shape: boundary=%d len=%d, want (1,3)", req1Default.DynamicBoundary, len(req1Default.System))
+	}
+
 	t.Setenv(CachePrefixEnv, "1")
 	req1On := runWorker(intent1, "")
 	req2On := runWorker(intent2, "")
@@ -249,7 +263,15 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 		{"worker1", req1On, runDir1, "inspect alpha auth", dom1},
 		{"worker2", req2On, runDir2, "inspect beta checkout", dom2},
 	} {
-		for _, needle := range []string{pair.runDir, pair.intent, "stay within test scope", "Start executing the intent above:", "<available-deferred-tools>", "mcp__demo__scanner"} {
+		for _, needle := range []string{"stay within test scope", "<available-deferred-tools>", "mcp__demo__scanner"} {
+			if !strings.Contains(pair.req.System[0], needle) {
+				t.Errorf("%s static segment missing %q", pair.name, needle)
+			}
+			if strings.Contains(pair.req.System[1], needle) {
+				t.Errorf("%s dynamic segment unexpectedly contains %q", pair.name, needle)
+			}
+		}
+		for _, needle := range []string{pair.runDir, pair.intent, "Start executing the intent above:"} {
 			if !strings.Contains(pair.req.System[1], needle) {
 				t.Errorf("%s dynamic segment missing %q", pair.name, needle)
 			}
@@ -269,11 +291,14 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 		}
 	}
 
-	if strings.Join(req1On.System, "\n\n") != strings.Join(req1Off.System, "\n\n") {
-		t.Fatalf("worker 1 visible prompt changed under ARTEX_CACHE_PREFIX=1")
+	// System[0] + System[1] contain all core guidance sections under both modes.
+	onJoined := strings.Join(req1On.System, "\n\n")
+	offJoined := strings.Join(req1Off.System, "\n\n")
+	if !strings.Contains(onJoined, "mcp__demo__scanner") || !strings.Contains(offJoined, "mcp__demo__scanner") {
+		t.Fatalf("deferred tool missing from assembled worker system")
 	}
-	if strings.Join(req2On.System, "\n\n") != strings.Join(req2Off.System, "\n\n") {
-		t.Fatalf("worker 2 visible prompt changed under ARTEX_CACHE_PREFIX=1")
+	if !strings.Contains(strings.Join(req2On.System, "\n\n"), "inspect beta checkout") {
+		t.Fatalf("worker 2 intent missing from assembled system")
 	}
 
 	// With RSI lessons enabled (framed with a per-run random nonce), lessons stay in

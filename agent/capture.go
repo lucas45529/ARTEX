@@ -114,6 +114,16 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 		for ev, err := range s.Prompt(phaseCtx, phaseInput) {
 			if err != nil {
 				flush()
+				if inWrapUp && (wrapHardFail || errors.Is(context.Cause(phaseCtx), ErrSweepLoopDetected) || errors.Is(err, context.DeadlineExceeded)) {
+					rec(activityWithUsage(db.Activity{
+						Kind:    "result",
+						IsError: true,
+						Summary: firstLine(ErrSweepLoopDetected.Error(), 400),
+						Detail:  ErrSweepLoopDetected.Error(),
+					}, lastUsage))
+					rerr = ErrSweepLoopDetected
+					return false, true
+				}
 				if ctx.Err() != nil { // engine/user cancellation, not a provider failure
 					sum, detail := terminalText(ctx, &harness.Terminal{Reason: reason, Err: ctx.Err()}, lastTool)
 					rec(activityWithUsage(db.Activity{Kind: "result", IsError: false, Summary: firstLine(sum, 400), Detail: detail}, lastUsage))
@@ -125,16 +135,6 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 				}
 				if pollTriggered {
 					rerr = ErrPollLoopDetected
-					return false, true
-				}
-				if inWrapUp && (wrapHardFail || errors.Is(context.Cause(phaseCtx), ErrSweepLoopDetected) || errors.Is(err, context.DeadlineExceeded)) {
-					rec(activityWithUsage(db.Activity{
-						Kind:    "result",
-						IsError: true,
-						Summary: firstLine(ErrSweepLoopDetected.Error(), 400),
-						Detail:  ErrSweepLoopDetected.Error(),
-					}, lastUsage))
-					rerr = ErrSweepLoopDetected
 					return false, true
 				}
 				rec(activityWithUsage(db.Activity{Kind: "result", IsError: true, Summary: "execution error: " + err.Error(), Detail: err.Error()}, lastUsage))
@@ -198,7 +198,6 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 						}
 						if inWrapUp && !wrapHardFail {
 							wrapHardFail = true
-							cancelPoll(ErrSweepLoopDetected)
 							cancelPhase(ErrSweepLoopDetected)
 							continue
 						}
@@ -206,7 +205,6 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 				}
 				if inWrapUp && !wrapHardFail && (wrapProbingCalls > sweepWrapUpMaxProbingCalls || wrapToolUses >= sweepWrapUpMaxToolUses) {
 					wrapHardFail = true
-					cancelPoll(ErrSweepLoopDetected)
 					cancelPhase(ErrSweepLoopDetected)
 					continue
 				}

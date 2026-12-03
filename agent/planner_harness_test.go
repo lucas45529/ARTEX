@@ -497,7 +497,7 @@ func TestPlannerRenderTriggersStateAndWriteCounts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f2, err := ts.AddNode(db.KindFinding, map[string]any{"summary": "finding 1"}, 0, "open", "w1", nil)
+		f2, err := ts.AddNode(db.KindFinding, map[string]any{"summary": "finding 1"}, 0, "confirmed", "w1", nil)
 		if err != nil {
 			t.Fatal(err)
 		}

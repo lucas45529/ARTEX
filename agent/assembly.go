@@ -88,10 +88,43 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// Tool RAG (off by default): lexical projection of the bound list; only removes.
 	out = applyToolRAG(ctx, agentKey, out, def.Deferred, bm25Score)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	def = pruneDeferredInfoToTools(def, out)
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}
 	return out, def, cleanup
+}
+
+// pruneDeferredInfoToTools ensures def.Deferred and def.GlobalNames never
+// advertise tools that ToolResolve, ToolRAG, or findingWorkflowTools removed,
+// while preserving session-injected tools added by agentcore.NewSession (e.g. TodoWrite).
+func pruneDeferredInfoToTools(def DeferredInfo, tools []actool.CoreTool) DeferredInfo {
+	if len(def.Deferred) == 0 && len(def.GlobalNames) == 0 {
+		return def
+	}
+	present := map[string]bool{
+		"TodoWrite": true,
+	}
+	for _, t := range tools {
+		if t != nil {
+			present[t.Name()] = true
+		}
+	}
+	filter := func(in []string) []string {
+		if len(in) == 0 {
+			return in
+		}
+		out := make([]string, 0, len(in))
+		for _, n := range in {
+			if present[n] {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	def.Deferred = filter(def.Deferred)
+	def.GlobalNames = filter(def.GlobalNames)
+	return def
 }
 
 // guardPanic turns a panicking tool handler into an ordinary tool error. The

@@ -464,3 +464,32 @@ func TestProviderSummarizerBetweenToolsFallback(t *testing.T) {
 		t.Fatalf("expected %d attempts (initial + between_tools switch + streaming retry), got %d", maxStreamingRetries+1, pFail.calls)
 	}
 }
+
+func TestPrePromptOverheadWithLargeTrailingResultAndMCPSuffix(t *testing.T) {
+	if !isCompactableTool("mcp__red__red_kb_read") {
+		t.Fatal("expected isCompactableTool to match mcp__*__red_* suffix")
+	}
+	summarized := false
+	c := New(Config{ContextWindow: 200000, MaxOutputTokens: 8000, KeepRecent: 2}, func(_ context.Context, _ []llm.Message) (string, error) {
+		summarized = true
+		return "DIGEST", nil
+	})
+	var msgs []llm.Message
+	// Simulate 6 MCP tool calls followed by 5 recent Read calls, where the latest tool_result
+	// was appended after the assistant turn (so lastInputTokens omits that trailing result).
+	msgs = append(msgs, toolPair("mcp__red__red_kb_read", "mcp0", strings.Repeat("a", 6000))...)
+	for i := 0; i < microKeepRecent; i++ {
+		msgs = append(msgs, toolPair("Read", "r"+strconv.Itoa(i), strings.Repeat("b", 92000))...)
+	}
+	// Strip the final trailing tool_result user message so lastInputTokens reflects assistant-turn tokens + 45000 overhead.
+	prevTurnMsgs := msgs[:len(msgs)-1]
+	lastInputTokens := c.count(prevTurnMsgs, 0) + 45000
+	gotOverhead := c.promptOverhead(msgs, lastInputTokens, lastInputTokens)
+	if gotOverhead < 40000 {
+		t.Fatalf("promptOverhead = %d, want >= 40000 (must not subtract trailing tool_result)", gotOverhead)
+	}
+	out := c.Pre(context.Background(), msgs, lastInputTokens)
+	if !summarized || llm.LastBoundaryIndex(out) < 0 {
+		t.Fatal("expected AutoCompact to trigger when preserved overhead + remaining msgs >= autoThreshold")
+	}
+}

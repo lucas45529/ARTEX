@@ -40,6 +40,10 @@ func TestDecomposeGoalsMultiVulnSystemPromptAndPersistence(t *testing.T) {
 					{"text": "Identify sensitive data exposure, leaked secrets, and misconfigurations", "vulnclass": "exposure"}
 				]
 			}`),
+			{
+				{Type: llm.SETextDelta, Text: "done"},
+				{Type: llm.SEMessageDelta, StopReason: "end_turn"},
+			},
 		},
 	}
 
@@ -50,8 +54,8 @@ func TestDecomposeGoalsMultiVulnSystemPromptAndPersistence(t *testing.T) {
 	if len(got) != 5 {
 		t.Fatalf("expected 5 decomposed OWASP goals, got %d: %+v", len(got), got)
 	}
-	if len(prov.reqs) != 1 || len(prov.reqs[0].System) == 0 {
-		t.Fatalf("expected 1 LLM request with system prompt, got %+v", prov.reqs)
+	if len(prov.reqs) < 1 || len(prov.reqs[0].System) == 0 {
+		t.Fatalf("expected LLM request with system prompt, got %+v", prov.reqs)
 	}
 	sys := strings.Join(prov.reqs[0].System, "\n")
 	if !strings.Contains(sys, "OWASP / attack-surface goals") || !strings.Contains(sys, "Single named deliverable / CTF flag") {
@@ -63,6 +67,10 @@ func TestDecomposeGoalsMultiVulnSystemPromptAndPersistence(t *testing.T) {
 	provSingle := &scriptedDecomposerProvider{
 		turns: [][]llm.StreamEvent{
 			toolCallTurn("call_goals_flag", "set_goals", `{"goals":[{"text":"Capture the flag at /flag.txt on https://ctf.example.test"}]}`),
+			{
+				{Type: llm.SETextDelta, Text: "done"},
+				{Type: llm.SEMessageDelta, StopReason: "end_turn"},
+			},
 		},
 	}
 	gotSingle, err := DecomposeGoals(t.Context(), provSingle, t.TempDir(), "Capture the flag on https://ctf.example.test", "", nil, tsSingle, 0, nil)

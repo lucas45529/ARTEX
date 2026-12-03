@@ -554,3 +554,27 @@ func TestQueryWithUntrustedNotePreservesFullStaticBoundary(t *testing.T) {
 		t.Fatalf("uncached: len(System)=%d DynamicBoundary=%d, want 2, 0", len(reqOff.System), reqOff.DynamicBoundary)
 	}
 }
+
+func TestPruneDeferredInfoToTools(t *testing.T) {
+	mk := func(name string) actool.CoreTool {
+		return actool.Build(actool.Spec{
+			Name:        name,
+			Description: "test tool",
+			Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+				return actool.Text("ok"), nil
+			},
+		})
+	}
+	tools := []actool.CoreTool{mk("LS"), mk("WebFetch")}
+	def := DeferredInfo{
+		Deferred:    []string{"LS", "TodoWrite", "WebFetch", "red_race"},
+		GlobalNames: []string{"LS", "TodoWrite", "red_race"},
+	}
+	got := pruneDeferredInfoToTools(def, tools)
+	if !slices.Equal(got.Deferred, []string{"LS", "TodoWrite", "WebFetch"}) {
+		t.Fatalf("Deferred = %v, want [LS TodoWrite WebFetch] (red_race pruned)", got.Deferred)
+	}
+	if !slices.Equal(got.GlobalNames, []string{"LS", "TodoWrite"}) {
+		t.Fatalf("GlobalNames = %v, want [LS TodoWrite] (red_race pruned)", got.GlobalNames)
+	}
+}

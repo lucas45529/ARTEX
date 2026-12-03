@@ -2183,6 +2183,24 @@ func extractFlagTokens(texts ...string) []string {
 	return out
 }
 
+func flagEvidenceVariants(tok string) []string {
+	candidates := []string{
+		tok,
+		url.QueryEscape(tok),
+		strings.ReplaceAll(strings.ReplaceAll(tok, "{", `\u007b`), "}", `\u007d`),
+		strings.ReplaceAll(strings.ReplaceAll(tok, "{", "&#123;"), "}", "&#125;"),
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if c != "" && !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func findingIsStaticAnalysisUnexecuted(n *db.Node) bool {
 	if n == nil || len(n.Payload) == 0 {
 		return false
@@ -2280,6 +2298,27 @@ func assetMatchesCandidateHosts(a *db.Asset, hosts []string, urls []string) (exa
 	}
 	domain := normalizeTrafficHostname(a.Domain)
 	ip := normalizeTrafficHostname(a.IP)
+	specificEndpointAsset := false
+	if strings.TrimSpace(a.URL) != "" {
+		if u, err := url.Parse(strings.TrimSpace(a.URL)); err == nil {
+			p := strings.TrimRight(u.Path, "/")
+			if p != "" && p != "/" {
+				specificEndpointAsset = true
+			}
+		}
+	}
+	hasURLQueryOrPath := false
+	for _, cu := range urls {
+		if pu, err := url.Parse(cu); err == nil {
+			if p := strings.TrimRight(pu.Path, "/"); p != "" && p != "/" {
+				hasURLQueryOrPath = true
+				break
+			}
+		}
+	}
+	if specificEndpointAsset && hasURLQueryOrPath {
+		return false, false
+	}
 	for _, h := range hosts {
 		if h == "" {
 			continue
@@ -2380,6 +2419,7 @@ func (t *ToolSet) autoInheritFindingAssetIDs(intentID int64, name, summary, evid
 				return matched
 			}
 		}
+		return nil
 	}
 	var globalCandidates []*db.Asset
 	seenAsset := map[int64]bool{}
@@ -2542,9 +2582,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		t.writes.Findings++
 		// Keep the first line's node-ID contract for existing reporter triggers.
-		for i := range recorded.Traffic.Bindings {
-			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
-			recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
+		if recorded.Traffic != nil {
+			for i := range recorded.Traffic.Bindings {
+				recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
+				recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
+			}
 		}
 		result := struct {
 			*db.RecordedFinding
@@ -2554,7 +2596,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			EvidenceWarning  string `json:"evidence_warning,omitempty"`
 			ProofBasis       string `json:"proof_basis,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
-		if len(recorded.Traffic.Bindings) == 0 {
+		if recorded.Traffic == nil || len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "Finding saved without bound traffic (recorded and visible, but cannot close a goal via prove_goal until verified traffic matching its asset is bound). Bind verified HTTP traffic via bind_finding_traffic or the findings page; for non-HTTP goals, prove the goal with a fact backed by a recorded operator message. Do not create the finding again."
 			if !findingTrafficBindingEnabled() {
@@ -2565,7 +2607,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if flagTokens := extractFlagTokens(a.Summary, a.Evidence); len(flagTokens) > 0 && intentID > 0 {
 			allCorroborated := true
 			for _, tok := range flagTokens {
-				_, _, ok, qerr := t.ts.ToolResultActivityContainingEvidence(intentID, []string{tok})
+				_, _, ok, qerr := t.ts.ToolResultActivityContainingEvidence(intentID, flagEvidenceVariants(tok))
 				if qerr != nil || !ok {
 					allCorroborated = false
 					break

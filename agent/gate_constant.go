@@ -265,6 +265,7 @@ var (
 	bashForLoopRe        = regexp.MustCompile(`(?is)\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+)\s*(?:;|\n)\s*do\b`)
 	shellVarRefRe        = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
 	sweepHintSummaryRe   = regexp.MustCompile(`(?i)\b(sweep|brute(?:-?force)?|fuzz|wordlist|spray|guess|try\s+(?:multiple|more|other|different|another|various|candidate)|candidate\s+(?:values?|names?|peers?|tokens?)|enumerate\s+(?:values|tokens?|headers?|peers?|ids?|names?)|(?:test|probe|check|try|send|submit|vary|iterate|cycle)\s+(?:all\s+|multiple\s+|many\s+|\d+\s+)(?:peer|header|token|value|name|id|cert|candidate)s?|\bpeer\s+names?)\b`)
+	quantifiedSweepRe    = regexp.MustCompile(`(?i)\b(?:(?:test|probe|check|try|send|submit|vary|iterate|cycle)\s+\d+\s+(?:peer|header|token|value|name|id|cert|candidate)s?|\d+\s+peer\s+names?)\b`)
 	readOnlyGateVerbRe   = regexp.MustCompile(`(?i)(?:^\s*GET\s+|\b(?:read|inspect|view|review|fetch|download|list|examine)\b)`)
 	nonReadOnlyGateRe    = regexp.MustCompile(`(?i)\b(probe|sweep|fuzz|brute|test\s+\d+|peer\s+names?|send|submit|bypass|replay|tamper|exploit|header|token|enrolment|certificate\s+upload)\b`)
 	transientErrTextRe   = regexp.MustCompile(`(?i)(context deadline exceeded|operation timed out|i/o timeout|connection refused|connection reset|no such host|network is unreachable|terminated on timeout|curl:\s*\(\d+\)|too many requests|rate\s*limit)`)
@@ -1552,16 +1553,13 @@ func (t *ToolSet) checkGateConstantIntent(it intentItem) (shadowWarn string, err
 		return "", nil
 	}
 	nodes, listErr := t.ts.ListByKind(db.KindFact, 500)
-	if listErr != nil || len(nodes) == 0 {
+	if listErr != nil {
 		return "", nil
 	}
 	return checkGateConstantIntentWithNodes(it, strict, nodes)
 }
 
 func checkGateConstantIntentWithNodes(it intentItem, strict bool, nodes []*db.Node) (shadowWarn string, err error) {
-	if len(nodes) == 0 {
-		return "", nil
-	}
 	isSweep := sweepHintSummaryRe.MatchString(it.Summary)
 	hasBypass := strings.TrimSpace(it.ReopenReason) != "" && strings.TrimSpace(it.NewEvidence) != ""
 	readOnly := isExplicitlyReadOnlyGateIntent(it.Summary)
@@ -1589,7 +1587,7 @@ func checkGateConstantIntentWithNodes(it intentItem, strict bool, nodes []*db.No
 		slog.Warn("[gate-constant] shadow flag on add_intent", "fact_id", n.ID, "host", gp.Host, "path", gp.Path, "summary", it.Summary)
 		return msg, nil
 	}
-	if strict && isSweep && activeHostGate && pid(it.HypothesisID) <= 0 && strings.TrimSpace(it.ReopenReason) == "" {
+	if strict && isSweep && (activeHostGate || quantifiedSweepRe.MatchString(it.Summary)) && pid(it.HypothesisID) <= 0 && strings.TrimSpace(it.ReopenReason) == "" {
 		return "", fmt.Errorf("sweep/value-guess intent rejected in strict/CTF mode: specify hypothesis_id or reopen_reason")
 	}
 	return "", nil

@@ -208,9 +208,8 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 	// results accumulate (or tok reaches autoThreshold).
 	alreadyCleared, uncleared := c.microClearableCounts(msgs)
 	if uncleared > 0 && (tok >= c.autoThreshold() || alreadyCleared == 0 || uncleared >= microBatchMin) {
-		origMsgTokens := c.count(msgs, 0)
+		overhead := c.promptOverhead(msgs, tok, lastInputTokens)
 		if out, changed := c.microCompact(msgs); changed {
-			overhead := max(0, tok-origMsgTokens)
 			msgs = out
 			tok = c.count(msgs, 0) + overhead
 		}
@@ -273,13 +272,39 @@ func lastNNonMarkerStart(msgs []llm.Message, keep int) int {
 
 // --- MicroCompact: keep the most recent N compactable results, clear the rest ---
 
+func isCompactableTool(name string) bool {
+	if compactableTools[name] {
+		return true
+	}
+	if i := strings.LastIndex(name, "__"); i >= 0 && i+2 < len(name) {
+		return compactableTools[name[i+2:]]
+	}
+	return false
+}
+
+// promptOverhead estimates non-message tokens (system prompt + tool schemas +
+// provider/est delta). Because lastInputTokens reflects input+output up through
+// the latest assistant message (before trailing new tool_result messages are
+// appended), compare lastInputTokens against msgs[:lastAsst+1] rather than the
+// full msgs slice including the brand-new tool_result burst.
+func (c *Compactor) promptOverhead(msgs []llm.Message, tok, lastInputTokens int) int {
+	if lastInputTokens > 0 {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == llm.RoleAssistant {
+				return max(0, lastInputTokens-c.count(msgs[:i+1], 0))
+			}
+		}
+	}
+	return max(0, tok-c.count(msgs, 0))
+}
+
 // microClearableCounts returns how many stale compactable tool results in the
 // current post-boundary window are already cleared versus still uncleared.
 func (c *Compactor) microClearableCounts(msgs []llm.Message) (alreadyCleared, uncleared int) {
 	var ids []string
 	for _, m := range msgs {
 		for _, b := range m.Content {
-			if b.Type == llm.BlockToolUse && compactableTools[b.Name] {
+			if b.Type == llm.BlockToolUse && isCompactableTool(b.Name) {
 				ids = append(ids, b.ID)
 			}
 		}
@@ -314,7 +339,7 @@ func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
 	var ids []string
 	for _, m := range msgs {
 		for _, b := range m.Content {
-			if b.Type == llm.BlockToolUse && compactableTools[b.Name] {
+			if b.Type == llm.BlockToolUse && isCompactableTool(b.Name) {
 				ids = append(ids, b.ID)
 			}
 		}

@@ -203,6 +203,29 @@ func runRaceReplayHTTP2(ctx context.Context, u *url.URL, method, key, value, bod
 	outcomes := make([]raceOutcome, 0, burst*iterations)
 	var nextStreamID uint32 = 1
 	for iteration := 0; iteration < iterations; iteration++ {
+		if iteration > 0 && conn == nil {
+			conn, err = raceDial(ctx, u, insecure, tc)
+			if err != nil {
+				return nil, fmt.Errorf("dial: %w", err)
+			}
+			defer conn.Close()
+			stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+			defer stopCancel()
+			if _, err := io.WriteString(conn, preface); err != nil {
+				return nil, fmt.Errorf("preface: %w", err)
+			}
+			writer = bufio.NewWriter(conn)
+			framer = http2.NewFramer(writer, conn)
+			framer.ReadMetaHeaders = hpack.NewDecoder(4096, func(hpack.HeaderField) {})
+			if err := framer.WriteSettings(); err != nil {
+				return nil, fmt.Errorf("settings: %w", err)
+			}
+			if err := writer.Flush(); err != nil {
+				return nil, fmt.Errorf("settings flush: %w", err)
+			}
+			nextStreamID = 1
+		}
+		goAwaySeen := false
 		streamIDs := make([]uint32, burst)
 		for i := 0; i < burst; i++ {
 			streamIDs[i] = nextStreamID
@@ -317,6 +340,7 @@ func runRaceReplayHTTP2(ctx context.Context, u *url.URL, method, key, value, bod
 					_ = writer.Flush()
 				}
 			case *http2.GoAwayFrame:
+				goAwaySeen = true
 				for _, sid := range streamIDs {
 					st := states[sid]
 					if !st.done && (sid > f.LastStreamID || f.ErrCode != http2.ErrCodeNo) {
@@ -380,6 +404,10 @@ func runRaceReplayHTTP2(ctx context.Context, u *url.URL, method, key, value, bod
 
 		for _, sid := range streamIDs {
 			outcomes = append(outcomes, *outcomesByStream[sid])
+		}
+		if goAwaySeen && iteration+1 < iterations {
+			_ = conn.Close()
+			conn = nil
 		}
 	}
 	return outcomes, nil
@@ -489,20 +517,44 @@ func runRaceReplayHTTP1(ctx context.Context, u *url.URL, rawURL, method, key, va
 	return outcomes, nil
 }
 
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
 func raceProxy(u *url.URL, tc *actool.ToolContext) string {
-	proxy := ""
+	var httpsProxy, httpProxy string
 	if tc != nil {
 		for _, item := range tc.Env {
 			key, value, ok := strings.Cut(item, "=")
-			if ok && (key == "HTTPS_PROXY" || key == "HTTP_PROXY") {
-				proxy = value
+			if !ok || strings.TrimSpace(value) == "" {
+				continue
+			}
+			switch strings.ToUpper(key) {
+			case "HTTPS_PROXY":
+				httpsProxy = value
+			case "HTTP_PROXY":
+				httpProxy = value
 			}
 		}
 	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() || u.Hostname() == "localhost" {
+	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() || strings.EqualFold(u.Hostname(), "localhost") {
 		return ""
 	}
-	return proxy
+	if strings.EqualFold(u.Scheme, "http") {
+		if httpProxy != "" {
+			return httpProxy
+		}
+		return httpsProxy
+	}
+	if httpsProxy != "" {
+		return httpsProxy
+	}
+	return httpProxy
 }
 
 func raceDial(ctx context.Context, u *url.URL, insecure bool, tc *actool.ToolContext) (net.Conn, error) {
@@ -520,16 +572,38 @@ func raceDial(ctx context.Context, u *url.URL, insecure bool, tc *actool.ToolCon
 		}
 		conn, err = (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", pu.Host)
 		if err == nil {
-			_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", hostPort, hostPort)
+			stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			if _, werr := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", hostPort, hostPort); werr != nil {
+				stopCancel()
+				_ = conn.Close()
+				return nil, werr
+			}
 			reader := bufio.NewReader(conn)
 			status, readErr := reader.ReadString('\n')
 			if readErr != nil || !strings.Contains(status, " 200 ") {
-				conn.Close()
+				stopCancel()
+				_ = conn.Close()
 				if readErr != nil {
-					err = readErr
-				} else {
-					err = errors.New("proxy CONNECT refused")
+					return nil, readErr
 				}
+				return nil, errors.New("proxy CONNECT refused")
+			}
+			for {
+				line, hErr := reader.ReadString('\n')
+				if hErr != nil {
+					stopCancel()
+					_ = conn.Close()
+					return nil, hErr
+				}
+				if line == "\r\n" || line == "\n" {
+					break
+				}
+			}
+			_ = conn.SetDeadline(time.Time{})
+			stopCancel()
+			if reader.Buffered() > 0 {
+				conn = &bufferedConn{Conn: conn, r: reader}
 			}
 		}
 	} else {
@@ -540,8 +614,12 @@ func raceDial(ctx context.Context, u *url.URL, insecure bool, tc *actool.ToolCon
 	}
 	tlsConn := tls.Client(conn, &tls.Config{ServerName: u.Hostname(), NextProtos: []string{"h2"}, InsecureSkipVerify: insecure}) //nolint:gosec // explicit opt-in for a staging host.
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, err
+	}
+	if proto := tlsConn.ConnectionState().NegotiatedProtocol; proto != "h2" {
+		_ = tlsConn.Close()
+		return nil, fmt.Errorf("server negotiated %q instead of h2", proto)
 	}
 	return tlsConn, nil
 }

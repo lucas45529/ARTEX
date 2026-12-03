@@ -161,10 +161,18 @@ func TestWorkerExecuteCachePrefixSplitEndToEnd(t *testing.T) {
 	egress.SetProfile(egress.Profiles["quiet"])
 
 	prevAug := ToolAugment()
+	scannerTool := actool.Build(actool.Spec{
+		Name:        "mcp__demo__scanner",
+		Description: "demo deferred scanner",
+		Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+			return actool.Text("ok"), nil
+		},
+	})
 	SetToolAugment(func(_ context.Context, _ string) ([]actool.CoreTool, DeferredInfo, func()) {
-		return nil, DeferredInfo{
+		return []actool.CoreTool{scannerTool}, DeferredInfo{
 			FindingGuidance: "\n\n**Traffic evidence handoff (optional)**: test guidance.",
 			SkillIndex:      SkillIndexBlock([]string{"api-recon"}),
+			Deferred:        []string{"mcp__demo__scanner"},
 			GlobalNames:     []string{"mcp__demo__scanner"},
 		}, func() {}
 	})

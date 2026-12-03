@@ -309,8 +309,12 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		}
 		probeDesc = "probes=" + strings.Join(parts, " ")
 	}
+	summaryTitle := fp.Title
+	if len(summaryTitle) > 120 {
+		summaryTitle = summaryTitle[:120] + "…"
+	}
 	summary := fmt.Sprintf("Target fingerprint %s: HTTP %d (%s), title=%q, server=%q, %s",
-		sanitizedURL, fp.Status, fp.ContentType, fp.Title, fp.Server, probeDesc)
+		sanitizedURL, fp.Status, fp.ContentType, summaryTitle, fp.Server, probeDesc)
 	if len(warnings) > 0 {
 		summary += "; WARNING: " + strings.Join(warnings, " | ")
 	}
