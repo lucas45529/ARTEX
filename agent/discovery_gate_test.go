@@ -222,3 +222,28 @@ func TestDiscoveryCoverageScanBeyond500Facts(t *testing.T) {
 		t.Fatal("expected api.lab.local coverage NOT to satisfy other.lab.local claim")
 	}
 }
+
+func TestIsValidBareDiscoveryHostAllowsLocalhostCaseInsensitively(t *testing.T) {
+	cases := []struct {
+		tok  string
+		want bool
+	}{
+		{"localhost", true},
+		{"LOCALHOST", true},
+		{"LocalHost", true},
+		{"localhost.", true},
+		{"127.0.0.1", true},
+		{"api.example.com", true},
+		{"API.EXAMPLE.COM", true},
+		{"app.py", false},
+		{"v1.2", false},
+		{"notahost", false},
+		{"localhost.txt", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isValidBareDiscoveryHost(tc.tok); got != tc.want {
+			t.Fatalf("isValidBareDiscoveryHost(%q) = %v, want %v", tc.tok, got, tc.want)
+		}
+	}
+}
