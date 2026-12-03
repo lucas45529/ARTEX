@@ -457,6 +457,77 @@ class BenchV2R2AndR5Tests(unittest.TestCase):
         tv = run_bench.verify_finding_traffic_refs(findings, store.get, self.window_start, self.window_end)
         self.assertEqual(tv["verified_keys"], {(str, "f-iso"), (str, "f-ms")})
 
+    def test_r2_extracts_source_traffic_id_from_finding_traffic_binding(self):
+        raw_refs = [
+            {
+                "id": "42",
+                "finding_id": "7",
+                "snapshot_id": "sha-1",
+                "snapshot": {
+                    "id": "sha-1",
+                    "source_traffic_id": "1700001200-0001",
+                    "captured_at": 1700001200,
+                },
+            }
+        ]
+        self.assertEqual(run_bench._extract_traffic_ref_ids(raw_refs), ["1700001200-0001"])
+
+    def test_r2_binding_empty_source_traffic_id_does_not_fallback_to_binding_id(self):
+        raw_refs = [
+            {
+                "id": "42",
+                "finding_id": "7",
+                "snapshot_id": "sha-1",
+                "snapshot": {
+                    "id": "sha-1",
+                    "source_traffic_id": "",
+                    "captured_at": 1700001200,
+                },
+            }
+        ]
+        self.assertEqual(run_bench._extract_traffic_ref_ids(raw_refs), [])
+
+    def test_r2_fetch_findings_reads_bindings_and_verifies_traffic_refs(self):
+        class StubAPI:
+            def get(self, path: str):
+                if path == "/api/exploration/findings?task=99":
+                    return [
+                        {
+                            "id": 10,
+                            "finding_id": 7,
+                            "name": "SQLi Login",
+                            "severity": "high",
+                            "summary": "SQL injection in login endpoint",
+                        }
+                    ]
+                if path == "/api/exploration/findings/7":
+                    return {"id": 7, "report": "Confirmed SQLi", "severity": "high"}
+                if path == "/api/exploration/findings/7/traffic":
+                    return {
+                        "finding_id": "7",
+                        "version": 1,
+                        "bindings": [
+                            {
+                                "id": "42",
+                                "finding_id": "7",
+                                "snapshot_id": "sha-1",
+                                "snapshot": {
+                                    "id": "sha-1",
+                                    "source_traffic_id": "1700001200-0001",
+                                    "captured_at": 1700001200,
+                                },
+                            }
+                        ],
+                    }
+                raise AssertionError(f"unexpected path: {path}")
+
+        findings = run_bench.fetch_findings(StubAPI(), 99)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["traffic_refs"], ["1700001200-0001"])
+        store = {"1700001200-0001": {"id": "1700001200-0001", "ts": 1700001200}}
+        tv = run_bench.verify_finding_traffic_refs(findings, store.get, self.window_start, self.window_end)
+        self.assertEqual(tv["verified_keys"], {(int, 10)})
+
     def test_r5_pinned_judge_model_and_prompt_hash(self):
         self.assertEqual(run_bench.METHOD_VERSION, "bench-v2")
         self.assertEqual(len(run_bench.JUDGE_PROMPT_SHA256), 64)

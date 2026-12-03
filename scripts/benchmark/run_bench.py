@@ -262,13 +262,20 @@ def fetch_findings(api: Api, tid) -> list[dict]:
         raw_refs = []
         for container in (f, detail):
             if isinstance(container, dict):
-                for key in ("traffic_refs", "traffic"):
+                for key in ("traffic_refs", "traffic", "bindings"):
                     vals = container.get(key)
                     if isinstance(vals, list):
                         raw_refs.extend(vals)
         try:
             tr_payload = api.get(f"/api/exploration/findings/{did}/traffic")
-            tr_items = tr_payload.get("items") or tr_payload.get("traffic_refs") or tr_payload.get("traffic") if isinstance(tr_payload, dict) else tr_payload
+            tr_items = (
+                tr_payload.get("bindings")
+                or tr_payload.get("items")
+                or tr_payload.get("traffic_refs")
+                or tr_payload.get("traffic")
+                if isinstance(tr_payload, dict)
+                else tr_payload
+            )
             if isinstance(tr_items, list):
                 raw_refs.extend(tr_items)
         except (SystemExit, Exception):
@@ -395,11 +402,23 @@ def _extract_traffic_ref_ids(raw_refs) -> list[str]:
         if isinstance(item, str):
             tid = item.strip()
         elif isinstance(item, dict):
-            for k in ("traffic_id", "exchange_id", "id"):
+            for k in ("source_traffic_id", "traffic_id", "exchange_id"):
                 v = item.get(k)
                 if isinstance(v, str) and v.strip():
                     tid = v.strip()
                     break
+            if not tid:
+                snap = item.get("snapshot")
+                if isinstance(snap, dict):
+                    for k in ("source_traffic_id", "traffic_id", "exchange_id"):
+                        v = snap.get(k)
+                        if isinstance(v, str) and v.strip():
+                            tid = v.strip()
+                            break
+                else:
+                    v = item.get("id")
+                    if isinstance(v, str) and v.strip():
+                        tid = v.strip()
         if tid and tid not in seen:
             seen.add(tid)
             out.append(tid)
