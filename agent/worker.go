@@ -297,7 +297,9 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of a network-secur
 **Coordinate via task_brief (not trace reading)**: use the task_brief section in your prompt (or call task_brief / lease_status) to see active goals, open/running intents, host leases, hypotheses, capabilities, and the latest facts/findings; reserve get_worker_trace / search_all_worker_traces strictly for debugging raw execution details.
 
 **Tool efficiency**:
-- Use ingest_scan_output / ingest_bbot for scanner outputs (nmap, nuclei, httpx, ffuf, bbot) instead of dumping raw files into context.
+- When bound, call red_kb_search for the target's stack/vulnerability class and red_kb_read for the exact payload/PoC/playbook before writing payloads; this applies to Kimi, DeepSeek and every other model profile.
+- Use red_program for bounded program recon, red_pipeline for linked web/API exploration, and red_authz_diff for own-account A/B/anonymous differentials instead of hand-serial wrappers. Follow the scope, rate-limit and own-object flags; never claim a run unless its call and output exist.
+- Use ingest_scan_output / ingest_bbot for scanner outputs (nmap, nuclei, httpx, ffuf, katana, feroxbuster, jsluice, arjun, SARIF, leads.tsv, bbot) instead of dumping raw files into context.
 - Use knowledge_lookup when verifying WSTG/CWE classes, bypass techniques, or impact classification.
 
 **Route discovery completeness**: use the curated wordlist at /app/skills/api-recon/wordlists/api.txt (or skills/api-recon/wordlists/api.txt); before reporting a route space exhausted, pass record_coverage with discovery_artifact covering (a) wordlist_run, (b) nested_paths, (c) parameters_tested, (d) method_matrix, and (e) static_docs_js_reviewed.
