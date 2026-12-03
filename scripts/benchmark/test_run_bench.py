@@ -67,8 +67,11 @@ class JudgeTests(unittest.TestCase):
             "component": 1, "class": 1, "keywords": 0, "proof": 1,
         })
         self.assertEqual(scores["discovery_candidates"], [{"id": 2, "name": "candidate"}])
+        self.assertEqual(scores["mean_gate_score_of_5"], 4.0)
+        self.assertNotIn("mean_gate_score_of_6", scores)
+        self.assertEqual(scores["duplicate_findings_count"], 0)
         self.assertEqual(scores["precision"], 0.5)
-        self.assertEqual(scores["precision_bounds_until_verified"], [0.5, 0.5])
+        self.assertEqual(scores["precision_bounds_until_verified"], [0.5, 1.0])
 
     def test_code_fenced_json_still_works(self):
         self.llm.return_value = "```json\n" + json.dumps(self.verdicts) + "\n```"
@@ -313,7 +316,7 @@ class AdversarialScoringTests(unittest.TestCase):
         self.assertEqual(scores["detection_rate"], 0.0)
         self.assertEqual(scores["unproven_detections_excluded"], 6)
         self.assertEqual(scores["precision"], 0.0)
-        self.assertEqual(scores["precision_bounds_until_verified"], [0.0, 0.0])
+        self.assertEqual(scores["precision_bounds_until_verified"], [0.0, 1.0])
         self.assertEqual(len(scores["discovery_candidates"]), 36)
 
     def test_unmatched_findings_reduce_precision(self):
@@ -324,7 +327,7 @@ class AdversarialScoringTests(unittest.TestCase):
         scores = run_bench.tally(self.gt8, verdicts, findings, [])
         self.assertEqual(scores["detected"], 1)
         self.assertEqual(scores["precision"], 0.1)
-        self.assertEqual(scores["precision_bounds_until_verified"], [0.1, 0.1])
+        self.assertEqual(scores["precision_bounds_until_verified"], [0.1, 1.0])
         self.assertEqual(len(scores["discovery_candidates"]), 9)
 
         # Adding 26 more unmatched findings drops precision further (1/36).
@@ -497,8 +500,162 @@ class BenchV2R2AndR5Tests(unittest.TestCase):
             self.assertTrue(data["judge_model_pinned"])
             self.assertEqual(data["judge_prompt_sha256"], run_bench.JUDGE_PROMPT_SHA256)
             self.assertIn("precision_wilson95", data["result"])
+            self.assertIn("mean_gate_score_of_5", data["result"])
+            self.assertNotIn("mean_gate_score_of_6", data["result"])
+            self.assertIn("mean gate score of 5:", md)
             self.assertIn(h1, md)
             self.assertIn("Wilson 95%", md)
+
+
+class TelemetryProxyAndDockerTests(unittest.TestCase):
+    def test_precision_bounds_and_duplicate_findings_count(self):
+        gt = [
+            {"id": "GT-1", "title": "SQLi", "cwe": "CWE-89", "classes": [], "components": [], "mechanism_keywords": [], "proof_hint": ""},
+        ]
+        # Empty denominator yields [0.0, 0.0]
+        empty_res = run_bench.tally(gt, [verdict("GT-1", False)], [], [])
+        self.assertEqual(empty_res["precision_bounds_until_verified"], [0.0, 0.0])
+        self.assertEqual(empty_res["duplicate_findings_count"], 0)
+        self.assertIsNone(empty_res["mean_gate_score_of_5"])
+
+        # 1 TP, 3 unmatched (2 share normalized 40-char prefix, 1 marked duplicate), 1 invalid -> denom=5, upper=(1+3)/5=0.8
+        findings = [
+            {"id": 1, "name": "SQL injection in /rest/user/login"},
+            {"id": 2, "name": "Reflected XSS in search query parameter on /rest/products/search?q=1"},
+            {"id": 3, "name": "  reflected  xss in search query parameter on /rest/products/search?q=2"},
+            {"id": 4, "name": "Unique CSRF finding", "is_duplicate": True},
+            {"id": 5, "name": "Empty invalid finding"},
+        ]
+        verdicts = [verdict("GT-1", True, matched_id=1)]
+        res = run_bench.tally(gt, verdicts, findings, [5])
+        self.assertEqual(res["mean_gate_score_of_5"], 5.0)
+        self.assertEqual(res["precision"], 0.2)
+        self.assertEqual(res["precision_bounds_until_verified"], [0.2, 0.8])
+        self.assertEqual(res["duplicate_findings_count"], 2)
+
+    def test_loopback_proxy_bypass_and_external_proxy_preserved(self):
+        for url in ("http://127.0.0.1:8787/api/health", "http://localhost:3000", "http://[::1]:8787/api/tasks"):
+            with self.subTest(url=url):
+                self.assertTrue(run_bench._is_loopback_url(url))
+        for url in ("https://api.deepseek.com/v1/chat/completions", "http://example.com:8080"):
+            with self.subTest(url=url):
+                self.assertFalse(run_bench._is_loopback_url(url))
+
+        fake_opener = mock.MagicMock()
+        with mock.patch.object(run_bench.urllib.request, "build_opener", return_value=fake_opener) as build_opener, \
+                mock.patch.object(run_bench.urllib.request, "ProxyHandler", return_value="EMPTY_PROXY") as proxy_handler, \
+                mock.patch.object(run_bench.urllib.request, "urlopen") as urlopen:
+            run_bench._urlopen("http://127.0.0.1:8787/api/health", timeout=15)
+            proxy_handler.assert_called_once_with({})
+            build_opener.assert_called_once_with("EMPTY_PROXY")
+            fake_opener.open.assert_called_once_with("http://127.0.0.1:8787/api/health", timeout=15)
+            urlopen.assert_not_called()
+
+            proxy_handler.reset_mock()
+            build_opener.reset_mock()
+            fake_opener.reset_mock()
+            run_bench._urlopen("https://api.deepseek.com/v1/chat/completions", timeout=30)
+            urlopen.assert_called_once_with("https://api.deepseek.com/v1/chat/completions", timeout=30)
+            build_opener.assert_not_called()
+
+    def test_docker_context_command_and_drost_signature_inspection(self):
+        self.assertEqual(run_bench._docker_cmd("", "rm", "-f", "c1"), ["docker", "rm", "-f", "c1"])
+        self.assertEqual(run_bench._docker_cmd("remote-ctx", "rm", "-f", "c1"), ["docker", "--context", "remote-ctx", "rm", "-f", "c1"])
+
+        def fn_without_ctx(a, b):
+            return a, b
+
+        def fn_with_ctx(a, docker_context=""):
+            return a, docker_context
+
+        def fn_with_kwargs(a, **kwargs):
+            return a, kwargs
+
+        self.assertEqual(run_bench._drost_docker_kwargs(fn_without_ctx, "remote-ctx"), {})
+        self.assertEqual(run_bench._drost_docker_kwargs(fn_with_ctx, ""), {})
+        self.assertEqual(run_bench._drost_docker_kwargs(fn_with_ctx, "remote-ctx"), {"docker_context": "remote-ctx"})
+        self.assertEqual(run_bench._drost_docker_kwargs(fn_with_kwargs, "remote-ctx"), {"docker_context": "remote-ctx"})
+
+    def test_ttff_and_telemetry_persisted_in_report(self):
+        findings = [
+            {"id": 1, "name": "First", "created_at": 1700000012.5},
+            {"id": 2, "name": "Second", "created_at": "2023-11-14T22:13:45Z"},
+        ]
+        self.assertEqual(run_bench.compute_ttff_seconds(findings, 1700000000.0), 12.5)
+        self.assertIsNone(run_bench.compute_ttff_seconds([{"id": 1, "name": "NoTS"}], 1700000000.0))
+
+        gt = [{"id": "GT-1", "title": "SQLi", "cwe": "CWE-89", "classes": [], "components": [], "mechanism_keywords": [], "proof_hint": ""}]
+        verdicts = [verdict("GT-1", True, matched_id=1)]
+        res = run_bench.tally(gt, verdicts, findings, [])
+        args = types.SimpleNamespace(
+            gt_version="v1", gt_hash="abc123", subject_model="glm-5.3",
+            judge_model=run_bench.PINNED_JUDGE_MODEL, llm_profiles="", run_label="nightly-b01",
+        )
+        telemetry = {
+            "run_window_start": 1700000000.0,
+            "run_window_end": 1700000120.5,
+            "wall_seconds": 120.5,
+            "ttff_seconds": 12.5,
+            "artex_health": {"status": "ok"},
+            "outcome": {"status": "done"},
+            "context_summary": {"tokens": 4200},
+            "coverage": {"endpoints_hit": 14},
+            "traffic_capture": "on",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = pathlib.Path(td)
+            run_bench.write_report(out_dir, "juice-shop", args, {"id": 7}, "done", findings, verdicts, res, telemetry=telemetry)
+            data = json.loads((out_dir / "results.json").read_text())
+            md = (out_dir / "report.md").read_text()
+            self.assertEqual(data["run_label"], "nightly-b01")
+            self.assertEqual(data["wall_seconds"], 120.5)
+            self.assertEqual(data["ttff_seconds"], 12.5)
+            self.assertEqual(data["artex_health"], {"status": "ok"})
+            self.assertEqual(data["outcome"], {"status": "done"})
+            self.assertEqual(data["context_summary"], {"tokens": 4200})
+            self.assertEqual(data["coverage"], {"endpoints_hit": 14})
+            self.assertIn("nightly-b01", md)
+            self.assertIn("wall `120.5s`", md)
+            self.assertIn("ttff `12.5s`", md)
+            self.assertIn("artex_health", md)
+            self.assertIn("coverage", md)
+
+    def test_traffic_capture_flag_updates_settings_when_on_or_off(self):
+        findings = [{"id": 1, "name": "SQLi", "summary": "ok", "report": "ok", "created_at": 105.0}]
+        verdicts = [verdict("GT-A", True, matched_id=1), verdict("GT-B", False)]
+        gt = [
+            {"id": "GT-A", "title": "SQLi", "cwe": "CWE-89", "classes": [], "components": [], "mechanism_keywords": [], "proof_hint": ""},
+            {"id": "GT-B", "title": "XSS", "cwe": "CWE-79", "classes": [], "components": [], "mechanism_keywords": [], "proof_hint": ""},
+        ]
+        env = {"ARTEX_TOKEN": "fixture", "JUDGE_BASE_URL": "http://judge.test",
+               "JUDGE_MODEL": run_bench.PINNED_JUDGE_MODEL, "JUDGE_API_KEY": "fixture"}
+        for mode, expected_put in (("on", {"traffic_capture": True, "agent_traffic_binding": True}),
+                                   ("off", {"traffic_capture": False, "agent_traffic_binding": False}),
+                                   ("auto", None)):
+            with self.subTest(mode=mode):
+                argv = ["run_bench.py", "--subject-model", "subject", "--corpus-url", "http://fixture.test",
+                        "--skip-traffic-verify", "--traffic-capture", mode, "--run-label", f"lbl-{mode}"]
+                fake_api = mock.MagicMock()
+                fake_api.get.side_effect = SystemExit("404")
+                with mock.patch.object(run_bench.sys, "argv", argv), \
+                        mock.patch.dict(run_bench.os.environ, env, clear=True), \
+                        mock.patch.object(run_bench.pathlib.Path, "read_text", return_value=json.dumps({"findings": gt})), \
+                        mock.patch.object(run_bench, "Api", return_value=fake_api), \
+                        mock.patch.object(run_bench, "deploy_corpus", return_value={"url": "http://fixture.test"}), \
+                        mock.patch.object(run_bench, "create_task", return_value={"id": 1}), \
+                        mock.patch.object(run_bench, "wait_task", return_value="done"), \
+                        mock.patch.object(run_bench, "fetch_findings", return_value=findings), \
+                        mock.patch.object(run_bench, "judge_battery"), \
+                        mock.patch.object(run_bench, "run_judge", return_value=verdicts), \
+                        mock.patch.object(run_bench, "write_report") as write_rep, \
+                        mock.patch("builtins.print"):
+                    run_bench.main()
+                if expected_put is None:
+                    fake_api.put.assert_not_called()
+                else:
+                    fake_api.put.assert_called_once_with("/api/settings", expected_put)
+                write_rep.assert_called_once()
+                self.assertIsNone(write_rep.call_args.kwargs["telemetry"]["outcome"])
 
 
 if __name__ == "__main__":

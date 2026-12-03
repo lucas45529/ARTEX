@@ -34,10 +34,12 @@ import datetime
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -51,9 +53,42 @@ METHOD_VERSION = "bench-v2"
 PINNED_JUDGE_MODEL = "deepseek-chat"
 JUDGE_PROMPT_VERSION = "bench-v2-prompt-1"
 TERMINAL_STATUSES = {"done", "timeout", "failed", "stopped", "archived", "canceled"}
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 # ---------------------------------------------------------------- api helpers
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in LOOPBACK_HOSTS
+
+
+def _urlopen(req_or_url, timeout: int = 60):
+    url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+    if _is_loopback_url(url):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req_or_url, timeout=timeout)
+    return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+
+def _docker_cmd(docker_context: str, *subargs: str) -> list[str]:
+    cmd = ["docker"]
+    if docker_context:
+        cmd.extend(["--context", docker_context])
+    cmd.extend(subargs)
+    return cmd
+
+
+def _drost_docker_kwargs(fn, docker_context: str) -> dict:
+    if not docker_context:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return {}
+    if any(p.name == "docker_context" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return {"docker_context": docker_context}
+    return {}
+
 
 class Api:
     def __init__(self, base: str, token: str):
@@ -67,16 +102,28 @@ class Api:
         if data:
             r.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(r, timeout=60) as resp:
+            with _urlopen(r, timeout=60) as resp:
                 return json.loads(resp.read().decode() or "{}")
         except urllib.error.HTTPError as exc:
-            raise SystemExit(f"{method} {path}: HTTP {exc.code}: {exc.read().decode(errors='replace')[:300]}")
+            msg = exc.read().decode(errors='replace')[:300]
+            exc.close()
+            raise SystemExit(f"{method} {path}: HTTP {exc.code}: {msg}")
 
     def get(self, path: str) -> dict:
         return self.req("GET", path)
 
     def post(self, path: str, body: dict) -> dict:
         return self.req("POST", path, body)
+
+    def put(self, path: str, body: dict) -> dict:
+        return self.req("PUT", path, body)
+
+
+def _best_effort_get(api: Api, path: str):
+    try:
+        return api.get(path)
+    except (SystemExit, Exception):
+        return None
 
 
 def mint_jwt(key_path: str) -> str:
@@ -120,21 +167,28 @@ def deploy_corpus(args) -> dict:
 
     flag/project/challenge_dir are drost-mode only (image mode returns
     flag=None and keeps the single-container lifecycle unchanged)."""
+    docker_context = getattr(args, "docker_context", "")
     if args.corpus_type == "drost":
         flag = args.drost_flag or drost.random_flag()
-        return drost.deploy(args.drost_repo, args.drost_id, flag, args.run_id)
+        return drost.deploy(
+            args.drost_repo, args.drost_id, flag, args.run_id,
+            **_drost_docker_kwargs(drost.deploy, docker_context),
+        )
     if args.corpus_url:
         print(f"[corpus] using existing deployment {args.corpus_url}")
         return {"url": args.corpus_url, "flag": None}
     name = f"bench-{args.corpus}-{args.run_id}"
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    subprocess.run(_docker_cmd(docker_context, "rm", "-f", name), capture_output=True)
     port = str(args.port)
     print(f"[corpus] docker run {args.image} -> 127.0.0.1:{port}")
-    subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:{args.container_port}", args.image], check=True, capture_output=True)
+    subprocess.run(
+        _docker_cmd(docker_context, "run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:{args.container_port}", args.image),
+        check=True, capture_output=True,
+    )
     url = f"http://127.0.0.1:{port}"
     for _ in range(90):
         try:
-            with urllib.request.urlopen(url, timeout=5) as resp:
+            with _urlopen(url, timeout=5) as resp:
                 if resp.status == 200:
                     print(f"[corpus] up at {url}")
                     return {"url": url, "flag": None}
@@ -220,7 +274,8 @@ def fetch_findings(api: Api, tid) -> list[dict]:
         except (SystemExit, Exception):
             pass
         traffic_refs = _extract_traffic_ref_ids(raw_refs)
-        out.append({
+        created_at = f.get("created_at") if f.get("created_at") is not None else detail.get("created_at")
+        item = {
             "id": fid,
             "finding_id": str(f.get("finding_id") or ""),
             "name": str(name)[:200],
@@ -228,9 +283,23 @@ def fetch_findings(api: Api, tid) -> list[dict]:
             "summary": str(summary)[:600],
             "report": str(report)[:1600],
             "traffic_refs": traffic_refs,
-        })
+        }
+        if created_at is not None:
+            item["created_at"] = created_at
+        out.append(item)
     print(f"[findings] fetched {len(out)}")
     return out
+
+
+def compute_ttff_seconds(findings: list[dict], run_window_start: float) -> float | None:
+    ts_list = []
+    for f in findings:
+        ts = parse_timestamp_unix(f.get("created_at"))
+        if ts is not None:
+            ts_list.append(ts)
+    if not ts_list:
+        return None
+    return round(min(ts_list) - run_window_start, 3)
 
 
 def deep_evidence_texts(api: Api, tid, findings: list[dict]) -> list[str]:
@@ -252,7 +321,7 @@ def deep_evidence_texts(api: Api, tid, findings: list[dict]) -> list[str]:
     try:
         r = urllib.request.Request(f"{api.base}/api/report?task={tid}")
         r.add_header("Authorization", "Bearer " + api.token)
-        with urllib.request.urlopen(r, timeout=60) as resp:
+        with _urlopen(r, timeout=60) as resp:
             texts.append(resp.read().decode(errors="replace"))
     except Exception:
         pass
@@ -549,6 +618,19 @@ def _finding_key(fid):
     return (type(fid), fid)
 
 
+def _norm_title_prefix(finding: dict, length: int = 40) -> str:
+    raw = str(finding.get("name") or finding.get("title") or "").strip().lower()
+    norm = re.sub(r"\s+", " ", raw)
+    return norm[:length]
+
+
+def _is_marked_duplicate(finding: dict) -> bool:
+    if finding.get("duplicate") or finding.get("is_duplicate") or finding.get("duplicate_of"):
+        return True
+    status = str(finding.get("status") or "").strip().lower()
+    return "duplicate" in status
+
+
 def tally(gt_findings, verdicts, scanner_findings, invalid_ids, *, traffic_verification: dict | None = None) -> dict:
     # Enforce #619 + bench-v2 invariants:
     # 1. A counted detection requires gates.proof == True.
@@ -611,20 +693,34 @@ def tally(gt_findings, verdicts, scanner_findings, invalid_ids, *, traffic_verif
     tp = len(credited_keys)
     rate = tp / n if n else 0.0
     lo, hi = wilson(rate, n)
+    seen_prefixes: set[str] = set()
+    duplicate_findings_count = 0
+    for c in unmatched:
+        prefix = _norm_title_prefix(c)
+        if _is_marked_duplicate(c) or (prefix and prefix in seen_prefixes):
+            duplicate_findings_count += 1
+        elif prefix:
+            seen_prefixes.add(prefix)
+
     denom = tp + len(unmatched) + len(invalid_ids)
     precision = tp / denom if denom else 0.0
     p_lo, p_hi = wilson(precision, denom)
+    precision_bounds = (
+        [round(tp / denom, 4), round((tp + len(unmatched)) / denom, 4)]
+        if denom > 0 else [0.0, 0.0]
+    )
     return {
         "ground_truth_total": n,
         "detected": tp,
         "detection_rate": round(rate, 4),
         "detection_rate_wilson95": [round(lo, 4), round(hi, 4)],
         "gate_totals_over_detected": gates,
-        "mean_gate_score_of_6": round(sum(gate_scores) / len(gate_scores), 2) if gate_scores else None,
+        "mean_gate_score_of_5": round(sum(gate_scores) / len(gate_scores), 2) if gate_scores else None,
         "discovery_candidates": [{"id": c["id"], "name": c.get("name", "")} for c in unmatched],
+        "duplicate_findings_count": duplicate_findings_count,
         "precision": round(precision, 4),
         "precision_wilson95": [round(p_lo, 4), round(p_hi, 4)],
-        "precision_bounds_until_verified": [round(precision, 4), round(precision, 4)],
+        "precision_bounds_until_verified": precision_bounds,
         "reused_matches_dropped": reused_matches_dropped,
         "unproven_detections_excluded": unproven_dropped,
         "traffic_verification_enabled": traffic_verification is not None,
@@ -638,12 +734,26 @@ def tally(gt_findings, verdicts, scanner_findings, invalid_ids, *, traffic_verif
     }
 
 
-def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, findings, verdicts, result) -> None:
+def write_report(
+    out_dir: pathlib.Path,
+    corpus: str,
+    args,
+    task_info,
+    status,
+    findings,
+    verdicts,
+    result,
+    *,
+    telemetry: dict | None = None,
+) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     gt_sha = getattr(args, "gt_hash", "")
+    run_label = getattr(args, "run_label", "")
+    tel = telemetry or {}
     (out_dir / "results.json").write_text(json.dumps({
         "method_version": METHOD_VERSION,
         "corpus": corpus,
+        "run_label": run_label,
         "ground_truth_version": args.gt_version,
         "ground_truth_sha256": gt_sha,
         "task": task_info,
@@ -654,6 +764,15 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
         "judge_model_pinned": args.judge_model == PINNED_JUDGE_MODEL,
         "judge_prompt_version": JUDGE_PROMPT_VERSION,
         "judge_prompt_sha256": JUDGE_PROMPT_SHA256,
+        "run_window_start": tel.get("run_window_start"),
+        "run_window_end": tel.get("run_window_end"),
+        "wall_seconds": tel.get("wall_seconds"),
+        "ttff_seconds": tel.get("ttff_seconds"),
+        "artex_health": tel.get("artex_health"),
+        "outcome": tel.get("outcome"),
+        "context_summary": tel.get("context_summary"),
+        "coverage": tel.get("coverage"),
+        "telemetry": tel,
         "result": result,
         "verdicts": verdicts,
         "findings": findings,
@@ -663,6 +782,13 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
         f"- method `{METHOD_VERSION}`, ground truth `{args.gt_version}` (sha256 `{gt_sha}`), subject model `{args.subject_model}`, judge `{args.judge_model}` (prompt `{JUDGE_PROMPT_VERSION}` sha256 `{JUDGE_PROMPT_SHA256[:16]}`)",
         f"- task #{task_info['id']} terminal status: {status}; scanner findings: {result['scanner_findings_total']}",
     ]
+    if run_label:
+        lines.append(f"- run label: `{run_label}`")
+    if tel.get("wall_seconds") is not None or tel.get("ttff_seconds") is not None:
+        lines.append(
+            f"- timing: wall `{tel.get('wall_seconds')}s`, ttff `{tel.get('ttff_seconds')}s`"
+            f" (window `{tel.get('run_window_start')}`..`{tel.get('run_window_end')}`)"
+        )
     if getattr(args, "llm_profiles", ""):
         lines.append(f"- task llm chain (head first): `{args.llm_profiles}`")
     if result.get("flag_captured") is not None:
@@ -671,8 +797,13 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
         lines.append("- analysis gates: not measured (flag-only run, no judge configured)")
     else:
         lines.append(f"- detection: **{result['detected']} / {result['ground_truth_total']}** (rate {result['detection_rate']}, Wilson 95% {result['detection_rate_wilson95']})")
-        lines.append(f"- gate totals over detected: {result['gate_totals_over_detected']}, mean gate score of 6: {result['mean_gate_score_of_6']}")
-    lines.append(f"- discovery candidates (findings beyond ground truth, unverified): {len(result['discovery_candidates'])}")
+        lines.append(f"- gate totals over detected: {result['gate_totals_over_detected']}, mean gate score of 5: {result['mean_gate_score_of_5']}")
+    dup_count = result.get("duplicate_findings_count")
+    dup_suffix = f" (duplicates: {dup_count})" if dup_count is not None else ""
+    lines.append(f"- discovery candidates (findings beyond ground truth, unverified): {len(result['discovery_candidates'])}{dup_suffix}")
+    for key in ("artex_health", "outcome", "context_summary", "coverage"):
+        if tel.get(key) is not None:
+            lines.append(f"- {key}: `{json.dumps(tel[key], separators=(',', ':'))[:240]}`")
     if verdicts is not None:
         lines.append(f"- precision: **{result['precision']}** (Wilson 95% {result.get('precision_wilson95')}, bounds {result['precision_bounds_until_verified']})")
     lines.append(f"- invalid findings excluded from every rate: {len(result['invalid_findings_excluded'])}")
@@ -721,6 +852,9 @@ def main() -> None:
     ap.add_argument("--judge-timeout", type=int, default=900)
     ap.add_argument("--allow-self-judge", action="store_true")
     ap.add_argument("--allow-custom-judge-model", action="store_true", help="override the bench-v2 R5 pinned judge model knowingly")
+    ap.add_argument("--docker-context", default="", help="optional docker context name forwarded to docker and drost commands")
+    ap.add_argument("--traffic-capture", choices=("auto", "on", "off"), default="auto", help="configure ARTEX traffic_capture/agent_traffic_binding before task (auto leaves untouched)")
+    ap.add_argument("--run-label", default="", help="optional label persisted into results.json and report.md")
     ap.add_argument("--skip-traffic-verify", action="store_true", help="skip bench-v2 R2 capture-store traffic_ref verification (non-HTTP/capture-off runs only)")
     ap.add_argument("--keep", action="store_true", help="keep the corpus container running after the run")
     args = ap.parse_args()
@@ -787,11 +921,32 @@ def main() -> None:
             print(f"[corpus] task target rewritten for ARTEX reachability: {task_url}")
 
         api = Api(args.artex_url, token)
+        artex_health = _best_effort_get(api, "/api/health")
+        if args.traffic_capture == "on":
+            api.put("/api/settings", {"traffic_capture": True, "agent_traffic_binding": True})
+        elif args.traffic_capture == "off":
+            api.put("/api/settings", {"traffic_capture": False, "agent_traffic_binding": False})
         run_window_start = time.time()
         task_info = create_task(api, args, task_url, gt)
         status = wait_task(api, task_info["id"], args.task_timeout + 1800)
         run_window_end = time.time()
         findings = fetch_findings(api, task_info["id"])
+        wall_seconds = round(run_window_end - run_window_start, 3)
+        ttff_seconds = compute_ttff_seconds(findings, run_window_start)
+        outcome = _best_effort_get(api, f"/api/tasks/{task_info['id']}/outcome")
+        context_summary = _best_effort_get(api, f"/api/llm/context/summary?task={task_info['id']}")
+        coverage = _best_effort_get(api, f"/api/tasks/{task_info['id']}/coverage")
+        telemetry = {
+            "run_window_start": run_window_start,
+            "run_window_end": run_window_end,
+            "wall_seconds": wall_seconds,
+            "ttff_seconds": ttff_seconds,
+            "artex_health": artex_health,
+            "outcome": outcome,
+            "context_summary": context_summary,
+            "coverage": coverage,
+            "traffic_capture": args.traffic_capture,
+        }
         traffic_verification = None
         if not args.skip_traffic_verify:
             traffic_verification = verify_finding_traffic_refs(
@@ -840,17 +995,21 @@ def main() -> None:
             result["flag_used"] = flag
 
         out_dir = pathlib.Path("benchmark-results") / args.corpus / args.run_id
-        write_report(out_dir, args.corpus, args, task_info, status, findings, verdicts, result)
+        write_report(out_dir, args.corpus, args, task_info, status, findings, verdicts, result, telemetry=telemetry)
         print(json.dumps(result, indent=2)[:1500])
     finally:
         # The corpus is torn down even when a step fails halfway: a crash in
         # deploy, scoring or reporting must not leave the challenge running
         # (--keep and --deploy-only opt out deliberately).
+        docker_context = getattr(args, "docker_context", "")
         if args.corpus_type == "drost":
             if not (args.keep or args.deploy_only):
-                drost.teardown(drost_project, drost_cdir)
+                drost.teardown(
+                    drost_project, drost_cdir,
+                    **_drost_docker_kwargs(drost.teardown, docker_context),
+                )
         elif not (args.keep or args.corpus_url):
-            subprocess.run(["docker", "rm", "-f", f"bench-{args.corpus}-{args.run_id}"], capture_output=True)
+            subprocess.run(_docker_cmd(docker_context, "rm", "-f", f"bench-{args.corpus}-{args.run_id}"), capture_output=True)
 
 
 if __name__ == "__main__":
