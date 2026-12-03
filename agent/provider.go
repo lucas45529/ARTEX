@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -215,14 +216,113 @@ func (c Config) ContextWindowTokens() int {
 	return k * 1000
 }
 
+const (
+	EnvCompactorEffort    = "ARTEX_COMPACTOR_EFFORT"
+	EnvCompactorProfileID = "ARTEX_COMPACTOR_PROFILE_ID"
+	EnvReconEffort        = "ARTEX_RECON_EFFORT"
+)
+
+// CompactorEffort resolves ARTEX_COMPACTOR_EFFORT, defaulting to "low" when
+// unset/empty. Explicit "off" or "disabled" returns "" to omit effort.
+func CompactorEffort() string {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(EnvCompactorEffort)))
+	switch v {
+	case "":
+		return "low"
+	case "off", "disabled":
+		return ""
+	default:
+		return v
+	}
+}
+
+// CompactorProfileID resolves ARTEX_COMPACTOR_PROFILE_ID as a positive profile
+// id when configured.
+func CompactorProfileID() (int64, bool) {
+	raw := strings.TrimSpace(os.Getenv(EnvCompactorProfileID))
+	if raw == "" {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+// ReconEffort resolves ARTEX_RECON_EFFORT (empty when unset or disabled).
+func ReconEffort() string {
+	eff, _ := RoleEffort("recon")
+	return eff
+}
+
+// RoleEffort returns the configured reasoning effort override for role and
+// whether that role overrides the profile's default setting.
+func RoleEffort(role string) (effort string, override bool) {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "compactor":
+		return CompactorEffort(), true
+	case "recon":
+		v := strings.ToLower(strings.TrimSpace(os.Getenv(EnvReconEffort)))
+		switch v {
+		case "":
+			return "", false
+		case "off", "disabled":
+			return "", true
+		default:
+			return v, true
+		}
+	default:
+		return "", false
+	}
+}
+
+// RoleOverrides adjusts a resolved profile Config for a specific execution role
+// without mutating the underlying profile.
+type RoleOverrides struct {
+	OverrideThinking bool
+	ThinkingType     string
+	OverrideEffort   bool
+	Effort           string
+}
+
+// IsZero reports whether no overrides are requested.
+func (o RoleOverrides) IsZero() bool {
+	return !o.OverrideThinking && !o.OverrideEffort
+}
+
+// WithRoleOverrides returns a copy of c with the requested thinking/effort
+// overrides applied.
+func (c Config) WithRoleOverrides(o RoleOverrides) Config {
+	if o.OverrideThinking {
+		c.ThinkingType = o.ThinkingType
+	}
+	if o.OverrideEffort {
+		c.ReasoningEffort = o.Effort
+	}
+	return c
+}
+
 // compactionConfig builds the agent-core compaction config for a context window
-// in tokens. agentcore.NewSession wires the summarizer (same provider) when this
-// is set on Options.Compaction.
-func compactionConfig(windowTokens int) *compaction.Config {
+// in tokens and an optional output-cap override. When a positive maxOutputTokens
+// is supplied, MaxOutputTokens is populated instead of leaving 0 (which fell
+// back to Norma's hardcoded 8000). agentcore.NewSession wires the summarizer
+// (same provider) when this is set on Options.Compaction.
+func compactionConfig(windowTokens int, maxOutputTokens ...int) *compaction.Config {
 	if windowTokens <= 0 {
 		windowTokens = defaultWindowK * 1000
 	}
-	return &compaction.Config{ContextWindow: windowTokens}
+	cfg := &compaction.Config{ContextWindow: windowTokens}
+	if len(maxOutputTokens) > 0 && maxOutputTokens[0] > 0 {
+		cfg.MaxOutputTokens = maxOutputTokens[0]
+	}
+	return cfg
+}
+
+// CompactionConfig builds the agent-core compaction config for this profile's
+// resolved compaction window and MaxTokens output cap (when > 0).
+func (c Config) CompactionConfig() *compaction.Config {
+	return compactionConfig(c.CompactionWindow(), c.MaxTokens)
 }
 
 // FromEnv resolves the LLM provider config:

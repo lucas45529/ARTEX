@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -23,13 +24,14 @@ import (
 )
 
 type taskAgentBundle struct {
-	runtime        *taskLLMRuntime // goal decomposition runtime
-	plannerRuntime *taskLLMRuntime
-	workerRuntime  *taskLLMRuntime
-	mainRuntime    *taskLLMRuntime
-	pl             *agent.Planner
-	wk             *agent.Worker
-	main           *agent.MainAgent
+	runtime          *taskLLMRuntime // goal decomposition runtime
+	plannerRuntime   *taskLLMRuntime
+	compactorRuntime *taskLLMRuntime
+	workerRuntime    *taskLLMRuntime
+	mainRuntime      *taskLLMRuntime
+	pl               *agent.Planner
+	wk               *agent.Worker
+	main             *agent.MainAgent
 }
 
 type llmAuditProfile struct {
@@ -51,9 +53,213 @@ type llmActivityMetadata struct {
 }
 
 type taskLLMRuntime struct {
-	s        *Server
-	taskID   string
-	agentKey string
+	s         *Server
+	taskID    string
+	agentKey  string
+	compactor bool
+	overrides agent.RoleOverrides
+}
+
+type llmRoleKey struct{}
+
+// WithLLMRole attaches a role label (e.g. "recon", "compactor") to ctx so
+// taskLLMRuntime can apply per-role effort/profile routing hooks such as
+// ARTEX_RECON_EFFORT and ARTEX_COMPACTOR_EFFORT.
+func WithLLMRole(ctx context.Context, role string) context.Context {
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, llmRoleKey{}, role)
+}
+
+func llmRoleFrom(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	role, ok := ctx.Value(llmRoleKey{}).(string)
+	return role, ok && role != ""
+}
+
+func (r *taskLLMRuntime) cloneForCompactor() *taskLLMRuntime {
+	return &taskLLMRuntime{
+		s:         r.s,
+		taskID:    r.taskID,
+		agentKey:  r.agentKey, // preserve "planner" so planner agent bindings still resolve
+		compactor: true,
+	}
+}
+
+func (r *taskLLMRuntime) effectiveOverrides(ctx context.Context) agent.RoleOverrides {
+	if r == nil {
+		return agent.RoleOverrides{}
+	}
+	if r.compactor {
+		return agent.RoleOverrides{
+			OverrideThinking: true,
+			ThinkingType:     "disabled",
+			OverrideEffort:   true,
+			Effort:           agent.CompactorEffort(),
+		}
+	}
+	if !r.overrides.IsZero() {
+		return r.overrides
+	}
+	if role, ok := llmRoleFrom(ctx); ok {
+		if eff, override := agent.RoleEffort(role); override {
+			return agent.RoleOverrides{OverrideEffort: true, Effort: eff}
+		}
+	}
+	if r.agentKey != "" {
+		if eff, override := agent.RoleEffort(r.agentKey); override {
+			return agent.RoleOverrides{OverrideEffort: true, Effort: eff}
+		}
+	}
+	return agent.RoleOverrides{}
+}
+
+type roleProviderKey struct {
+	srv       weak.Pointer[Server]
+	profileID int64
+	gen       uint64
+	overrides agent.RoleOverrides
+	format    string
+	base      string
+	model     string
+}
+
+type roleProviderEntry struct {
+	prov llm.Provider
+	cfg  agent.Config
+}
+
+var roleProviderCache = struct {
+	mu sync.Mutex
+	m  map[roleProviderKey]roleProviderEntry
+}{m: map[roleProviderKey]roleProviderEntry{}}
+
+func (s *Server) wrapRoleProvider(prov llm.Provider, cfg agent.Config, profileID int64, profName string) llm.Provider {
+	if s != nil && s.m != nil {
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = bindSideProvider(prov, cfg, profileID, profName)
+	}
+	return restrictStudioConversationProvider(cfg.Model, prov)
+}
+
+func (s *Server) providerForProfileWithOverrides(id int64, ov agent.RoleOverrides) (llm.Provider, agent.Config, bool) {
+	if ov.IsZero() {
+		return s.providerForProfile(id)
+	}
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return nil, agent.Config{}, false
+	}
+	s.provCacheMu.Lock()
+	generation := s.provCacheGen
+	s.provCacheMu.Unlock()
+
+	key := roleProviderKey{
+		srv:       weak.Make(s),
+		profileID: id,
+		gen:       generation,
+		overrides: ov,
+	}
+	roleProviderCache.mu.Lock()
+	if e, ok := roleProviderCache.m[key]; ok {
+		roleProviderCache.mu.Unlock()
+		return e.prov, e.cfg, true
+	}
+	roleProviderCache.mu.Unlock()
+
+	cfg, ok := s.loadProfileConfig(id)
+	if !ok {
+		return nil, agent.Config{}, false
+	}
+	overridden := cfg.WithRoleOverrides(ov)
+	prov, err := overridden.NewProvider()
+	if err != nil {
+		log.Printf("[engine] build overridden provider for LLM profile %d failed: %v", id, err)
+		return nil, agent.Config{}, false
+	}
+	var profName string
+	if prof, _ := s.m.pg.ProfileByID(id); prof != nil {
+		profName = prof.Name
+	}
+	prov = s.wrapRoleProvider(prov, overridden, id, profName)
+
+	s.provCacheMu.Lock()
+	curGen := s.provCacheGen
+	s.provCacheMu.Unlock()
+	if curGen != generation {
+		return s.providerForProfileWithOverrides(id, ov)
+	}
+
+	roleProviderCache.mu.Lock()
+	for k := range roleProviderCache.m {
+		ks := k.srv.Value()
+		if ks == nil || (ks == s && k.gen != generation) {
+			delete(roleProviderCache.m, k)
+		}
+	}
+	if e, exists := roleProviderCache.m[key]; exists {
+		prov, overridden = e.prov, e.cfg
+	} else {
+		roleProviderCache.m[key] = roleProviderEntry{prov: prov, cfg: overridden}
+	}
+	roleProviderCache.mu.Unlock()
+	return prov, overridden, true
+}
+
+func (s *Server) envProviderWithOverrides(cfg agent.Config, ov agent.RoleOverrides) (llm.Provider, bool) {
+	if ov.IsZero() {
+		return nil, false
+	}
+	overridden := cfg.WithRoleOverrides(ov)
+	var generation uint64
+	var profName string
+	if s != nil {
+		s.provCacheMu.Lock()
+		generation = s.provCacheGen
+		s.provCacheMu.Unlock()
+		s.cfgMu.Lock()
+		profName = s.llmProf
+		s.cfgMu.Unlock()
+	}
+	key := roleProviderKey{
+		srv:       weak.Make(s),
+		profileID: 0,
+		gen:       generation,
+		overrides: ov,
+		format:    string(overridden.Format),
+		base:      overridden.BaseURL,
+		model:     overridden.Model,
+	}
+	roleProviderCache.mu.Lock()
+	if e, ok := roleProviderCache.m[key]; ok {
+		roleProviderCache.mu.Unlock()
+		return e.prov, true
+	}
+	roleProviderCache.mu.Unlock()
+
+	prov, err := overridden.NewProvider()
+	if err != nil {
+		return nil, false
+	}
+	prov = s.wrapRoleProvider(prov, overridden, 0, profName)
+
+	roleProviderCache.mu.Lock()
+	for k := range roleProviderCache.m {
+		ks := k.srv.Value()
+		if s != nil && (ks == nil || (ks == s && k.gen != generation)) {
+			delete(roleProviderCache.m, k)
+		}
+	}
+	if e, exists := roleProviderCache.m[key]; exists {
+		prov = e.prov
+	} else {
+		roleProviderCache.m[key] = roleProviderEntry{prov: prov, cfg: overridden}
+	}
+	roleProviderCache.mu.Unlock()
+	return prov, true
 }
 
 type taskLLMError struct {
@@ -217,7 +423,37 @@ func healthIDFor(prov llm.Provider, profileID int64) int64 {
 // task-chain path — streamTaskLLM uses it to decide whether a quota error should
 // advance the task's failover state (binding/global paths leave the chain state
 // untouched, preserving existing semantics).
+func (r *taskLLMRuntime) dedicatedCompactorProfile() (taskLLMSelection, bool) {
+	if r == nil || !r.compactor || r.s == nil {
+		return taskLLMSelection{}, false
+	}
+	id, ok := agent.CompactorProfileID()
+	if !ok {
+		return taskLLMSelection{}, false
+	}
+	prov, cfg, ok := r.s.providerForProfile(id)
+	if !ok {
+		return taskLLMSelection{}, false
+	}
+	wrapped := r.s.poolForBinding(id, prov, cfg)
+	var t *Task
+	if r.s.m != nil && r.taskID != "" {
+		t, _ = r.s.m.Task(r.taskID)
+	}
+	return taskLLMSelection{
+		task:            t,
+		profileID:       0, // dedicated compactor profile must not advance the task's planner chain
+		healthProfileID: healthIDFor(wrapped, id),
+		provider:        wrapped,
+		retry:           cfg.Retry,
+	}, true
+}
+
 func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, error) {
+	if sel, ok := r.dedicatedCompactorProfile(); ok {
+		return sel, nil
+	}
+	ov := r.effectiveOverrides(ctx)
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return taskLLMSelection{}, err
@@ -233,6 +469,12 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
 	if prov, cfg, id, ok := r.s.agentBindingProvider(r.agentKey); ok {
+		if !ov.IsZero() {
+			if p, overriddenCfg, ok := r.s.providerForProfileWithOverrides(id, ov); ok {
+				prov = r.s.poolForBindingWithOverrides(id, p, overriddenCfg, ov)
+				cfg = overriddenCfg
+			}
+		}
 		sel.provider, sel.retry = prov, cfg.Retry
 		sel.healthProfileID = healthIDFor(prov, id)
 		return sel, nil
@@ -252,7 +494,17 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 				}
 			}
 		}
-		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
+		var (
+			prov llm.Provider
+			cfg  agent.Config
+			ok   bool
+		)
+		if !ov.IsZero() {
+			prov, cfg, ok = r.s.providerForProfileWithOverrides(sel.profileID, ov)
+		}
+		if !ok {
+			prov, cfg, ok = r.s.providerForProfile(sel.profileID)
+		}
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
 		}
@@ -263,6 +515,18 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	prov, cfg, id, ok := r.s.globalProviderWithProfile()
 	if !ok {
 		return sel, fmt.Errorf("task %s has no available fallback LLM provider: %w", r.taskID, agent.ErrGoalDecompositionNoProvider)
+	}
+	if !ov.IsZero() {
+		if id > 0 {
+			if p, overriddenCfg, ok := r.s.providerForProfileWithOverrides(id, ov); ok {
+				prov = r.s.poolForActiveWithOverrides(id, p, overriddenCfg, ov)
+				cfg = overriddenCfg
+			}
+		} else if cfg.Format != "" && (!cfg.NeedsAPIKey() || cfg.APIKey != "") {
+			if p, ok := r.s.envProviderWithOverrides(cfg, ov); ok {
+				prov = p
+			}
+		}
 	}
 	sel.provider, sel.retry = prov, cfg.Retry
 	sel.healthProfileID = healthIDFor(prov, id)
@@ -352,9 +616,18 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 	}
 }
 
+func (r *taskLLMRuntime) prepareRequest(req llm.CompletionRequest) llm.CompletionRequest {
+	if r != nil && r.compactor && req.Thinking == "" {
+		if _, ok := r.dedicatedCompactorProfile(); !ok {
+			req.Thinking = "disabled"
+		}
+	}
+	return req
+}
+
 func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
-	return streamTaskLLM(ctx, r.taskID, req, r.streamHooks())
+	return streamTaskLLM(ctx, r.taskID, r.prepareRequest(req), r.streamHooks())
 }
 
 // Complete is the non-streaming counterpart of Stream. A non-streaming call is
@@ -364,7 +637,7 @@ func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) 
 // streaming path needs is unnecessary here).
 func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
-	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks())
+	return completeTaskLLM(ctx, r.taskID, r.prepareRequest(req), r.streamHooks())
 }
 
 func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) (llm.Message, string, llm.Usage, error) {
@@ -901,8 +1174,12 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetConstraintInject(s.constraintInjectPlanner) // operation-constraint injection into the planner (configurable, on by default)
 	// cold-digest §7: background compaction of cold nodes. This per-task planner set
 	// (agentsForTask) is exactly what the engine actually drives through the authoritative
-	// resolver, so the Compactor must hook in here. The planner provider goes through task routing (§4: same model as the agent, resolved with the task's LLM chain); compaction uses Complete to generate the body in one shot.
-	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
+	// resolver, so the Compactor must hook in here. The compactor uses either a dedicated
+	// ARTEX_COMPACTOR_PROFILE_ID profile or a clone of plannerRuntime with
+	// Thinking="disabled" and ARTEX_COMPACTOR_EFFORT (default "low"); compaction uses
+	// Complete to generate the body in one shot.
+	compactorRuntime := plannerRuntime.cloneForCompactor()
+	pl.SetCompactor(agent.NewCompactor(compactorRuntime, "task-router"))
 	// RSI shadow mode: select evidence-backed lessons for this task. Off by
 	// default; shadow logs what would be shown, inject appends the block.
 	s.wireTaskLessons(t, wk, pl)
@@ -916,8 +1193,8 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetWebSearch(s.webSearchFor("mainagent"))
 	main.SetSteerWork(s.engine.SteerWork) // steer_work: real-time course correction on running work by a human
 	bundle := &taskAgentBundle{
-		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
-		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
+		runtime: goalRuntime, plannerRuntime: plannerRuntime, compactorRuntime: compactorRuntime,
+		workerRuntime: workerRuntime, mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
 	}
 	s.taskAgents[t.ID] = bundle
 	return bundle
