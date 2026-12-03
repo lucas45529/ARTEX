@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -236,5 +239,129 @@ func TestRunWorkerStepRollsBackClaimWhenBudgetReserveDenied(t *testing.T) {
 	}
 	if got := store.settledState[11]; got != "open" {
 		t.Fatalf("intent #11 settledState = %q, want open (rolled back)", got)
+	}
+}
+
+func TestEngineBudgetRunWorkerDoesNotDoubleCountLiveSpend(t *testing.T) {
+	for _, k := range []string{"ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "120000")
+	e := NewEngine(nil)
+	const taskID = "no-double-count"
+	ctx := context.Background()
+
+	ready := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() {
+		done <- e.budgetRunWorker(ctx, taskID, 1, func(_ context.Context, m *agent.IntentMeter) {
+			m.Record(llm.Usage{InputTokens: 30_000})
+			close(ready)
+			<-release
+		})
+	}()
+	<-ready
+
+	st := e.budgetFor(taskID).State()
+	if st.ActiveWorkers != 1 || st.RawRemaining.Tokens != 90_000 || st.Remaining.Tokens != 70_000 || !st.Dispatch {
+		close(release)
+		<-done
+		t.Fatalf("active worker spend double-counted: %+v, want ActiveWorkers=1 RawRemaining=90000 Remaining=70000 Dispatch=true", st)
+	}
+	// A 2nd worker can still reserve concurrently while worker 1 is running.
+	if !e.budgetReserveWorker(taskID, 2) {
+		close(release)
+		<-done
+		t.Fatal("worker 2 reservation failed while 70k net remained")
+	}
+	e.budgetReleaseWorker(taskID, 2)
+	close(release)
+	if !<-done {
+		t.Fatal("budgetRunWorker returned false")
+	}
+}
+
+func TestEngineBudgetStopAllowsActiveWorkersAboveMarginToFinish(t *testing.T) {
+	for _, k := range []string{"ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "100000")
+	e := NewEngine(nil)
+	ctx := context.Background()
+	task := &Task{ID: "pause-not-abort"}
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	ready := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan bool, 1)
+	var meterPtr atomic.Pointer[agent.IntentMeter]
+	go func() {
+		done <- e.budgetRunWorker(ctx, task.ID, 201, func(_ context.Context, m *agent.IntentMeter) {
+			meterPtr.Store(m)
+			// Spend 60k of 100k: RawRemaining=40k (> 20k margin), Remaining=40k (< 50k estimate) => Dispatch=false.
+			m.Record(llm.Usage{InputTokens: 60_000})
+			close(ready)
+			<-release
+		})
+	}()
+	<-ready
+
+	st := e.budgetFor(task.ID).State()
+	if st.Dispatch || st.ActiveWorkers != 1 || st.RawRemaining.Tokens != 40_000 {
+		close(release)
+		<-done
+		t.Fatalf("unexpected pre-stop state: %+v", st)
+	}
+	if !e.budgetStop(ctx, task) {
+		close(release)
+		<-done
+		t.Fatal("budgetStop must return true to skip spawning new intents while paused")
+	}
+	if e.isSettling(task.ID) {
+		close(release)
+		<-done
+		t.Fatal("budgetStop must not enter settleTask while active workers are running above margin")
+	}
+	if m := meterPtr.Load(); m == nil || m.Exhausted() {
+		close(release)
+		<-done
+		t.Fatal("budgetStop must not mark active worker meter exhausted while raw remaining is above margin")
+	}
+	if !strings.Contains(logBuf.String(), "dispatch paused while 1 active workers finish (raw remaining 40000 tokens /") {
+		close(release)
+		<-done
+		t.Fatalf("expected dispatch paused log line, got:\n%s", logBuf.String())
+	}
+
+	close(release)
+	if !<-done {
+		t.Fatal("budgetRunWorker returned false")
+	}
+
+	// Once ActiveWorkers == 0 (or rawAtMargin), budgetStop enters forced wrap-up.
+	e.settling.Store(task.ID, true) // short-circuit settleTask after markSettling so no DB is needed
+	if !e.budgetStop(ctx, task) {
+		t.Fatal("budgetStop must return true once workers drained without enough budget for another")
+	}
+	if e.budgetFor(task.ID).BeginWrapup() {
+		t.Fatal("BeginWrapup must already have been triggered by budgetStop once ActiveWorkers == 0")
+	}
+
+	// If raw remaining reaches wrap-up margin while a worker is active, budgetStop DOES wrap up.
+	taskRaw := &Task{ID: "raw-at-margin"}
+	if !e.budgetReserveWorker(taskRaw.ID, 301) {
+		t.Fatal("reserve 301 failed")
+	}
+	defer e.budgetReleaseWorker(taskRaw.ID, 301)
+	_, rawMeter := e.budgetIntentFor(ctx, taskRaw.ID, 301)
+	rawMeter.Record(llm.Usage{InputTokens: 80_000}) // raw remaining == 20k margin
+	e.settling.Store(taskRaw.ID, true)
+	if !e.budgetStop(ctx, taskRaw) || !rawMeter.Exhausted() {
+		t.Fatal("budgetStop must force wrap-up once raw remaining reaches wrap-up margin")
 	}
 }

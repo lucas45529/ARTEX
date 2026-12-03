@@ -63,6 +63,13 @@ func (e *Engine) budgetStop(ctx context.Context, t *Task) bool {
 	if st.Dispatch {
 		return false
 	}
+	rawAtMargin := (st.RawRemaining.Tokens != agent.Unlimited && st.RawRemaining.Tokens <= st.Margin.Tokens) ||
+		(st.RawRemaining.Turns != agent.Unlimited && st.RawRemaining.Turns <= st.Margin.Turns)
+	if st.ActiveWorkers > 0 && !rawAtMargin {
+		log.Printf("[budget] task %s dispatch paused while %d active workers finish (raw remaining %d tokens / %d turns)",
+			t.ID, st.ActiveWorkers, st.RawRemaining.Tokens, st.RawRemaining.Turns)
+		return true
+	}
 	if l.BeginWrapup() {
 		log.Printf("[budget] task %s cannot afford another worker (estimate %d tokens / %d turns), forced wrap-up",
 			t.ID, st.Estimate.Tokens, st.Estimate.Turns)
@@ -92,11 +99,18 @@ func (e *Engine) budgetBlocksClaim(taskID string) bool {
 // budgetIntent opens the meter of one worker run: ctx meters its calls and
 // clamps its turns; the returned meter feeds the tool hook. nil = no budget.
 func (e *Engine) budgetIntent(ctx context.Context, taskID string) (context.Context, *agent.IntentMeter) {
+	return e.budgetIntentFor(ctx, taskID, 0)
+}
+
+// budgetIntentFor opens the meter of one worker run for intentID, attaching it
+// to any active worker reservation for intentID so live spend is not
+// double-counted against the reservation's estimated headroom.
+func (e *Engine) budgetIntentFor(ctx context.Context, taskID string, intentID int64) (context.Context, *agent.IntentMeter) {
 	l := e.budgetFor(taskID)
 	if l == nil {
 		return ctx, nil
 	}
-	m := l.StartIntent()
+	m := l.StartIntentFor(intentID)
 	return llmrec.WithUsageSink(agent.WithIntentMeter(ctx, m), m.Record), m
 }
 
@@ -123,7 +137,7 @@ func (e *Engine) budgetRunWorker(ctx context.Context, taskID string, intentID in
 		return false
 	}
 	defer e.budgetReleaseWorker(taskID, intentID)
-	wctx, meter := e.budgetIntent(ctx, taskID)
+	wctx, meter := e.budgetIntentFor(ctx, taskID, intentID)
 	if meter != nil {
 		defer meter.Finish()
 	}

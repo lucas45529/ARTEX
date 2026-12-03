@@ -299,3 +299,113 @@ func TestBudgetWrapupTurnCapOnTokenExhaustion(t *testing.T) {
 		t.Fatalf("token exhausted with 2 turns left: TurnCap(0) = %d, want 2", got)
 	}
 }
+
+func TestBudgetReservationDoesNotDoubleCountLiveSpend(t *testing.T) {
+	l := NewBudgetLedger(NewBudget(120_000, 30), NewBudget(0, 0))
+	if !l.ReserveWorker(1) {
+		t.Fatal("worker 1 reservation failed")
+	}
+	st := l.State()
+	if st.ActiveWorkers != 1 || st.RawRemaining != (Budget{120_000, 30}) || st.Remaining != (Budget{70_000, 20}) {
+		t.Fatalf("before StartIntentFor: %+v", st)
+	}
+
+	m := l.StartIntentFor(1)
+	if got := m.SpentSnapshot(); got != (Spend{}) {
+		t.Fatalf("initial SpentSnapshot = %+v, want zero", got)
+	}
+	// Spend 30k tokens / 4 turns inside worker 1: remaining headroom shrinks by the
+	// same amount, so Remaining must stay at 70k / 20 instead of double-counting.
+	for i := 0; i < 4; i++ {
+		tok := 7_500
+		m.Record(llm.Usage{InputTokens: tok})
+	}
+	if got := m.SpentSnapshot(); got != (Spend{30_000, 4}) {
+		t.Fatalf("SpentSnapshot = %+v, want {30000 4}", got)
+	}
+	st = l.State()
+	if st.ActiveWorkers != 1 || st.RawRemaining != (Budget{90_000, 26}) {
+		t.Fatalf("after partial live spend: ActiveWorkers=%d RawRemaining=%+v", st.ActiveWorkers, st.RawRemaining)
+	}
+	if st.Remaining != (Budget{70_000, 20}) || !st.Dispatch {
+		t.Fatalf("live spend was double-counted: Remaining=%+v Dispatch=%v, want {70000 20} and true", st.Remaining, st.Dispatch)
+	}
+	// A second worker can still be reserved concurrently.
+	if !l.ReserveWorker(2) {
+		t.Fatal("worker 2 reservation should succeed when worker 1 spend is not double-counted")
+	}
+	// Exceeding worker 1's estimate clamps its unspent headroom at 0 (never negative).
+	m.Record(llm.Usage{InputTokens: 30_000}) // worker 1 total: 60k tokens, 5 turns (raw rem = 60k, worker 2 reserves 50k -> net 10k)
+	st = l.State()
+	if st.RawRemaining.Tokens != 60_000 || st.Remaining.Tokens != 10_000 {
+		t.Fatalf("after exceeding est: RawRemaining=%+v Remaining=%+v, want 60000 and 10000", st.RawRemaining, st.Remaining)
+	}
+	l.ReleaseWorker(2)
+	st = l.State()
+	if st.RawRemaining.Tokens != 60_000 || st.Remaining.Tokens != 60_000 {
+		t.Fatalf("after releasing worker 2: RawRemaining=%+v Remaining=%+v, want 60000 and 60000", st.RawRemaining, st.Remaining)
+	}
+
+	// Concurrent State/Record/SpentSnapshot must be race- and deadlock-free.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				m.Record(llm.Usage{InputTokens: 1})
+				_ = m.SpentSnapshot()
+				_ = l.State()
+			}
+		}()
+	}
+	wg.Wait()
+	l.ReleaseWorker(1)
+}
+
+func TestBudgetClampedViableWorkerDispatch(t *testing.T) {
+	// Task budget 2M (margin 100k), finished worker averaged 1.2M tokens and 20 turns,
+	// 800k tokens remain: clamped to MinViableWorker* so dispatch remains enabled.
+	l := NewBudgetLedger(NewBudget(2_000_000, 40), NewBudget(0, 0))
+	wm := l.StartIntent()
+	for i := 0; i < 20; i++ {
+		wm.Record(llm.Usage{InputTokens: 60_000})
+	}
+	wm.Finish()
+	st := l.State()
+	if st.Estimate != (Spend{1_200_000, 20}) {
+		t.Fatalf("estimate = %+v, want {1200000 20}", st.Estimate)
+	}
+	if st.Remaining.Tokens != 800_000 || st.Remaining.Turns != 20 || !st.Dispatch {
+		t.Fatalf("with 800k tokens / 20 turns remaining vs 1.2M/20 estimate: %+v, want Dispatch=true", st)
+	}
+
+	// Exactly Margin.Tokens + MinViableWorkerTokens (100k + 150k = 250k) still dispatches;
+	// 1 token less (149,999 above margin) stops dispatch.
+	spend(l, 550_000) // remaining = 250k tokens, 19 turns (17 above 2-turn margin)
+	if st := l.State(); st.Remaining.Tokens != 250_000 || !st.Dispatch {
+		t.Fatalf("at MinViableWorkerTokens above margin: %+v, want Dispatch=true", st)
+	}
+	spend(l, 1) // remaining = 249,999 tokens -> availTok = 149,999 < 150k
+	if st := l.State(); st.Dispatch || st.AtMargin {
+		t.Fatalf("below MinViableWorkerTokens above margin: %+v, want Dispatch=false and AtMargin=false", st)
+	}
+
+	// Turns dimension also clamps to MinViableWorkerTurns above margin.
+	lt := NewBudgetLedger(NewBudget(2_000_000, 30), NewBudget(0, 0))
+	wt := lt.StartIntent()
+	for i := 0; i < 12; i++ {
+		wt.Record(llm.Usage{InputTokens: 1_000})
+	}
+	wt.Finish() // est = {12000, 12}, margin turns = 2, remaining turns = 18
+	for i := 0; i < 10; i++ {
+		spend(lt, 1_000) // remaining turns = 8 -> availTurns = 6 >= MinViableWorkerTurns(6)
+	}
+	if st := lt.State(); st.Remaining.Turns != 8 || !st.Dispatch {
+		t.Fatalf("at MinViableWorkerTurns above margin: %+v, want Dispatch=true", st)
+	}
+	spend(lt, 1_000) // remaining turns = 7 -> availTurns = 5 < 6
+	if st := lt.State(); st.Dispatch || st.AtMargin {
+		t.Fatalf("below MinViableWorkerTurns above margin: %+v, want Dispatch=false and AtMargin=false", st)
+	}
+}

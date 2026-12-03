@@ -1686,7 +1686,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	// Run budget (off by default): meter this run's calls; its effective budget is
 	// min(intent budget, task remaining above the wrap-up reserve).
-	workCtx, meter := e.budgetIntent(workCtx, t.ID)
+	workCtx, meter := e.budgetIntentFor(workCtx, t.ID, iid)
 	var finishMeterOnce sync.Once
 	finishMeter := func() {
 		if meter != nil {

@@ -30,6 +30,8 @@ const (
 	BudgetMarginMinTurns        = 2      // turn floor of the reserve
 	DefaultWorkerEstimateTokens = 50_000 // one worker run, until a worker of this task finished
 	DefaultWorkerEstimateTurns  = 10
+	MinViableWorkerTokens       = 150_000 // clamp dispatch threshold so large estimates do not prematurely halt
+	MinViableWorkerTurns        = 6
 	BudgetWrapupMaxTurns        = 6 // turn cap during wrap-up when token budget hits exhaustion
 )
 
@@ -101,8 +103,8 @@ type BudgetLedger struct {
 	spent        Spend // planner rounds + worker runs
 	workerRuns   int64
 	workerSpent  Spend
-	reservations map[int64]struct{} // in-flight worker intent IDs
-	wrapup       bool               // the forced wrap-up has started
+	reservations map[int64]*IntentMeter // in-flight worker intent IDs -> live meter (nil until StartIntentFor)
+	wrapup       bool                   // the forced wrap-up has started
 }
 
 // NewBudgetLedger returns nil when no budget is set: callers then change nothing.
@@ -113,7 +115,7 @@ func NewBudgetLedger(task, intent Budget) *BudgetLedger {
 	return &BudgetLedger{
 		task:         task,
 		intent:       intent,
-		reservations: make(map[int64]struct{}),
+		reservations: make(map[int64]*IntentMeter),
 	}
 }
 
@@ -141,17 +143,18 @@ func (l *BudgetLedger) Record(u llm.Usage) {
 
 // BudgetState is one decision snapshot of the task level.
 type BudgetState struct {
-	Task, Remaining, Margin Budget
-	Spent, Estimate         Spend
-	AtMargin                bool // remaining is at or under the wrap-up reserve
-	Dispatch                bool // a new worker may start
+	Task, Remaining, RawRemaining, Margin Budget
+	Spent, Estimate                       Spend
+	ActiveWorkers                         int
+	AtMargin                              bool // remaining is at or under the wrap-up reserve
+	Dispatch                              bool // a new worker may start
 }
 
 // State reports the remaining budget and whether a worker may be dispatched:
 // not once the wrap-up started or the reserve is reached, and not when the
-// remaining budget (net of active in-flight worker reservations) is below one
-// worker's estimated cost (the average of this task's finished worker runs, else
-// the defaults; never above the intent cap).
+// remaining budget (net of active in-flight workers' unspent headroom) is
+// below one worker's estimated cost (the average of this task's finished worker
+// runs, clamped to MinViableWorker* when larger; never above the intent cap).
 func (l *BudgetLedger) State() BudgetState {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -165,16 +168,58 @@ func (l *BudgetLedger) stateLocked() BudgetState {
 		est = Spend{l.workerSpent.Tokens / l.workerRuns, l.workerSpent.Turns / l.workerRuns}
 	}
 	est = Spend{min(est.Tokens, l.intent.Tokens), min(est.Turns, l.intent.Turns)}
-	rem := l.task.Remaining(l.spent)
-	if active := int64(len(l.reservations)); active > 0 {
+	rawRem := l.task.Remaining(l.spent)
+	rem := rawRem
+	if len(l.reservations) > 0 {
+		var reservedTok, reservedTurns int64
+		for _, meter := range l.reservations {
+			if meter == nil {
+				reservedTok += est.Tokens
+				reservedTurns += est.Turns
+				continue
+			}
+			// IntentMeter.spent is guarded by l.mu (already held when meter.l == l);
+			// reading directly avoids re-acquiring l.mu and deadlocking.
+			var mSpent Spend
+			if meter.l == l {
+				mSpent = meter.spent
+			} else {
+				mSpent = meter.SpentSnapshot()
+			}
+			reservedTok += max(est.Tokens-mSpent.Tokens, 0)
+			reservedTurns += max(est.Turns-mSpent.Turns, 0)
+		}
 		rem = Budget{
-			Tokens: left(rem.Tokens, active*est.Tokens),
-			Turns:  left(rem.Turns, active*est.Turns),
+			Tokens: left(rem.Tokens, reservedTok),
+			Turns:  left(rem.Turns, reservedTurns),
 		}
 	}
 	at := (rem.Tokens != Unlimited && rem.Tokens <= m.Tokens) || (rem.Turns != Unlimited && rem.Turns <= m.Turns)
-	return BudgetState{Task: l.task, Remaining: rem, Margin: m, Spent: l.spent, Estimate: est, AtMargin: at,
-		Dispatch: !l.wrapup && !at && rem.Tokens >= est.Tokens && rem.Turns >= est.Turns}
+	// Keep small synthetic budgets (est <= MinViableWorker*) on the direct
+	// rem >= est check; when est is clamped down from a large average, require
+	// MinViableWorker* of headroom above the wrap-up margin.
+	var tokOK, turnsOK bool
+	if est.Tokens > MinViableWorkerTokens {
+		tokOK = left(rem.Tokens, m.Tokens) >= MinViableWorkerTokens
+	} else {
+		tokOK = rem.Tokens >= est.Tokens
+	}
+	if est.Turns > MinViableWorkerTurns {
+		turnsOK = left(rem.Turns, m.Turns) >= MinViableWorkerTurns
+	} else {
+		turnsOK = rem.Turns >= est.Turns
+	}
+	return BudgetState{
+		Task:          l.task,
+		Remaining:     rem,
+		RawRemaining:  rawRem,
+		Margin:        m,
+		Spent:         l.spent,
+		Estimate:      est,
+		ActiveWorkers: len(l.reservations),
+		AtMargin:      at,
+		Dispatch:      !l.wrapup && !at && tokOK && turnsOK,
+	}
 }
 
 // ReserveWorker reserves one worker slot for intentID if the remaining budget
@@ -194,9 +239,9 @@ func (l *BudgetLedger) ReserveWorker(intentID int64) bool {
 		return false
 	}
 	if l.reservations == nil {
-		l.reservations = make(map[int64]struct{})
+		l.reservations = make(map[int64]*IntentMeter)
 	}
-	l.reservations[intentID] = struct{}{}
+	l.reservations[intentID] = nil
 	return true
 }
 
@@ -241,7 +286,32 @@ type IntentMeter struct {
 }
 
 // StartIntent opens the meter of one worker run.
-func (l *BudgetLedger) StartIntent() *IntentMeter { return &IntentMeter{l: l} }
+func (l *BudgetLedger) StartIntent() *IntentMeter { return l.StartIntentFor(0) }
+
+// StartIntentFor opens the meter of one worker run and attaches it to an active
+// reservation for intentID when intentID > 0.
+func (l *BudgetLedger) StartIntentFor(intentID int64) *IntentMeter {
+	m := &IntentMeter{l: l}
+	if l != nil && intentID > 0 {
+		l.mu.Lock()
+		if _, ok := l.reservations[intentID]; ok {
+			l.reservations[intentID] = m
+		}
+		l.mu.Unlock()
+	}
+	return m
+}
+
+// SpentSnapshot returns a concurrency-safe snapshot of the tokens and turns
+// metered by this intent so far.
+func (m *IntentMeter) SpentSnapshot() Spend {
+	if m == nil || m.l == nil {
+		return Spend{}
+	}
+	m.l.mu.Lock()
+	defer m.l.mu.Unlock()
+	return m.spent
+}
 
 // Record meters one worker call into the intent and the task.
 func (m *IntentMeter) Record(u llm.Usage) {
