@@ -258,6 +258,9 @@ func raceDial(ctx context.Context, u *url.URL, insecure bool, tc *actool.ToolCon
 	if u.Port() == "" {
 		hostPort = net.JoinHostPort(u.Hostname(), "443")
 	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() || u.Hostname() == "localhost" {
+		proxy = ""
+	}
 	var conn net.Conn
 	var err error
 	if proxy != "" {

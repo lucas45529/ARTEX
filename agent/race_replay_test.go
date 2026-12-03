@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -51,6 +52,21 @@ func TestRaceReplayHTTP2BurstAndBounds(t *testing.T) {
 	if strings.Contains(res.Flatten(), "Bearer-A") {
 		t.Fatal("credential leaked into result")
 	}
+}
+
+func TestRaceDialLoopbackIgnoresProxy(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	conn, err := raceDial(context.Background(), u, true, &actool.ToolContext{Env: []string{"HTTPS_PROXY=http://127.0.0.1:1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
 }
 
 func TestRaceReplayScopeAndWriteValidation(t *testing.T) {
