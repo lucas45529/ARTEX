@@ -95,6 +95,14 @@ func SeedIntentBudget(taskTimeoutSeconds int, workerRunTimeout time.Duration) ti
 	return DefaultSeedIntentBudget
 }
 
+// FinalSettlementBudget gives the coordinator-driven final planner judgment round
+// a bounded wall-clock budget even after the task deadline has expired.
+const FinalSettlementBudget = 120 * time.Second
+
+// DefaultPlannerRoundTimeout bounds a non-final planner round when neither a
+// task deadline nor an explicit planner round budget is configured.
+const DefaultPlannerRoundTimeout = 600 * time.Second
+
 // clampMaxDuration folds a task deadline into a run's own wall-clock budget.
 //   - ownBudget = the agent's own run_seconds (0 = unlimited).
 //   - Returns eff = the MaxDuration to use (floored at 1s so we never pass ≤0, which
@@ -117,6 +125,31 @@ func clampMaxDuration(deadlineUnix int64, ownBudget time.Duration) (eff time.Dur
 		eff = ownBudget
 	}
 	return eff, clamped
+}
+
+// ClampMaxDurationForClock folds tc into a run's own wall-clock budget. For a
+// coordinator-driven final round (tc.Final), it returns (FinalSettlementBudget, true)
+// — capped by ownBudget only when 0 < ownBudget < FinalSettlementBudget — instead
+// of flooring an already-expired task deadline to 1s.
+func ClampMaxDurationForClock(tc TaskClock, ownBudget time.Duration) (eff time.Duration, clamped bool) {
+	if tc.Final {
+		eff = FinalSettlementBudget
+		if ownBudget > 0 && ownBudget < FinalSettlementBudget {
+			eff = ownBudget
+		}
+		return eff, true
+	}
+	return clampMaxDuration(tc.DeadlineUnix, ownBudget)
+}
+
+// ClampPlannerDuration computes the effective wall-clock duration for a planner
+// round. When tc.Final is false and neither a task deadline nor ownBudget is set,
+// it falls back to DefaultPlannerRoundTimeout with clamped=false.
+func ClampPlannerDuration(tc TaskClock, ownBudget time.Duration) (eff time.Duration, clamped bool) {
+	if !tc.Final && tc.DeadlineUnix <= 0 && ownBudget <= 0 {
+		return DefaultPlannerRoundTimeout, false
+	}
+	return ClampMaxDurationForClock(tc, ownBudget)
 }
 
 func plannerTimeBudgetBlockNow(tc TaskClock) string {
