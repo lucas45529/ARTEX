@@ -19,7 +19,7 @@ func WithShard(ctx context.Context, key string) context.Context {
 
 // ShardKeyFrom returns the key only when sharding is explicitly enabled.
 func ShardKeyFrom(ctx context.Context) string {
-	if !envTrue(os.Getenv(shardingEnv)) {
+	if ctx == nil || !envTrue(os.Getenv(shardingEnv)) {
 		return ""
 	}
 	key, _ := ctx.Value(shardKey{}).(string)

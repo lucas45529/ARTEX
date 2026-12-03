@@ -762,3 +762,54 @@ func TestHasGlobalDestructiveOpBenignAuthResetCompounds(t *testing.T) {
 		t.Fatalf("expected concurrent deferred ExecuteExtraTool(WebFetch POST) blocked by intent #1, got %v", err)
 	}
 }
+
+func TestWaitForMutationLeaseImmediateWakeupOnRelease(t *testing.T) {
+	g := NewStatefulTargetGuard()
+	g.RecordBaseline("task-1", "api.lab.local")
+	if ok, _ := g.AcquireMutationLeaseForRoute("task-1", "api.lab.local", "/api", 1); !ok {
+		t.Fatal("initial lease acquire failed")
+	}
+
+	done := make(chan WaitLeaseResult, 1)
+	start := time.Now()
+	go func() {
+		// Use a very large pollInterval (5s) so only the broadcast channel can wake up promptly.
+		done <- g.WaitForMutationLeaseForRoute(context.Background(), "task-1", "api.lab.local", "/api", 2, 5*time.Second, 5*time.Second)
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	g.ReleaseIntent("task-1", 1)
+
+	select {
+	case res := <-done:
+		elapsed := time.Since(start)
+		if !res.Acquired || res.HolderIntentID != 2 {
+			t.Fatalf("expected immediate acquire by intent #2, got %+v", res)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("wait took %v despite ReleaseIntent broadcast (pollInterval=5s)", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitForMutationLeaseForRoute did not wake up promptly after ReleaseIntent")
+	}
+}
+
+func TestLeaseConflictErrorIncludesRoutePrefixHint(t *testing.T) {
+	g := NewStatefulTargetGuard()
+	g.RecordBaseline("task-1", "target.lab.local")
+	ctx1 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 1)
+	ctx2 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 2)
+
+	postItems := json.RawMessage(`{"command":"curl -X POST https://target.lab.local/api/v1/items -d '{}'"}`)
+	if err := CheckStatefulTool(ctx1, "Bash", postItems, "", ""); err != nil {
+		t.Fatalf("initial mutation failed: %v", err)
+	}
+	err := CheckStatefulTool(ctx2, "Bash", postItems, "", "")
+	if err == nil {
+		t.Fatal("expected conflict error")
+	}
+	want := `wait_for_lease(host="target.lab.local", route_prefix="/api")`
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected error %q to contain %q", err.Error(), want)
+	}
+}

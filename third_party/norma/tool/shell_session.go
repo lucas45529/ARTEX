@@ -80,6 +80,11 @@ func (s *ptySession) setReadCursor(c int64) {
 	s.readCur = c
 	s.mu.Unlock()
 }
+func (s *ptySession) totalBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.total
+}
 
 // --- ring buffer + output ---
 
@@ -366,7 +371,7 @@ func (m *Manager) readLoop(s *ptySession) {
 // task-notification with the tail, so the model is woken between turns to review it.
 func (m *Manager) dispatchWaiter(s *ptySession, quiet, grace, timeout time.Duration) {
 	by := s.waitComplete(m.rootCtx, quiet, grace, timeout, s.prompt, "")
-	from := s.total - 4096
+	from := s.totalBytes() - 4096
 	if from < 0 {
 		from = 0
 	}
@@ -397,7 +402,7 @@ func (m *Manager) monitorWaiter(s *ptySession, pats []*regexp.Regexp) {
 		case <-m.rootCtx.Done():
 			return
 		case <-s.done:
-			from := s.total - 4096
+			from := s.totalBytes() - 4096
 			if from < 0 {
 				from = 0
 			}
