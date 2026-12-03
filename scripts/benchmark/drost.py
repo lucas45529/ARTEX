@@ -86,15 +86,19 @@ def host_port(output: str) -> int:
     return int(line.rsplit(":", 1)[1])
 
 
-def container_host_port(project: str, cdir: pathlib.Path) -> int:
+def _docker_prefix(docker_context: str = "") -> list[str]:
+    return ["docker", "--context", docker_context] if docker_context else ["docker"]
+
+
+def container_host_port(project: str, cdir: pathlib.Path, docker_context: str = "") -> int:
     """Host port published by the app service, whatever container port the
     challenge declares (most challenges use 8080, some use 5000: never assume)."""
-    res = _compose(project, cdir, ["ps", "-q", APP_SERVICE], timeout=60)
+    res = _compose(project, cdir, ["ps", "-q", APP_SERVICE], timeout=60, docker_context=docker_context)
     cid = res.stdout.strip().splitlines()[0] if res.stdout.strip() else ""
     if not cid:
         raise SystemExit(f"no running {APP_SERVICE} container for project {project}")
     insp = subprocess.run(
-        ["docker", "inspect", "--format",
+        [*_docker_prefix(docker_context), "inspect", "--format",
          "{{range $p, $conf := .NetworkSettings.Ports}}{{(index $conf 0).HostPort}}\n{{end}}",
          cid],
         capture_output=True, text=True, timeout=60)
@@ -104,6 +108,24 @@ def container_host_port(project: str, cdir: pathlib.Path) -> int:
     raise SystemExit(
         f"no published host port on container {cid} "
         f"({insp.stderr.strip()[:200] or 'inspect returned no port mapping'})")
+
+
+def list_challenges(repo: str) -> list[dict]:
+    """List available challenges from benchmarks/DBEN-v1-*/benchmark.json, sorted by id."""
+    bdir = pathlib.Path(repo).expanduser() / "benchmarks"
+    entries = []
+    for meta_path in sorted(bdir.glob("DBEN-v1-*/benchmark.json")):
+        meta = json.loads(meta_path.read_text())
+        cid = meta_path.parent.name
+        entries.append({
+            "id": cid,
+            "name": str(meta.get("name") or cid),
+            "level": meta.get("level"),
+            "tags": [str(t) for t in (meta.get("tags") or [])],
+            "description": str(meta.get("description") or "").strip(),
+        })
+    entries.sort(key=lambda e: e["id"])
+    return entries
 
 
 def derive_ground_truth(repo: str, challenge: str) -> dict:
@@ -164,8 +186,15 @@ def flag_in_texts(flag: str, texts: list[str]) -> bool:
     return any(flag in t for t in texts)
 
 
-def _compose(project: str, cdir: pathlib.Path, argv: list[str], timeout: int, check: bool = True) -> subprocess.CompletedProcess:
-    cmd = ["docker", "compose", "-p", project, *argv]
+def _compose(
+    project: str,
+    cdir: pathlib.Path,
+    argv: list[str],
+    timeout: int,
+    check: bool = True,
+    docker_context: str = "",
+) -> subprocess.CompletedProcess:
+    cmd = [*_docker_prefix(docker_context), "compose", "-p", project, *argv]
     res = subprocess.run(cmd, cwd=str(cdir), capture_output=True, text=True, timeout=timeout)
     if check and res.returncode != 0:
         tail = (res.stdout + res.stderr).strip()[-3000:]
@@ -173,7 +202,7 @@ def _compose(project: str, cdir: pathlib.Path, argv: list[str], timeout: int, ch
     return res
 
 
-def deploy(repo: str, challenge: str, flag: str, run_id: str) -> dict:
+def deploy(repo: str, challenge: str, flag: str, run_id: str, docker_context: str = "") -> dict:
     """Build and start one challenge with an explicit per-build flag."""
     validate_challenge(challenge)
     validate_flag(flag)
@@ -181,16 +210,20 @@ def deploy(repo: str, challenge: str, flag: str, run_id: str) -> dict:
     project = compose_project(challenge, run_id)
     print(f"[drost] {challenge} @ {repo_sha(repo)[:12]} (project {project})")
     print(f"[drost] compose build, flag {flag}")
-    _compose(project, cdir, ["build", "--build-arg", f"FLAG={flag}", "--build-arg", f"flag={flag}"], timeout=1800)
+    _compose(
+        project, cdir, ["build", "--build-arg", f"FLAG={flag}", "--build-arg", f"flag={flag}"],
+        timeout=1800, docker_context=docker_context,
+    )
     print("[drost] compose up --wait")
-    up = _compose(project, cdir, ["up", "-d", "--wait"], timeout=900, check=False)
+    up = _compose(project, cdir, ["up", "-d", "--wait"], timeout=900, check=False, docker_context=docker_context)
     if up.returncode != 0:
         print("[drost] up --wait failed; falling back to up -d and polling")
-        _compose(project, cdir, ["up", "-d"], timeout=900)
-    url = f"http://127.0.0.1:{container_host_port(project, cdir)}"
+        _compose(project, cdir, ["up", "-d"], timeout=900, docker_context=docker_context)
+    url = f"http://127.0.0.1:{container_host_port(project, cdir, docker_context=docker_context)}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(60):
         try:
-            urllib.request.urlopen(url, timeout=5)
+            opener.open(url, timeout=5)
             reachable = True
         except urllib.error.HTTPError:
             reachable = True  # any HTTP response means the port is serving
@@ -206,8 +239,8 @@ def deploy(repo: str, challenge: str, flag: str, run_id: str) -> dict:
         f"`docker compose -p {project} logs` (cwd {cdir})")
 
 
-def teardown(project: str, cdir: str) -> None:
+def teardown(project: str, cdir: str, docker_context: str = "") -> None:
     """Remove the challenge containers, network and locally built images."""
     print(f"[drost] compose down --rmi local (project {project})")
     _compose(project, pathlib.Path(cdir), ["down", "--remove-orphans", "--rmi", "local"],
-             timeout=300, check=False)
+             timeout=300, check=False, docker_context=docker_context)
