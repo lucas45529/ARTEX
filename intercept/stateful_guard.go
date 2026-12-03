@@ -22,6 +22,10 @@ const (
 	// StatefulLeaseTTLEnv sets the heartbeat inactivity TTL in integer seconds
 	// before a held mutation lease becomes stale and reclaimable (default 900).
 	StatefulLeaseTTLEnv = "ARTEX_STATEFUL_LEASE_TTL_S"
+	// StatefulIdleReleaseEnv sets the idle-mutation release window in integer
+	// seconds before a lease holder with no mutating calls may be preempted
+	// by a sibling intent (default 120).
+	StatefulIdleReleaseEnv = "ARTEX_STATEFUL_IDLE_RELEASE_S"
 	// DefaultStatefulLeaseTTL is 900s (15m): provides a 300s safety margin over
 	// Norma's 600s maximum Bash tool timeout so a single legitimate long tool
 	// call cannot lose its lease mid-call while a pathological hang (ignoring
@@ -31,6 +35,7 @@ const (
 	// past the 900s TTL, another intent may take over the lease; any subsequent
 	// mutation call from the old holder is rejected once the new holder owns it.
 	DefaultStatefulLeaseTTL    = 900 * time.Second
+	DefaultStatefulIdleRelease = 120 * time.Second
 	maxStatefulLeaseTTLSeconds = 86400 // 24h cap to prevent time.Duration overflow
 
 	DefaultLeaseWait = 120 * time.Second
@@ -49,38 +54,56 @@ func StatefulGuardEnabled() bool {
 	}
 }
 
+func parsePositiveSecondsEnv(envKey string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return fallback
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil || secs <= 0 || secs > maxStatefulLeaseTTLSeconds {
+		return fallback
+	}
+	return time.Duration(secs) * time.Second
+}
+
 // StatefulLeaseTTL returns the mutation-lease heartbeat TTL configured via
 // ARTEX_STATEFUL_LEASE_TTL_S (integer seconds), defaulting to 900s.
 // Zero, negative, non-numeric, or oversized values (>86400s) fall back safely
 // to DefaultStatefulLeaseTTL without disabling the guard or overflowing.
 func StatefulLeaseTTL() time.Duration {
-	raw := strings.TrimSpace(os.Getenv(StatefulLeaseTTLEnv))
-	if raw == "" {
-		return DefaultStatefulLeaseTTL
-	}
-	secs, err := strconv.Atoi(raw)
-	if err != nil || secs <= 0 || secs > maxStatefulLeaseTTLSeconds {
-		return DefaultStatefulLeaseTTL
-	}
-	return time.Duration(secs) * time.Second
+	return parsePositiveSecondsEnv(StatefulLeaseTTLEnv, DefaultStatefulLeaseTTL)
 }
 
-// LeaseStatus describes an active (or stale) per-host mutation lease.
+// StatefulIdleRelease returns the idle-mutation release window configured via
+// ARTEX_STATEFUL_IDLE_RELEASE_S (integer seconds), defaulting to 120s.
+// Zero, negative, non-numeric, or oversized values (>86400s) fall back safely
+// to DefaultStatefulIdleRelease.
+func StatefulIdleRelease() time.Duration {
+	return parsePositiveSecondsEnv(StatefulIdleReleaseEnv, DefaultStatefulIdleRelease)
+}
+
+// LeaseStatus describes an active (or stale/idle-releasable) per-(host, routePrefix) mutation lease.
 type LeaseStatus struct {
 	Host                    string    `json:"host"`
+	RoutePrefix             string    `json:"route_prefix,omitempty"`
 	HolderIntentID          int64     `json:"holder_intent_id"`
 	AcquiredAt              time.Time `json:"acquired_at"`
 	AgeSeconds              int64     `json:"age_seconds"`
 	LastHeartbeat           time.Time `json:"last_heartbeat"`
 	LastHeartbeatAgeSeconds int64     `json:"last_heartbeat_age_seconds"`
+	LastMutation            time.Time `json:"last_mutation,omitempty"`
+	LastMutationAgeSeconds  int64     `json:"last_mutation_age_seconds"`
 	TTLSeconds              int64     `json:"ttl_seconds"`
+	IdleReleaseSeconds      int64     `json:"idle_release_seconds,omitempty"`
 	Stale                   bool      `json:"stale"`
+	IdleReleasable          bool      `json:"idle_releasable,omitempty"`
 }
 
 // WaitLeaseResult is returned by WaitForMutationLease / the wait_for_lease tool.
 type WaitLeaseResult struct {
 	Acquired                bool   `json:"acquired"`
 	Host                    string `json:"host"`
+	RoutePrefix             string `json:"route_prefix,omitempty"`
 	HolderIntentID          int64  `json:"holder_intent_id"`
 	WaitedSeconds           int64  `json:"waited_s"`
 	LastHeartbeatAgeSeconds int64  `json:"last_heartbeat_age_s"`
@@ -89,9 +112,18 @@ type WaitLeaseResult struct {
 }
 
 type mutationLease struct {
-	intentID   int64
-	acquiredAt time.Time
-	lastBeat   time.Time
+	intentID     int64
+	acquiredAt   time.Time
+	lastBeat     time.Time
+	lastMutation time.Time
+}
+
+// HostRoute identifies a canonical target host and route prefix (first URL path
+// segment such as "/api", "/basket", "/rest", "/" for root, or "*" for
+// host-wide global/destructive ops).
+type HostRoute struct {
+	Host        string
+	RoutePrefix string
 }
 
 // StatefulTargetGuard enforces two per-(task, host) safety invariants on
@@ -99,14 +131,18 @@ type mutationLease struct {
 //  1. Pre-mutation baseline gate: any mutating HTTP call is refused until at
 //     least one read-only GET/HEAD call to that task+host has completed.
 //  2. Mutation lease: only one intent per task may hold the mutation lease for
-//     a given host at a time (scoped to the intent run, kept alive by tool
-//     heartbeats up to ARTEX_STATEFUL_LEASE_TTL_S); read-only calls remain parallel.
+//     a given (host, routePrefix) at a time (or host-wide "*" for global ops
+//     like reset/drop/flush). Leases are kept alive by tool heartbeats up to
+//     ARTEX_STATEFUL_LEASE_TTL_S and allow preemption after
+//     DefaultStatefulIdleRelease (120s) without mutating calls; read-only calls
+//     remain parallel.
 type StatefulTargetGuard struct {
-	mu        sync.Mutex
-	leases    map[string]mutationLease // taskID+"\x00"+host -> lease entry
-	baselines map[string]bool          // taskID+"\x00"+host -> true once read-only GET completed
-	now       func() time.Time
-	ttl       time.Duration
+	mu          sync.Mutex
+	leases      map[string]mutationLease // taskID+"\x00"+host+"\x00"+routePrefix -> lease entry
+	baselines   map[string]bool          // taskID+"\x00"+host -> true once read-only GET completed
+	now         func() time.Time
+	ttl         time.Duration
+	idleRelease time.Duration
 }
 
 func NewStatefulTargetGuard() *StatefulTargetGuard {
@@ -137,6 +173,16 @@ func (g *StatefulTargetGuard) SetTTL(d time.Duration) {
 	g.mu.Unlock()
 }
 
+// SetIdleRelease overrides the idle-mutation release window on this guard instance (0 = read env).
+func (g *StatefulTargetGuard) SetIdleRelease(d time.Duration) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.idleRelease = d
+	g.mu.Unlock()
+}
+
 func (g *StatefulTargetGuard) clockNow() time.Time {
 	if g.now != nil {
 		return g.now().UTC()
@@ -151,6 +197,13 @@ func (g *StatefulTargetGuard) effectiveTTL() time.Duration {
 	return StatefulLeaseTTL()
 }
 
+func (g *StatefulTargetGuard) effectiveIdleRelease() time.Duration {
+	if g != nil && g.idleRelease > 0 {
+		return g.idleRelease
+	}
+	return StatefulIdleRelease()
+}
+
 // EffectiveTTL returns the heartbeat TTL currently applied by this guard.
 func (g *StatefulTargetGuard) EffectiveTTL() time.Duration {
 	if g == nil {
@@ -159,6 +212,16 @@ func (g *StatefulTargetGuard) EffectiveTTL() time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.effectiveTTL()
+}
+
+// EffectiveIdleRelease returns the idle-mutation release window currently applied by this guard.
+func (g *StatefulTargetGuard) EffectiveIdleRelease() time.Duration {
+	if g == nil {
+		return StatefulIdleRelease()
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.effectiveIdleRelease()
 }
 
 type statefulGuardKey struct{}
@@ -196,8 +259,65 @@ func canonicalHost(host string) string {
 	return strings.TrimSuffix(h, ".")
 }
 
+func canonicalRoutePrefix(route string) string {
+	r := strings.TrimSpace(route)
+	if r == "" || r == "*" {
+		return "*"
+	}
+	if i := strings.IndexAny(r, "?#"); i >= 0 {
+		r = r[:i]
+	}
+	trimmed := strings.TrimLeft(r, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	seg, _, _ := strings.Cut(trimmed, "/")
+	return "/" + strings.ToLower(seg)
+}
+
 func canonicalGuardKey(taskID, host string) string {
 	return taskID + "\x00" + canonicalHost(host)
+}
+
+func canonicalLeaseKey(taskID, host, routePrefix string) string {
+	return canonicalGuardKey(taskID, host) + "\x00" + canonicalRoutePrefix(routePrefix)
+}
+
+func routesConflict(a, b string) bool {
+	ca, cb := canonicalRoutePrefix(a), canonicalRoutePrefix(b)
+	return ca == cb || ca == "*" || cb == "*"
+}
+
+// RoutesConflict reports whether two route prefixes overlap for mutation leasing.
+func RoutesConflict(a, b string) bool {
+	return routesConflict(a, b)
+}
+
+var globalDestructiveOpRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(reset|drop|flush)(?:[^a-z0-9]|$)`)
+
+// HasGlobalDestructiveOp reports whether text references an explicitly global or
+// destructive operation (such as reset, drop, or flush) requiring a host-wide lease.
+func HasGlobalDestructiveOp(text string) bool {
+	return globalDestructiveOpRe.MatchString(text)
+}
+
+// RoutePrefixForURL extracts the canonical first-segment route prefix for rawURL
+// (e.g. "/api", "/basket", "/rest", or "/" for root), falling back to "*" when
+// the URL specifies an explicitly global/destructive op (reset/drop/flush) or
+// cannot be parsed.
+func RoutePrefixForURL(rawURL string) string {
+	cleaned := strings.TrimRight(strings.TrimSpace(rawURL), `.,;:`)
+	if cleaned == "" {
+		return "*"
+	}
+	if HasGlobalDestructiveOp(cleaned) {
+		return "*"
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil || u.Hostname() == "" {
+		return "*"
+	}
+	return canonicalRoutePrefix("/" + strings.TrimLeft(u.Path, "/"))
 }
 
 func nonNegDuration(d time.Duration) time.Duration {
@@ -207,18 +327,28 @@ func nonNegDuration(d time.Duration) time.Duration {
 	return d
 }
 
-func buildLeaseStatus(host string, entry mutationLease, now time.Time, ttl time.Duration) LeaseStatus {
+func buildLeaseStatus(host, routePrefix string, entry mutationLease, now time.Time, ttl, idleRelease time.Duration) LeaseStatus {
 	heldAge := nonNegDuration(now.Sub(entry.acquiredAt))
 	beatAge := nonNegDuration(now.Sub(entry.lastBeat))
+	lastMut := entry.lastMutation
+	if lastMut.IsZero() {
+		lastMut = entry.acquiredAt
+	}
+	idleAge := nonNegDuration(now.Sub(lastMut))
 	return LeaseStatus{
 		Host:                    canonicalHost(host),
+		RoutePrefix:             canonicalRoutePrefix(routePrefix),
 		HolderIntentID:          entry.intentID,
 		AcquiredAt:              entry.acquiredAt.UTC(),
 		AgeSeconds:              int64(heldAge / time.Second),
 		LastHeartbeat:           entry.lastBeat.UTC(),
 		LastHeartbeatAgeSeconds: int64(beatAge / time.Second),
+		LastMutation:            lastMut.UTC(),
+		LastMutationAgeSeconds:  int64(idleAge / time.Second),
 		TTLSeconds:              int64(ttl / time.Second),
+		IdleReleaseSeconds:      int64(idleRelease / time.Second),
 		Stale:                   beatAge >= ttl,
+		IdleReleasable:          idleAge >= idleRelease,
 	}
 }
 
@@ -245,62 +375,180 @@ func (g *StatefulTargetGuard) HasBaseline(taskID, host string) bool {
 	return ok
 }
 
-// AcquireMutationLease acquires the per-(taskID, host) mutation lease for
-// intentID (re-entrant for the same intentID). Returns false and the holding
-// intentID if another non-stale intent currently holds the lease.
+// AcquireMutationLease acquires the host-wide ("*") mutation lease for
+// (taskID, host, intentID). Returns false and the holding intentID if another
+// active (non-stale, non-idle-released) intent holds a conflicting lease.
 func (g *StatefulTargetGuard) AcquireMutationLease(taskID, host string, intentID int64) (bool, int64) {
-	ok, status := g.AcquireMutationLeaseStatus(taskID, host, intentID)
+	ok, status := g.AcquireMutationLeaseStatusForRoute(taskID, host, "*", intentID)
+	return ok, status.HolderIntentID
+}
+
+// AcquireMutationLeaseForRoute acquires the per-(taskID, host, routePrefix)
+// mutation lease for intentID.
+func (g *StatefulTargetGuard) AcquireMutationLeaseForRoute(taskID, host, routePrefix string, intentID int64) (bool, int64) {
+	ok, status := g.AcquireMutationLeaseStatusForRoute(taskID, host, routePrefix, intentID)
 	return ok, status.HolderIntentID
 }
 
 // AcquireMutationLeaseStatus behaves like AcquireMutationLease and also returns
 // the full LeaseStatus for diagnostics and conflict reporting.
 func (g *StatefulTargetGuard) AcquireMutationLeaseStatus(taskID, host string, intentID int64) (bool, LeaseStatus) {
+	return g.AcquireMutationLeaseStatusForRoute(taskID, host, "*", intentID)
+}
+
+// AcquireMutationLeaseStatusForRoute acquires the per-(taskID, host, routePrefix)
+// mutation lease for intentID (re-entrant for the same intentID). Route-scoped
+// leases (e.g. "/api", "/basket", "/rest") do not conflict with each other; "*"
+// conflicts with every route on that host. Conflicting leases whose heartbeat
+// exceeded TTL or whose last mutation exceeded idleRelease are preempted.
+func (g *StatefulTargetGuard) AcquireMutationLeaseStatusForRoute(taskID, host, routePrefix string, intentID int64) (bool, LeaseStatus) {
 	if g == nil || taskID == "" || strings.TrimSpace(host) == "" || intentID <= 0 {
 		return true, LeaseStatus{}
 	}
-	chost := canonicalHost(host)
-	key := taskID + "\x00" + chost
+	return g.acquireMutationLeasesForRoutes(taskID, []HostRoute{{Host: host, RoutePrefix: routePrefix}}, intentID)
+}
+
+func (g *StatefulTargetGuard) acquireMutationLeasesForRoutes(taskID string, routes []HostRoute, intentID int64) (bool, LeaseStatus) {
+	if g == nil || taskID == "" || intentID <= 0 || len(routes) == 0 {
+		return true, LeaseStatus{}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.clockNow()
 	ttl := g.effectiveTTL()
+	idleRelease := g.effectiveIdleRelease()
 
-	if entry, ok := g.leases[key]; ok && entry.intentID != 0 {
-		if entry.intentID == intentID {
+	type preemptCandidate struct {
+		key         string
+		host        string
+		route       string
+		entry       mutationLease
+		beatAge     time.Duration
+		idleAge     time.Duration
+		staleByBeat bool
+	}
+	var toPreempt []preemptCandidate
+	preemptSeen := map[string]bool{}
+	var selfRefresh []string
+
+	for _, hr := range routes {
+		chost := canonicalHost(hr.Host)
+		croute := canonicalRoutePrefix(hr.RoutePrefix)
+		if chost == "" {
+			continue
+		}
+		hostPrefix := canonicalGuardKey(taskID, chost) + "\x00"
+		for k, entry := range g.leases {
+			if !strings.HasPrefix(k, hostPrefix) || entry.intentID == 0 {
+				continue
+			}
+			heldRoute := canonicalRoutePrefix(strings.TrimPrefix(k, hostPrefix))
+			if !routesConflict(heldRoute, croute) {
+				continue
+			}
+			if entry.intentID == intentID {
+				selfRefresh = append(selfRefresh, k)
+				continue
+			}
+			beatAge := nonNegDuration(now.Sub(entry.lastBeat))
+			lastMut := entry.lastMutation
+			if lastMut.IsZero() {
+				lastMut = entry.acquiredAt
+			}
+			idleAge := nonNegDuration(now.Sub(lastMut))
+			if beatAge < ttl && idleAge < idleRelease {
+				return false, buildLeaseStatus(chost, heldRoute, entry, now, ttl, idleRelease)
+			}
+			if !preemptSeen[k] {
+				preemptSeen[k] = true
+				toPreempt = append(toPreempt, preemptCandidate{
+					key:         k,
+					host:        chost,
+					route:       heldRoute,
+					entry:       entry,
+					beatAge:     beatAge,
+					idleAge:     idleAge,
+					staleByBeat: beatAge >= ttl,
+				})
+			}
+		}
+	}
+
+	for _, p := range toPreempt {
+		heldAge := nonNegDuration(now.Sub(p.entry.acquiredAt))
+		if p.staleByBeat {
+			slog.Warn("[stateful-guard] taking over stale mutation lease",
+				"task_id", taskID,
+				"host", p.host,
+				"route_prefix", p.route,
+				"old_holder_intent_id", p.entry.intentID,
+				"new_holder_intent_id", intentID,
+				"held_age_s", int64(heldAge/time.Second),
+				"last_heartbeat_age_s", int64(p.beatAge/time.Second),
+				"ttl_s", int64(ttl/time.Second),
+			)
+		} else {
+			slog.Warn("[stateful-guard] preempting idle mutation lease",
+				"task_id", taskID,
+				"host", p.host,
+				"route_prefix", p.route,
+				"old_holder_intent_id", p.entry.intentID,
+				"new_holder_intent_id", intentID,
+				"held_age_s", int64(heldAge/time.Second),
+				"idle_mutation_age_s", int64(p.idleAge/time.Second),
+				"idle_release_s", int64(idleRelease/time.Second),
+			)
+		}
+		delete(g.leases, p.key)
+	}
+
+	for _, k := range selfRefresh {
+		if entry, ok := g.leases[k]; ok && entry.intentID == intentID {
 			entry.lastBeat = now
-			g.leases[key] = entry
-			return true, buildLeaseStatus(chost, entry, now, ttl)
+			entry.lastMutation = now
+			g.leases[k] = entry
 		}
-		beatAge := nonNegDuration(now.Sub(entry.lastBeat))
-		if beatAge < ttl {
-			return false, buildLeaseStatus(chost, entry, now, ttl)
-		}
-		heldAge := nonNegDuration(now.Sub(entry.acquiredAt))
-		slog.Warn("[stateful-guard] taking over stale mutation lease",
-			"task_id", taskID,
-			"host", chost,
-			"old_holder_intent_id", entry.intentID,
-			"new_holder_intent_id", intentID,
-			"held_age_s", int64(heldAge/time.Second),
-			"last_heartbeat_age_s", int64(beatAge/time.Second),
-			"ttl_s", int64(ttl/time.Second),
-		)
 	}
 
-	entry := mutationLease{
-		intentID:   intentID,
-		acquiredAt: now,
-		lastBeat:   now,
+	var lastStatus LeaseStatus
+	for _, hr := range routes {
+		chost := canonicalHost(hr.Host)
+		croute := canonicalRoutePrefix(hr.RoutePrefix)
+		if chost == "" {
+			continue
+		}
+		key := canonicalLeaseKey(taskID, chost, croute)
+		entry, ok := g.leases[key]
+		if ok && entry.intentID == intentID {
+			entry.lastBeat = now
+			entry.lastMutation = now
+		} else {
+			entry = mutationLease{
+				intentID:     intentID,
+				acquiredAt:   now,
+				lastBeat:     now,
+				lastMutation: now,
+			}
+		}
+		g.leases[key] = entry
+		lastStatus = buildLeaseStatus(chost, croute, entry, now, ttl, idleRelease)
 	}
-	g.leases[key] = entry
-	return true, buildLeaseStatus(chost, entry, now, ttl)
+	return true, lastStatus
 }
 
 // WaitForMutationLease polls the internal guard (never the network) until the
-// lease for (taskID, host) is free/stale/acquired by intentID or maxWait expires.
+// host-wide lease for (taskID, host) is free/stale/idle-released/acquired by
+// intentID or maxWait expires.
 func (g *StatefulTargetGuard) WaitForMutationLease(ctx context.Context, taskID, host string, intentID int64, maxWait, pollInterval time.Duration) WaitLeaseResult {
+	return g.WaitForMutationLeaseForRoute(ctx, taskID, host, "*", intentID, maxWait, pollInterval)
+}
+
+// WaitForMutationLeaseForRoute polls the internal guard (never the network)
+// until the lease for (taskID, host, routePrefix) is free/stale/idle-released/acquired
+// by intentID or maxWait expires.
+func (g *StatefulTargetGuard) WaitForMutationLeaseForRoute(ctx context.Context, taskID, host, routePrefix string, intentID int64, maxWait, pollInterval time.Duration) WaitLeaseResult {
 	chost := canonicalHost(host)
+	croute := canonicalRoutePrefix(routePrefix)
 	if maxWait <= 0 {
 		maxWait = DefaultLeaseWait
 	}
@@ -318,6 +566,7 @@ func (g *StatefulTargetGuard) WaitForMutationLease(ctx context.Context, taskID, 
 		return WaitLeaseResult{
 			Acquired:       true,
 			Host:           chost,
+			RoutePrefix:    croute,
 			HolderIntentID: intentID,
 			TTLSeconds:     ttlS,
 		}
@@ -336,10 +585,11 @@ func (g *StatefulTargetGuard) WaitForMutationLease(ctx context.Context, taskID, 
 
 	tryOnce := func() (WaitLeaseResult, bool) {
 		if intentID > 0 {
-			ok, st := g.AcquireMutationLeaseStatus(taskID, chost, intentID)
+			ok, st := g.AcquireMutationLeaseStatusForRoute(taskID, chost, croute, intentID)
 			return WaitLeaseResult{
 				Acquired:                ok,
 				Host:                    chost,
+				RoutePrefix:             st.RoutePrefix,
 				HolderIntentID:          st.HolderIntentID,
 				WaitedSeconds:           elapsedSeconds(),
 				LastHeartbeatAgeSeconds: st.LastHeartbeatAgeSeconds,
@@ -349,24 +599,31 @@ func (g *StatefulTargetGuard) WaitForMutationLease(ctx context.Context, taskID, 
 		}
 		sts := g.LeaseStatuses(taskID, chost)
 		ttlS := int64(g.EffectiveTTL() / time.Second)
-		if len(sts) == 0 {
-			return WaitLeaseResult{
-				Acquired:      true,
-				Host:          chost,
-				WaitedSeconds: elapsedSeconds(),
-				TTLSeconds:    ttlS,
-			}, true
+		for _, st := range sts {
+			if !routesConflict(st.RoutePrefix, croute) {
+				continue
+			}
+			reclaimable := st.Stale || st.IdleReleasable
+			if !reclaimable {
+				return WaitLeaseResult{
+					Acquired:                false,
+					Host:                    chost,
+					RoutePrefix:             st.RoutePrefix,
+					HolderIntentID:          st.HolderIntentID,
+					WaitedSeconds:           elapsedSeconds(),
+					LastHeartbeatAgeSeconds: st.LastHeartbeatAgeSeconds,
+					TTLSeconds:              st.TTLSeconds,
+					Stale:                   st.Stale,
+				}, false
+			}
 		}
-		st := sts[0]
 		return WaitLeaseResult{
-			Acquired:                st.Stale,
-			Host:                    chost,
-			HolderIntentID:          st.HolderIntentID,
-			WaitedSeconds:           elapsedSeconds(),
-			LastHeartbeatAgeSeconds: st.LastHeartbeatAgeSeconds,
-			TTLSeconds:              st.TTLSeconds,
-			Stale:                   st.Stale,
-		}, st.Stale
+			Acquired:      true,
+			Host:          chost,
+			RoutePrefix:   croute,
+			WaitedSeconds: elapsedSeconds(),
+			TTLSeconds:    ttlS,
+		}, true
 	}
 
 	for {
@@ -400,7 +657,9 @@ func (g *StatefulTargetGuard) clockNowSnapshot() time.Time {
 }
 
 // Heartbeat refreshes lastBeat on all active mutation leases currently held by
-// (taskID, intentID). Does nothing for hosts held by a different intent.
+// (taskID, intentID). Does nothing for leases held by a different intent, and
+// deliberately does NOT refresh lastMutation so read-only calls do not starve
+// sibling workers past DefaultStatefulIdleRelease.
 func (g *StatefulTargetGuard) Heartbeat(taskID string, intentID int64) {
 	if g == nil || taskID == "" || intentID <= 0 {
 		return
@@ -442,20 +701,28 @@ func (g *StatefulTargetGuard) LeaseStatuses(taskID, hostFilter string) []LeaseSt
 	g.mu.Lock()
 	now := g.clockNow()
 	ttl := g.effectiveTTL()
+	idleRelease := g.effectiveIdleRelease()
 	out := make([]LeaseStatus, 0, len(g.leases))
 	for k, entry := range g.leases {
 		if !strings.HasPrefix(k, prefix) || entry.intentID <= 0 {
 			continue
 		}
-		host := strings.TrimPrefix(k, prefix)
+		rest := strings.TrimPrefix(k, prefix)
+		host, routePrefix, hasRoute := strings.Cut(rest, "\x00")
+		if !hasRoute {
+			routePrefix = "*"
+		}
 		if filter != "" && host != filter {
 			continue
 		}
-		out = append(out, buildLeaseStatus(host, entry, now, ttl))
+		out = append(out, buildLeaseStatus(host, routePrefix, entry, now, ttl, idleRelease))
 	}
 	g.mu.Unlock()
 	slices.SortFunc(out, func(a, b LeaseStatus) int {
-		return strings.Compare(a.Host, b.Host)
+		if c := strings.Compare(a.Host, b.Host); c != 0 {
+			return c
+		}
+		return strings.Compare(a.RoutePrefix, b.RoutePrefix)
 	})
 	return out
 }
@@ -500,20 +767,41 @@ func isMutatingHTTPMethod(method string) bool {
 // mutating HTTP request across WebFetch, Bash/shell tools, and custom tools
 // (including runScriptTool).
 func ClassifyHTTPAction(toolName string, input json.RawMessage, renderedText string, explicitMethod string) (hosts []string, mutating bool) {
+	routes, mutating := ClassifyHTTPActionRoutes(toolName, input, renderedText, explicitMethod)
 	seen := map[string]bool{}
+	for _, r := range routes {
+		if seen[r.Host] {
+			continue
+		}
+		seen[r.Host] = true
+		hosts = append(hosts, r.Host)
+	}
+	return hosts, mutating
+}
+
+// ClassifyHTTPActionRoutes extracts target (host, routePrefix) pairs and
+// whether the action performs a mutating HTTP request across WebFetch,
+// Bash/shell tools, and custom tools. Explicitly global/destructive ops
+// (reset/drop/flush) fall back to routePrefix "*".
+func ClassifyHTTPActionRoutes(toolName string, input json.RawMessage, renderedText string, explicitMethod string) (targets []HostRoute, mutating bool) {
+	var hosts []string
+	seenHost := map[string]bool{}
 	addHost := func(h string) {
 		h = canonicalHost(h)
-		if h == "" || seen[h] {
+		if h == "" || seenHost[h] {
 			return
 		}
-		seen[h] = true
+		seenHost[h] = true
 		hosts = append(hosts, h)
 	}
 
+	var urls []string
 	if len(input) > 0 {
-		for _, t := range ExtractTargets(toolName, input) {
+		decl := extractDeclared(toolName, input)
+		for _, t := range decl.targets {
 			addHost(t.Host)
 		}
+		urls = append(urls, decl.urls...)
 	}
 	if renderedText != "" {
 		var l targetList
@@ -521,39 +809,90 @@ func ClassifyHTTPAction(toolName string, input json.RawMessage, renderedText str
 		for _, t := range l.targets {
 			addHost(t.Host)
 		}
+		urls = append(urls, l.urls...)
 		for _, raw := range scriptURLRe.FindAllString(renderedText, 16) {
 			if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
 				addHost(u.Hostname())
+				urls = append(urls, raw)
 			}
 		}
 	}
 
 	if explicitMethod != "" {
 		mutating = isMutatingHTTPMethod(explicitMethod)
-		return hosts, mutating
+	} else {
+		switch toolName {
+		case "WebFetch":
+			var in struct {
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(input, &in)
+			mutating = isMutatingHTTPMethod(in.Method)
+		default:
+			text := renderedText
+			if text == "" && len(input) > 0 {
+				text = string(input)
+			}
+			mutating = mutatingMethodFlagRe.MatchString(text) ||
+				mutatingBodyFlagRe.MatchString(text) ||
+				mutatingScriptCallRe.MatchString(text)
+		}
 	}
 
-	switch toolName {
-	case "WebFetch":
-		var in struct {
-			Method string `json:"method"`
-		}
-		_ = json.Unmarshal(input, &in)
-		mutating = isMutatingHTTPMethod(in.Method)
-	default:
-		text := renderedText
-		if text == "" && len(input) > 0 {
-			text = string(input)
-		}
-		mutating = mutatingMethodFlagRe.MatchString(text) ||
-			mutatingBodyFlagRe.MatchString(text) ||
-			mutatingScriptCallRe.MatchString(text)
+	actionText := renderedText
+	if actionText == "" && len(input) > 0 {
+		actionText = string(input)
 	}
-	return hosts, mutating
+	forceGlobal := HasGlobalDestructiveOp(actionText)
+
+	hostRoutes := map[string][]string{}
+	seenHR := map[HostRoute]bool{}
+	addRoute := func(h, rp string) {
+		h = canonicalHost(h)
+		rp = canonicalRoutePrefix(rp)
+		if h == "" {
+			return
+		}
+		if forceGlobal {
+			rp = "*"
+		}
+		hr := HostRoute{Host: h, RoutePrefix: rp}
+		if seenHR[hr] {
+			return
+		}
+		seenHR[hr] = true
+		hostRoutes[h] = append(hostRoutes[h], rp)
+	}
+
+	for _, raw := range urls {
+		cleaned := strings.TrimRight(strings.TrimSpace(raw), `.,;:`)
+		u, err := url.Parse(cleaned)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		addRoute(u.Hostname(), RoutePrefixForURL(cleaned))
+	}
+
+	for _, h := range hosts {
+		rps := hostRoutes[h]
+		if len(rps) == 0 {
+			targets = append(targets, HostRoute{Host: h, RoutePrefix: "*"})
+			continue
+		}
+		if slices.Contains(rps, "*") {
+			targets = append(targets, HostRoute{Host: h, RoutePrefix: "*"})
+			continue
+		}
+		for _, rp := range rps {
+			targets = append(targets, HostRoute{Host: h, RoutePrefix: rp})
+		}
+	}
+	return targets, mutating
 }
 
-// CheckStatefulTool enforces the pre-mutation baseline gate and per-(task, host)
-// mutation lease using the StatefulTargetGuard and StatefulActor on ctx.
+// CheckStatefulTool enforces the pre-mutation baseline gate and
+// per-(task, host, routePrefix) mutation lease using the StatefulTargetGuard
+// and StatefulActor on ctx.
 func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessage, renderedText string, explicitMethod string) error {
 	if !StatefulGuardEnabled() {
 		return nil
@@ -564,23 +903,26 @@ func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessa
 		return nil
 	}
 	g.Heartbeat(actor.TaskID, actor.IntentID)
-	hosts, mutating := ClassifyHTTPAction(toolName, input, renderedText, explicitMethod)
-	if len(hosts) == 0 || !mutating {
+	routes, mutating := ClassifyHTTPActionRoutes(toolName, input, renderedText, explicitMethod)
+	if len(routes) == 0 || !mutating {
 		return nil
 	}
-	for _, h := range hosts {
-		if !g.HasBaseline(actor.TaskID, h) {
-			return fmt.Errorf("pre-mutation baseline required for host %s: perform a read-only GET baseline before mutating state", h)
+	seenBaseline := map[string]bool{}
+	for _, hr := range routes {
+		if seenBaseline[hr.Host] {
+			continue
+		}
+		seenBaseline[hr.Host] = true
+		if !g.HasBaseline(actor.TaskID, hr.Host) {
+			return fmt.Errorf("pre-mutation baseline required for host %s: perform a read-only GET baseline before mutating state", hr.Host)
 		}
 	}
-	for _, h := range hosts {
-		if acquired, st := g.AcquireMutationLeaseStatus(actor.TaskID, h, actor.IntentID); !acquired {
-			return fmt.Errorf(
-				"mutation lease for host %s is held by intent #%d (held %ds, last heartbeat %ds ago, ttl %ds); "+
-					"call lease_status or wait_for_lease (never sleep in Bash), do read-only work on this host, or report blocked if it remains stuck",
-				h, st.HolderIntentID, st.AgeSeconds, st.LastHeartbeatAgeSeconds, st.TTLSeconds,
-			)
-		}
+	if acquired, st := g.acquireMutationLeasesForRoutes(actor.TaskID, routes, actor.IntentID); !acquired {
+		return fmt.Errorf(
+			"mutation lease for host %s (route %s) is held by intent #%d (held %ds, last heartbeat %ds ago, last mutation %ds ago, ttl %ds, idle release %ds); "+
+				"call lease_status or wait_for_lease (never sleep in Bash), do read-only work on this host, or report blocked if it remains stuck",
+			st.Host, st.RoutePrefix, st.HolderIntentID, st.AgeSeconds, st.LastHeartbeatAgeSeconds, st.LastMutationAgeSeconds, st.TTLSeconds, st.IdleReleaseSeconds,
+		)
 	}
 	return nil
 }

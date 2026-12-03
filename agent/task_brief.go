@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,15 +20,20 @@ import (
 // open hypotheses/capabilities, and the latest 5 facts/findings — eliminating turns
 // spent reading peer worker traces just to coordinate.
 type TaskBrief struct {
-	ActiveGoals           []map[string]any        `json:"active_goals"`
-	OpenAndRunningIntents []map[string]any        `json:"open_and_running_intents"`
-	LeaseStatus           []intercept.LeaseStatus `json:"lease_status"`
-	OpenHypotheses        []map[string]any        `json:"open_hypotheses"`
-	CapabilitiesHeld      []map[string]any        `json:"capabilities_held"`
-	CapabilitiesRequired  []map[string]any        `json:"capabilities_required"`
-	LastFacts             []map[string]any        `json:"last_facts"`
-	LastFindings          []map[string]any        `json:"last_findings"`
+	ActiveGoals              []map[string]any        `json:"active_goals"`
+	OpenAndRunningIntents    []map[string]any        `json:"open_and_running_intents"`
+	LeaseStatus              []intercept.LeaseStatus `json:"lease_status"`
+	PendingOperatorQuestions map[int64]string        `json:"pending_operator_questions,omitempty"`
+	OpenHypotheses           []map[string]any        `json:"open_hypotheses"`
+	CapabilitiesHeld         []map[string]any        `json:"capabilities_held"`
+	CapabilitiesRequired     []map[string]any        `json:"capabilities_required"`
+	LastFacts                []map[string]any        `json:"last_facts"`
+	LastFindings             []map[string]any        `json:"last_findings"`
 }
+
+// TaskBriefData aliases TaskBrief for callers building or rendering worker
+// task-brief deltas.
+type TaskBriefData = TaskBrief
 
 const taskBriefRecentCap = 5
 
@@ -102,6 +108,10 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 		}
 	}
 
+	if qs, err := t.ts.PendingOperatorQuestions(); err == nil && len(qs) > 0 {
+		brief.PendingOperatorQuestions = qs
+	}
+
 	if openHyp, _ := t.hypothesisOverview(); len(openHyp) > 0 {
 		brief.OpenHypotheses = openHyp
 	}
@@ -167,6 +177,9 @@ func renderWorkerTaskBrief(brief TaskBrief, env dataEnvelope) string {
 		"last_facts":               brief.LastFacts,
 		"last_findings":            brief.LastFindings,
 	}
+	if len(brief.PendingOperatorQuestions) > 0 {
+		derivedData["pending_operator_questions"] = brief.PendingOperatorQuestions
+	}
 	hb, err1 := json.Marshal(headerData)
 	dbBytes, err2 := json.Marshal(derivedData)
 	if err1 != nil || err2 != nil {
@@ -175,6 +188,65 @@ func renderWorkerTaskBrief(brief TaskBrief, env dataEnvelope) string {
 	return "\n\n[task_brief (live coordination summary — avoid reading peer traces unless debugging)]:\n" +
 		string(hb) + "\n" +
 		env.wrap("task_brief", string(dbBytes))
+}
+
+// RenderWorkerTaskBriefDelta renders only the coordination items in d that are
+// NOT already carried by graph_overview (omitting active_goals,
+// open_and_running_intents, last_facts, and last_findings), keeping active
+// leases outside the data envelope and wrapping agent/target-derived fields
+// (pending_operator_questions, open_hypotheses, capabilities_held,
+// capabilities_required) inside env. Returns "" when no delta items exist.
+func RenderWorkerTaskBriefDelta(d TaskBriefData, env dataEnvelope) string {
+	var activeLeases []intercept.LeaseStatus
+	for _, ls := range d.LeaseStatus {
+		if ls.Stale || ls.IdleReleasable {
+			continue
+		}
+		activeLeases = append(activeLeases, ls)
+	}
+
+	headerData := map[string]any{}
+	if len(activeLeases) > 0 {
+		headerData["lease_status"] = activeLeases
+	}
+
+	derivedData := map[string]any{}
+	if len(d.PendingOperatorQuestions) > 0 {
+		derivedData["pending_operator_questions"] = d.PendingOperatorQuestions
+	}
+	if len(d.OpenHypotheses) > 0 {
+		derivedData["open_hypotheses"] = d.OpenHypotheses
+	}
+	if len(d.CapabilitiesHeld) > 0 {
+		derivedData["capabilities_held"] = d.CapabilitiesHeld
+	}
+	if len(d.CapabilitiesRequired) > 0 {
+		derivedData["capabilities_required"] = d.CapabilitiesRequired
+	}
+
+	if len(headerData) == 0 && len(derivedData) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("\n\n[task_brief (live coordination delta — avoid reading peer traces unless debugging)]:")
+	if len(headerData) > 0 {
+		hb, err := json.Marshal(headerData)
+		if err != nil {
+			return ""
+		}
+		b.WriteByte('\n')
+		b.Write(hb)
+	}
+	if len(derivedData) > 0 {
+		dbBytes, err := json.Marshal(derivedData)
+		if err != nil {
+			return ""
+		}
+		b.WriteByte('\n')
+		b.WriteString(env.wrap("task_brief", string(dbBytes)))
+	}
+	return b.String()
 }
 
 func (t *ToolSet) taskBriefTool() actool.CoreTool {
@@ -186,26 +258,67 @@ func (t *ToolSet) taskBriefTool() actool.CoreTool {
 		})
 }
 
-var mutatingIntentSummaryRe = regexp.MustCompile(`(?i)\b(post|put|patch|delete|mutate|upload|deploy|create|update|modify|submit|register|renew|retire|rotate|revoke|write|overwrite|tamper|exploit|trigger)\b`)
+var (
+	mutatingIntentURLRe     = regexp.MustCompile(`(?i)https?://[^\s]+`)
+	mutatingIntentPathRe    = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_])/[a-zA-Z0-9_./-]+(?:\?[^\s"'<>\)\]]*)?`)
+	mutatingIntentSummaryRe = regexp.MustCompile(`(?i)\b(post|put|patch|delete|mutate|upload|deploy|create|update|modify|submit|register|renew|retire|rotate|revoke|write|overwrite|tamper|exploit|trigger)\b`)
+)
 
 func intentLooksMutating(summary string) bool {
-	return mutatingIntentSummaryRe.MatchString(summary)
+	stripped := mutatingIntentURLRe.ReplaceAllString(summary, " ")
+	stripped = mutatingIntentPathRe.ReplaceAllString(stripped, " ")
+	return mutatingIntentSummaryRe.MatchString(stripped)
 }
 
 func (t *ToolSet) extractIntentTargetHosts(it intentItem) []string {
-	seen := map[string]bool{}
 	var hosts []string
-	add := func(h string) {
+	seen := map[string]bool{}
+	for _, hr := range t.extractIntentTargetHostRoutes(it) {
+		if seen[hr.Host] {
+			continue
+		}
+		seen[hr.Host] = true
+		hosts = append(hosts, hr.Host)
+	}
+	return hosts
+}
+
+func (t *ToolSet) extractIntentTargetHostRoutes(it intentItem) []intercept.HostRoute {
+	var hosts []string
+	seenHost := map[string]bool{}
+	addHost := func(h string) {
 		h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
-		if h == "" || seen[h] {
+		if h == "" || seenHost[h] {
 			return
 		}
-		seen[h] = true
+		seenHost[h] = true
 		hosts = append(hosts, h)
 	}
+
+	forceGlobal := intercept.HasGlobalDestructiveOp(it.Summary)
+	hostRoutes := map[string][]string{}
+	seenHR := map[intercept.HostRoute]bool{}
+	addRoute := func(h, rp string) {
+		h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+		if h == "" {
+			return
+		}
+		addHost(h)
+		if forceGlobal {
+			rp = "*"
+		}
+		hr := intercept.HostRoute{Host: h, RoutePrefix: rp}
+		if seenHR[hr] {
+			return
+		}
+		seenHR[hr] = true
+		hostRoutes[h] = append(hostRoutes[h], rp)
+	}
+
 	for _, raw := range probeURLRe.FindAllString(it.Summary, 8) {
-		if u, err := url.Parse(strings.TrimRight(raw, `.,;:'")`)); err == nil && u.Hostname() != "" {
-			add(u.Hostname())
+		cleaned := strings.TrimRight(raw, `.,;:'")`)
+		if u, err := url.Parse(cleaned); err == nil && u.Hostname() != "" {
+			addRoute(u.Hostname(), intercept.RoutePrefixForURL(cleaned))
 		}
 	}
 	if t.as != nil {
@@ -216,26 +329,39 @@ func (t *ToolSet) extractIntentTargetHosts(it intentItem) []string {
 						continue
 					}
 					if a.Domain != "" {
-						add(a.Domain)
+						addHost(a.Domain)
 					}
 					if a.URL != "" {
 						if u, perr := url.Parse(a.URL); perr == nil && u.Hostname() != "" {
-							add(u.Hostname())
+							addRoute(u.Hostname(), intercept.RoutePrefixForURL(a.URL))
 						}
 					}
 					if a.IP != "" {
-						add(a.IP)
+						addHost(a.IP)
 					}
 				}
 			}
 		}
 	}
-	return hosts
+
+	var out []intercept.HostRoute
+	for _, h := range hosts {
+		rps := hostRoutes[h]
+		if len(rps) == 0 || slices.Contains(rps, "*") {
+			out = append(out, intercept.HostRoute{Host: h, RoutePrefix: "*"})
+			continue
+		}
+		for _, rp := range rps {
+			out = append(out, intercept.HostRoute{Host: h, RoutePrefix: rp})
+		}
+	}
+	return out
 }
 
 // checkActiveLeaseForNewIntent prevents the planner from queuing a competing
-// mutating intent against a host with an active (non-stale) mutation lease,
-// unless the intent is read-only or explicitly sets wait_for_lease=true.
+// mutating intent against a (host, routePrefix) with an active (non-stale,
+// non-idle-released) mutation lease, unless the intent is read-only or
+// explicitly sets wait_for_lease=true.
 func (t *ToolSet) checkActiveLeaseForNewIntent(it intentItem) error {
 	if !intercept.StatefulGuardEnabled() || t.statefulGuard == nil || t.taskID <= 0 {
 		return nil
@@ -247,15 +373,17 @@ func (t *ToolSet) checkActiveLeaseForNewIntent(it intentItem) error {
 		return nil
 	}
 	taskIDStr := strconv.FormatInt(t.taskID, 10)
-	hosts := t.extractIntentTargetHosts(it)
-	for _, h := range hosts {
-		for _, ls := range t.statefulGuard.LeaseStatuses(taskIDStr, h) {
-			if ls.Stale {
+	for _, hr := range t.extractIntentTargetHostRoutes(it) {
+		for _, ls := range t.statefulGuard.LeaseStatuses(taskIDStr, hr.Host) {
+			if ls.Stale || ls.IdleReleasable {
+				continue
+			}
+			if !intercept.RoutesConflict(ls.RoutePrefix, hr.RoutePrefix) {
 				continue
 			}
 			return fmt.Errorf(
-				"host %s has an active mutation lease held by intent #%d (held %ds, last heartbeat %ds ago): pick a read-only direction, wait for intent #%d to finish, or set wait_for_lease: true on add_intent",
-				ls.Host, ls.HolderIntentID, ls.AgeSeconds, ls.LastHeartbeatAgeSeconds, ls.HolderIntentID,
+				"host %s (route %s) has an active mutation lease held by intent #%d (held %ds, last heartbeat %ds ago): pick a read-only direction, wait for intent #%d to finish, or set wait_for_lease: true on add_intent",
+				ls.Host, ls.RoutePrefix, ls.HolderIntentID, ls.AgeSeconds, ls.LastHeartbeatAgeSeconds, ls.HolderIntentID,
 			)
 		}
 	}

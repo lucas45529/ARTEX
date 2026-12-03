@@ -57,7 +57,9 @@ func TestStatefulTargetGuardTableDriven(t *testing.T) {
 					t.Fatal("setup lease failed")
 				}
 				advance(125 * time.Second)
-				g.Heartbeat("task-1", 1)
+				if ok, _ := g.AcquireMutationLease("task-1", "target.lab.local", 1); !ok {
+					t.Fatal("setup re-entrant mutation refresh failed")
+				}
 				advance(45 * time.Second)
 			},
 			intentID: 2,
@@ -88,6 +90,7 @@ func TestStatefulTargetGuardTableDriven(t *testing.T) {
 		},
 		{
 			name: "long_600s_tool_call_safe_under_default_900s_ttl",
+			env:  map[string]string{StatefulIdleReleaseEnv: "900"},
 			setup: func(t *testing.T, g *StatefulTargetGuard, advance func(time.Duration)) {
 				g.RecordBaseline("task-1", "target.lab.local")
 				if ok, _ := g.AcquireMutationLease("task-1", "target.lab.local", 10); !ok {
@@ -102,7 +105,7 @@ func TestStatefulTargetGuardTableDriven(t *testing.T) {
 		},
 		{
 			name: "heartbeat_refresh_prevents_steal_past_total_ttl",
-			env:  map[string]string{StatefulLeaseTTLEnv: "600"},
+			env:  map[string]string{StatefulLeaseTTLEnv: "600", StatefulIdleReleaseEnv: "1200"},
 			setup: func(t *testing.T, g *StatefulTargetGuard, advance func(time.Duration)) {
 				g.RecordBaseline("task-1", "target.lab.local")
 				if ok, _ := g.AcquireMutationLease("task-1", "target.lab.local", 1); !ok {
@@ -409,4 +412,178 @@ func TestStatefulGuardAllowsCurlFailFlagWithoutBaseline(t *testing.T) {
 	if !g.HasBaseline("task-1", "target.lab.local") {
 		t.Fatal("read-only curl -f did not record a baseline")
 	}
+}
+
+func TestStatefulGuardRoutePrefixIsolationAndGlobalOps(t *testing.T) {
+	t.Run("distinct_route_prefixes_do_not_block_each_other", func(t *testing.T) {
+		g := NewStatefulTargetGuard()
+		g.RecordBaseline("task-1", "target.lab.local")
+
+		ctx1 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 1)
+		ctx2 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 2)
+		ctx3 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 3)
+		ctx4 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 4)
+
+		if err := CheckStatefulTool(ctx1, "Bash", json.RawMessage(`{"command":"curl -X POST https://target.lab.local/api/v1/users -d '{}'"}`), "", ""); err != nil {
+			t.Fatalf("intent 1 /api failed: %v", err)
+		}
+		if err := CheckStatefulTool(ctx2, "Bash", json.RawMessage(`{"command":"curl -X POST https://target.lab.local/basket/42/items -d '{}'"}`), "", ""); err != nil {
+			t.Fatalf("intent 2 /basket should not block behind /api: %v", err)
+		}
+		if err := CheckStatefulTool(ctx3, "WebFetch", json.RawMessage(`{"url":"https://target.lab.local/rest/user/login","method":"POST"}`), "", ""); err != nil {
+			t.Fatalf("intent 3 /rest should not block behind /api or /basket: %v", err)
+		}
+		// Same route prefix (/api) on a different intent must still be blocked.
+		err := CheckStatefulTool(ctx4, "Bash", json.RawMessage(`{"command":"curl -X POST https://target.lab.local/api/v2/orders -d '{}'"}`), "", "")
+		if err == nil || !strings.Contains(err.Error(), "route /api") || !strings.Contains(err.Error(), "intent #1") {
+			t.Fatalf("expected intent 4 on /api blocked by intent #1, got %v", err)
+		}
+	})
+
+	t.Run("global_destructive_op_takes_wildcard_and_conflicts_with_routes", func(t *testing.T) {
+		g := NewStatefulTargetGuard()
+		g.RecordBaseline("task-1", "target.lab.local")
+
+		ctx1 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 1)
+		ctx2 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 2)
+
+		// reset falls back to host-wide "*"
+		if err := CheckStatefulTool(ctx1, "Bash", json.RawMessage(`{"command":"curl -X POST https://target.lab.local/api/reset -d '{}'"}`), "", ""); err != nil {
+			t.Fatalf("global reset failed: %v", err)
+		}
+		sts := g.LeaseStatuses("task-1", "target.lab.local")
+		if len(sts) != 1 || sts[0].RoutePrefix != "*" {
+			t.Fatalf("expected wildcard route_prefix *, got %+v", sts)
+		}
+		// A route-specific mutation on /basket conflicts with "*".
+		err := CheckStatefulTool(ctx2, "Bash", json.RawMessage(`{"command":"curl -X POST https://target.lab.local/basket/1 -d '{}'"}`), "", "")
+		if err == nil || !strings.Contains(err.Error(), "intent #1") {
+			t.Fatalf("expected /basket blocked by host-wide * lease, got %v", err)
+		}
+
+		// Conversely, an active /basket lease blocks a global flush/drop op.
+		g.ReleaseIntent("task-1", 1)
+		if err := CheckStatefulTool(ctx2, "Bash", json.RawMessage(`{"command":"curl -X POST https://target.lab.local/basket/1 -d '{}'"}`), "", ""); err != nil {
+			t.Fatalf("intent 2 /basket failed: %v", err)
+		}
+		err = CheckStatefulTool(ctx1, "Bash", json.RawMessage(`{"command":"curl -X POST https://target.lab.local/admin/flush -d '{}'"}`), "", "")
+		if err == nil || !strings.Contains(err.Error(), "intent #2") {
+			t.Fatalf("expected global flush blocked by active /basket lease, got %v", err)
+		}
+	})
+
+	t.Run("route_prefix_classification_and_non_destructive_words", func(t *testing.T) {
+		cases := []struct {
+			cmd       string
+			wantRoute string
+		}{
+			{`curl -X POST https://target.lab.local/api/v1/items`, "/api"},
+			{`curl -X POST https://target.lab.local/basket/7`, "/basket"},
+			{`curl -X POST https://target.lab.local/rest/products/1/reviews`, "/rest"},
+			{`curl -X POST https://target.lab.local/`, "/"},
+			{`curl -X POST https://target.lab.local/api/dropdown -d '{}'`, "/api"},
+			{`curl -X POST https://target.lab.local/api/preset -d '{}'`, "/api"},
+			{`curl -X POST https://target.lab.local/api/reset`, "*"},
+			{`curl -X POST https://target.lab.local/admin/drop-all`, "*"},
+			{`curl -X POST https://target.lab.local/cache -d '{"action":"flush"}'`, "*"},
+		}
+		for _, tc := range cases {
+			in, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			routes, mut := ClassifyHTTPActionRoutes("Bash", in, "", "")
+			if !mut || len(routes) != 1 || routes[0].RoutePrefix != tc.wantRoute {
+				t.Fatalf("%s: got routes=%+v mut=%v, want route %q mut=true", tc.cmd, routes, mut, tc.wantRoute)
+			}
+		}
+	})
+}
+
+func TestStatefulIdleMutationReleaseWindow(t *testing.T) {
+	if DefaultStatefulIdleRelease != 120*time.Second {
+		t.Fatalf("DefaultStatefulIdleRelease = %v, want 120s", DefaultStatefulIdleRelease)
+	}
+
+	t.Run("env_validation", func(t *testing.T) {
+		cases := []struct {
+			raw  string
+			want time.Duration
+		}{
+			{"", 120 * time.Second},
+			{"45", 45 * time.Second},
+			{"0", 120 * time.Second},
+			{"-5", 120 * time.Second},
+			{"bad", 120 * time.Second},
+			{"999999", 120 * time.Second},
+		}
+		for _, tc := range cases {
+			t.Setenv(StatefulIdleReleaseEnv, tc.raw)
+			if got := StatefulIdleRelease(); got != tc.want {
+				t.Fatalf("StatefulIdleRelease(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("readonly_heartbeat_does_not_prevent_120s_idle_preemption", func(t *testing.T) {
+		now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+		g := NewStatefulTargetGuard()
+		g.SetClock(func() time.Time { return now })
+		g.RecordBaseline("task-1", "target.lab.local")
+
+		ctx1 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 1)
+		ctx2 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 2)
+
+		postAPI := json.RawMessage(`{"command":"curl -X POST https://target.lab.local/api/v1/items -d '{}'"}`)
+		getDocs := json.RawMessage(`{"url":"https://target.lab.local/docs"}`)
+
+		if err := CheckStatefulTool(ctx1, "Bash", postAPI, "", ""); err != nil {
+			t.Fatalf("initial mutation failed: %v", err)
+		}
+
+		// Read-only work at +60s and +110s refreshes lastBeat, not lastMutation.
+		now = now.Add(60 * time.Second)
+		RecordStatefulReadOnly(ctx1, "WebFetch", getDocs, "", "")
+		now = now.Add(50 * time.Second) // +110s total
+		RecordStatefulReadOnly(ctx1, "WebFetch", getDocs, "", "")
+
+		// At +115s (<120s), sibling intent 2 is still blocked.
+		now = now.Add(5 * time.Second)
+		if err := CheckStatefulTool(ctx2, "Bash", postAPI, "", ""); err == nil {
+			t.Fatal("expected sibling blocked at 115s (<120s idle release)")
+		}
+
+		// At +125s (>=120s without mutating calls, even though heartbeat was 15s ago),
+		// sibling intent 2 preempts the idle lease.
+		now = now.Add(10 * time.Second)
+		if err := CheckStatefulTool(ctx2, "Bash", postAPI, "", ""); err != nil {
+			t.Fatalf("expected sibling to preempt idle lease at 125s: %v", err)
+		}
+
+		// Preempted intent 1 is now rejected if it tries to mutate again.
+		if err := CheckStatefulTool(ctx1, "Bash", postAPI, "", ""); err == nil || !strings.Contains(err.Error(), "intent #2") {
+			t.Fatalf("expected preempted intent #1 blocked by intent #2, got %v", err)
+		}
+	})
+
+	t.Run("active_mutations_extend_lease_past_120s_total_age", func(t *testing.T) {
+		now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+		g := NewStatefulTargetGuard()
+		g.SetClock(func() time.Time { return now })
+		g.RecordBaseline("task-1", "target.lab.local")
+
+		ctx1 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 1)
+		ctx2 := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 2)
+		postAPI := json.RawMessage(`{"command":"curl -X POST https://target.lab.local/api/v1/items -d '{}'"}`)
+
+		if err := CheckStatefulTool(ctx1, "Bash", postAPI, "", ""); err != nil {
+			t.Fatalf("initial mutation failed: %v", err)
+		}
+		now = now.Add(80 * time.Second)
+		if err := CheckStatefulTool(ctx1, "Bash", postAPI, "", ""); err != nil {
+			t.Fatalf("second mutation at +80s failed: %v", err)
+		}
+		now = now.Add(70 * time.Second) // total age 150s > 120s, but last mutation 70s < 120s
+		err := CheckStatefulTool(ctx2, "Bash", postAPI, "", "")
+		if err == nil || !strings.Contains(err.Error(), "intent #1") {
+			t.Fatalf("expected active mutator still holding lease at 150s total / 70s idle, got %v", err)
+		}
+	})
 }
