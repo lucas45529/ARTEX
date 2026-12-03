@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -22,15 +24,73 @@ import (
 // Lesson is one evidence-gated lesson, scoped by company and task category
 // when those exist.
 type Lesson struct {
-	ID         int64    `json:"id"`
-	Kind       string   `json:"kind"` // positive | negative | caution
-	Cue        string   `json:"cue"`
-	Action     string   `json:"action"`
-	CategoryID int64    `json:"category_id"`
-	CompanyID  int64    `json:"company_id"`
-	Status     string   `json:"status"`
-	Support    int      `json:"support"`
-	Evidence   []string `json:"evidence"`
+	ID           int64    `json:"id"`
+	Kind         string   `json:"kind"` // positive | negative | caution
+	Cue          string   `json:"cue"`
+	Action       string   `json:"action"`
+	CategoryID   int64    `json:"category_id"`
+	CategoryName string   `json:"category_name,omitempty"`
+	CompanyID    int64    `json:"company_id"`
+	CompanyName  string   `json:"company_name,omitempty"`
+	Scope        string   `json:"scope,omitempty"` // generic | company
+	Status       string   `json:"status"`
+	Support      int      `json:"support"`
+	Evidence     []string `json:"evidence"`
+}
+
+// LessonListFilter constrains listing in ListLessons.
+type LessonListFilter struct {
+	Status    string
+	Kind      string
+	Scope     string
+	CompanyID int64
+	Limit     int
+}
+
+var (
+	// ErrLessonNotFound is returned when a lesson ID does not exist.
+	ErrLessonNotFound = errors.New("lesson not found")
+	// ErrLessonInvalidStatus is returned when a lesson status is outside candidate/adopted/retired.
+	ErrLessonInvalidStatus = errors.New("lesson status must be candidate, adopted, or retired")
+	// ErrLessonInvalidFilter is returned when a list filter field is invalid.
+	ErrLessonInvalidFilter = errors.New("invalid lesson filter")
+)
+
+// ValidLessonStatus reports whether status is one of candidate, adopted, or retired.
+func ValidLessonStatus(status string) bool {
+	switch status {
+	case "candidate", "adopted", "retired":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidLessonKind reports whether kind is one of positive, negative, or caution.
+func ValidLessonKind(kind string) bool {
+	switch kind {
+	case "positive", "negative", "caution":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidLessonScope reports whether scope is one of generic or company.
+func ValidLessonScope(scope string) bool {
+	switch scope {
+	case "generic", "company":
+		return true
+	default:
+		return false
+	}
+}
+
+func lessonScopeLabel(companyID int64) string {
+	if companyID > 0 {
+		return "company"
+	}
+	return "generic"
 }
 
 const (
@@ -93,25 +153,33 @@ ORDER BY id`, taskID)
 	return out, rows.Err()
 }
 
-func taskLessonScopeQ(ctx context.Context, q sqlExecQuerier, taskID int64) (categoryID int64, companyIDs []int64, err error) {
+func taskLessonContextQ(ctx context.Context, q sqlExecQuerier, taskID int64) (categoryID int64, categoryName, goal string, companyIDs []int64, err error) {
 	var cat sql.NullInt64
-	err = q.QueryRowContext(ctx,
-		`SELECT category_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).
-		Scan(&cat)
+	err = q.QueryRowContext(ctx, `
+		SELECT t.category_id, COALESCE(tc.name, ''), t.goal
+		FROM tasks t
+		LEFT JOIN task_categories tc ON tc.id = t.category_id
+		WHERE t.id=$1 AND t.deleted_at IS NULL`, taskID).
+		Scan(&cat, &categoryName, &goal)
 	if err != nil {
-		return 0, nil, err
+		return 0, "", "", nil, err
 	}
 	if cat.Valid {
 		categoryID = cat.Int64
 	}
 	companyIDs, err = taskCompanyIDsQ(ctx, q, taskID)
 	if err != nil {
-		return 0, nil, err
+		return 0, "", "", nil, err
 	}
 	if companyIDs == nil {
 		companyIDs = []int64{}
 	}
-	return categoryID, companyIDs, nil
+	return categoryID, categoryName, goal, companyIDs, nil
+}
+
+func taskLessonScopeQ(ctx context.Context, q sqlExecQuerier, taskID int64) (categoryID int64, companyIDs []int64, err error) {
+	categoryID, _, _, companyIDs, err = taskLessonContextQ(ctx, q, taskID)
+	return categoryID, companyIDs, err
 }
 
 func taskLessonScope(ctx context.Context, d *DB, taskID int64) (categoryID int64, companyIDs []int64, err error) {
@@ -416,64 +484,457 @@ func retireLessonsIfEmptyQ(ctx context.Context, q sqlExecQuerier, ids []int64) e
 	return err
 }
 
-// TaskLessons selects lessons visible to one task. A lesson with no company is
-// visible only to a task that also has no company. A task with one or more
-// companies sees only lessons of those companies. Category NULL still matches
-// any category inside that company filter. Scope matches rank first, then
-// positive before negative before caution, then support.
-func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson, error) {
-	categoryID, companyIDs, err := taskLessonScope(ctx, d, taskID)
-	if err != nil {
-		return nil, err
+const lessonSelectColumns = `
+	SELECT l.id, l.kind, l.cue, l.action,
+	       COALESCE(l.category_id,0), COALESCE(tc.name,''),
+	       COALESCE(l.company_id,0), COALESCE(c.name,''),
+	       l.status,
+	       (SELECT COUNT(*) FROM rsi_lesson_evidence e
+	        WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL) AS support,
+	       COALESCE((
+	           SELECT jsonb_agg(e.source_kind || ':' || e.source_id::text ||
+	                  CASE WHEN e.detail <> '' THEN ' (' || e.detail || ')' ELSE '' END
+	                  ORDER BY e.source_kind, e.source_id)
+	           FROM rsi_lesson_evidence e
+	           WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL
+	       ), '[]'::jsonb)
+	FROM rsi_lessons l
+	LEFT JOIN task_categories tc ON tc.id = l.category_id
+	LEFT JOIN companies c ON c.id = l.company_id`
+
+func scanLessonRow(sc interface{ Scan(...any) error }) (Lesson, error) {
+	var l Lesson
+	var evidence []byte
+	if err := sc.Scan(&l.ID, &l.Kind, &l.Cue, &l.Action,
+		&l.CategoryID, &l.CategoryName,
+		&l.CompanyID, &l.CompanyName,
+		&l.Status, &l.Support, &evidence); err != nil {
+		return Lesson{}, err
 	}
+	if err := json.Unmarshal(evidence, &l.Evidence); err != nil {
+		return Lesson{}, err
+	}
+	if l.Evidence == nil {
+		l.Evidence = []string{}
+	}
+	l.Scope = lessonScopeLabel(l.CompanyID)
+	return l, nil
+}
+
+var lessonStopwords = map[string]struct{}{
+	"about": {}, "accepted": {}, "after": {}, "against": {}, "all": {}, "an": {}, "and": {}, "any": {},
+	"api": {}, "app": {}, "application": {}, "are": {}, "as": {}, "at": {},
+	"audit": {}, "be": {}, "before": {}, "benchmark": {}, "between": {}, "by": {},
+	"can": {}, "check": {}, "client": {}, "code": {}, "confirmed": {}, "could": {},
+	"critical": {}, "data": {}, "do": {}, "duplicate": {}, "endpoint": {}, "endpoints": {},
+	"false": {}, "find": {}, "finding": {}, "findings": {}, "fixed": {}, "for": {},
+	"from": {}, "generic": {}, "goal": {}, "has": {}, "have": {}, "high": {},
+	"ignored": {}, "in": {}, "inconclusive": {}, "info": {}, "input": {}, "into": {},
+	"is": {}, "issue": {}, "issues": {}, "it": {}, "its": {}, "low": {},
+	"may": {}, "mechanics": {}, "medium": {}, "might": {}, "more": {}, "most": {},
+	"new": {}, "no": {}, "not": {}, "of": {}, "on": {}, "only": {},
+	"or": {}, "other": {}, "param": {}, "parameter": {}, "parameters": {}, "params": {},
+	"positive": {}, "prior": {}, "re": {}, "recheck": {}, "report": {}, "reporting": {},
+	"reproduced": {}, "request": {}, "resolved": {}, "response": {}, "retest": {}, "risk": {},
+	"server": {}, "service": {}, "services": {}, "severity": {}, "should": {}, "some": {},
+	"status": {}, "such": {}, "system": {}, "target": {}, "targets": {}, "task": {},
+	"test": {}, "testing": {}, "than": {}, "that": {}, "the": {}, "their": {},
+	"then": {}, "there": {}, "these": {}, "they": {}, "this": {}, "through": {}, "to": {}, "under": {},
+	"use": {}, "used": {}, "user": {}, "users": {}, "using": {}, "verify": {},
+	"was": {}, "web": {}, "were": {}, "when": {}, "where": {}, "which": {},
+	"while": {}, "who": {}, "will": {}, "with": {}, "without": {}, "would": {},
+}
+
+var lessonSingleAliases = map[string]string{
+	"nextjs":                   "nextjs",
+	"next.js":                  "nextjs",
+	"next-js":                  "nextjs",
+	"nodejs":                   "nodejs",
+	"node.js":                  "nodejs",
+	"node-js":                  "nodejs",
+	"vuejs":                    "vue",
+	"vue.js":                   "vue",
+	"reactjs":                  "react",
+	"react.js":                 "react",
+	"aspnet":                   "aspnet",
+	"asp.net":                  "aspnet",
+	"postgres":                 "postgresql",
+	"postgresql":               "postgresql",
+	"psql":                     "postgresql",
+	"mongo":                    "mongodb",
+	"mongodb":                  "mongodb",
+	"k8s":                      "kubernetes",
+	"bola":                     "idor",
+	"xsrf":                     "csrf",
+	"cmdi":                     "rce",
+	"pathtraversal":            "lfi",
+	"directorytraversal":       "lfi",
+	"sqlinjection":             "sqli",
+	"nosqlinjection":           "nosqli",
+	"crosssitescripting":       "xss",
+	"serversiderequestforgery": "ssrf",
+	"templateinjection":        "ssti",
+	"authz":                    "authz",
+	"authorization":            "authz",
+	"authn":                    "authn",
+	"authentication":           "authn",
+}
+
+var lessonPhraseAliases = map[string]string{
+	"sql injection":                     "sqli",
+	"nosql injection":                   "nosqli",
+	"cross site scripting":              "xss",
+	"server side request forgery":       "ssrf",
+	"cross site request forgery":        "csrf",
+	"remote code execution":             "rce",
+	"command injection":                 "rce",
+	"os command injection":              "rce",
+	"local file inclusion":              "lfi",
+	"path traversal":                    "lfi",
+	"directory traversal":               "lfi",
+	"server side template injection":    "ssti",
+	"template injection":                "ssti",
+	"xml external entity":               "xxe",
+	"broken object level authorization": "idor",
+	"insecure direct object reference":  "idor",
+	"open redirect":                     "openredirect",
+	"prototype pollution":               "prototypepollution",
+	"json web token":                    "jwt",
+	"access control":                    "authz",
+	"privilege escalation":              "privesc",
+	"race condition":                    "race",
+	"request smuggling":                 "smuggling",
+	"cache poisoning":                   "cachepoisoning",
+	"mass assignment":                   "massassignment",
+	"next js":                           "nextjs",
+	"node js":                           "nodejs",
+	"spring boot":                       "springboot",
+	"ruby on rails":                     "rails",
+	"asp net":                           "aspnet",
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func addLessonKeyword(dst map[string]struct{}, tok string) {
+	if tok == "" || isAllDigits(tok) || utf8.RuneCountInString(tok) < 2 {
+		return
+	}
+	if canonical, ok := lessonSingleAliases[tok]; ok {
+		tok = canonical
+	}
+	if _, stop := lessonStopwords[tok]; stop {
+		return
+	}
+	dst[tok] = struct{}{}
+}
+
+// lessonKeywords extracts normalized vulnerability-class, cue, and tech-stack
+// keywords from text while discarding stopwords and generic boilerplate.
+func lessonKeywords(text string) map[string]struct{} {
+	out := map[string]struct{}{}
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return out
+	}
+	// Split on separators while keeping '.', '-', '_' inside compound words
+	// first so forms like "next.js" or "sql_injection" match directly.
+	rawChunks := strings.FieldsFunc(lower, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '.' && r != '-' && r != '_'
+	})
+	var stream []string
+	for _, chunk := range rawChunks {
+		chunk = strings.Trim(chunk, "._-")
+		if chunk == "" {
+			continue
+		}
+		parts := strings.FieldsFunc(chunk, func(r rune) bool {
+			return r == '.' || r == '-' || r == '_'
+		})
+		for _, p := range parts {
+			if p != "" {
+				stream = append(stream, p)
+			}
+		}
+		if canonical, ok := lessonSingleAliases[chunk]; ok {
+			addLessonKeyword(out, canonical)
+			continue
+		}
+		if len(parts) > 1 {
+			joined := strings.Join(parts, "")
+			if canonical, ok := lessonSingleAliases[joined]; ok {
+				addLessonKeyword(out, canonical)
+			} else if len(joined) >= 4 {
+				addLessonKeyword(out, joined)
+			}
+		}
+		for _, p := range parts {
+			addLessonKeyword(out, p)
+		}
+	}
+	for n := 2; n <= 4; n++ {
+		for i := 0; i+n <= len(stream); i++ {
+			phrase := strings.Join(stream[i:i+n], " ")
+			if canonical, ok := lessonPhraseAliases[phrase]; ok {
+				addLessonKeyword(out, canonical)
+			}
+		}
+	}
+	return out
+}
+
+// lessonTaskOverlapScore scores overlap between taskKeywords and a lesson's cue
+// (weight 2) and action (weight 1 for keys not already matched in cue).
+func lessonTaskOverlapScore(taskKeywords map[string]struct{}, cue, action string) int {
+	if len(taskKeywords) == 0 {
+		return 0
+	}
+	score := 0
+	matched := map[string]bool{}
+	for k := range lessonKeywords(cue) {
+		if _, ok := taskKeywords[k]; ok {
+			score += 2
+			matched[k] = true
+		}
+	}
+	for k := range lessonKeywords(action) {
+		if matched[k] {
+			continue
+		}
+		if _, ok := taskKeywords[k]; ok {
+			score++
+			matched[k] = true
+		}
+	}
+	return score
+}
+
+func lessonKindRank(kind string) int {
+	switch kind {
+	case "positive":
+		return 0
+	case "negative":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func selectAndRankTaskLessons(candidates []Lesson, companyIDs []int64, categoryID int64, categoryName, goal string, limit int) []Lesson {
 	if limit <= 0 {
 		limit = 8
 	}
-	// A separate flag, not CARDINALITY of the array: an empty company list can
-	// arrive as SQL NULL, and CARDINALITY(NULL) is NULL.
-	unscoped := len(companyIDs) == 0
-	rows, err := d.QueryContext(ctx, `
-		SELECT l.id, l.kind, l.cue, l.action,
-		       COALESCE(l.category_id,0), COALESCE(l.company_id,0), l.status,
-		       (SELECT COUNT(*) FROM rsi_lesson_evidence e
-		        WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL) AS support,
-		       COALESCE((
-		           SELECT jsonb_agg(e.source_kind || ':' || e.source_id::text ||
-		                  CASE WHEN e.detail <> '' THEN ' (' || e.detail || ')' ELSE '' END
-		                  ORDER BY e.source_kind, e.source_id)
-		           FROM rsi_lesson_evidence e
-		           WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL
-		       ), '[]'::jsonb)
-		FROM rsi_lessons l
+	allowedCompanies := make(map[int64]bool, len(companyIDs))
+	for _, cid := range companyIDs {
+		if cid > 0 {
+			allowedCompanies[cid] = true
+		}
+	}
+	hasCompanyScope := len(allowedCompanies) > 0
+	taskKeywords := lessonKeywords(goal + " " + categoryName)
+
+	type rankedLesson struct {
+		lesson       Lesson
+		companyMatch bool
+		catMatch     bool
+		overlap      int
+		adopted      bool
+		kindRank     int
+	}
+	var ranked []rankedLesson
+	for _, l := range candidates {
+		if l.Status == "retired" {
+			continue
+		}
+		// Strict company isolation: a company-scoped lesson is never visible
+		// outside its own company (and never to unscoped tasks).
+		if l.CompanyID != 0 {
+			if !allowedCompanies[l.CompanyID] {
+				continue
+			}
+		}
+		if l.CategoryID != 0 && l.CategoryID != categoryID {
+			continue
+		}
+		catMatch := categoryID > 0 && l.CategoryID == categoryID
+		overlap := lessonTaskOverlapScore(taskKeywords, l.Cue, l.Action)
+		// Generic anonymized lessons generalize to company-scoped tasks when they
+		// match the task's category or overlap with its goal/category keywords;
+		// unscoped (benchmark/no-company) tasks see all generic lessons ranked by overlap.
+		if l.CompanyID == 0 && hasCompanyScope && overlap == 0 && !catMatch {
+			continue
+		}
+		if l.Scope == "" {
+			l.Scope = lessonScopeLabel(l.CompanyID)
+		}
+		ranked = append(ranked, rankedLesson{
+			lesson:       l,
+			companyMatch: l.CompanyID != 0,
+			catMatch:     catMatch,
+			overlap:      overlap,
+			adopted:      l.Status == "adopted",
+			kindRank:     lessonKindRank(l.Kind),
+		})
+	}
+
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		if a.companyMatch != b.companyMatch {
+			return a.companyMatch
+		}
+		if a.catMatch != b.catMatch {
+			return a.catMatch
+		}
+		if a.overlap != b.overlap {
+			return a.overlap > b.overlap
+		}
+		if a.adopted != b.adopted {
+			return a.adopted
+		}
+		if a.kindRank != b.kindRank {
+			return a.kindRank < b.kindRank
+		}
+		if a.lesson.Support != b.lesson.Support {
+			return a.lesson.Support > b.lesson.Support
+		}
+		return a.lesson.ID > b.lesson.ID
+	})
+
+	if len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	out := make([]Lesson, 0, len(ranked))
+	for _, item := range ranked {
+		out = append(out, item.lesson)
+	}
+	return out
+}
+
+// TaskLessons selects lessons visible to one task. Lessons with company_id set
+// are strictly isolated to tasks of that company. Generic anonymized lessons
+// (company_id IS NULL) generalize to company-scoped tasks when they match the
+// task's category or overlap with cue/vulnclass/tech-stack keywords in the
+// task's goal/category, and are always available to company-less tasks.
+// Results rank company matches first, then category matches, keyword overlap,
+// adopted status, kind (positive < negative < caution), support, and recency.
+func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson, error) {
+	categoryID, categoryName, goal, companyIDs, err := taskLessonContextQ(ctx, d.DB, taskID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.QueryContext(ctx, lessonSelectColumns+`
 		WHERE l.status <> 'retired'
 		  AND (
-		        ($3::bool AND l.company_id IS NULL)
+		        l.company_id IS NULL
 		        OR l.company_id = ANY($1::bigint[])
 		      )
 		  AND (l.category_id IS NULL OR l.category_id=$2)
-		ORDER BY (l.company_id IS NOT NULL AND l.company_id = ANY($1::bigint[])) DESC,
-		         (l.category_id IS NOT NULL AND l.category_id=$2) DESC,
-		         CASE l.kind WHEN 'positive' THEN 0 WHEN 'negative' THEN 1 ELSE 2 END,
-		         support DESC, l.id DESC
-		LIMIT $4`, companyIDs, categoryID, unscoped, limit)
+		ORDER BY l.id DESC`, companyIDs, categoryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var candidates []Lesson
+	for rows.Next() {
+		l, err := scanLessonRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return selectAndRankTaskLessons(candidates, companyIDs, categoryID, categoryName, goal, limit), nil
+}
+
+// ListLessons lists lessons for owner review, optionally filtered by status,
+// kind, scope ("generic" or "company"), and company_id.
+func (d *DB) ListLessons(ctx context.Context, filter LessonListFilter) ([]Lesson, error) {
+	status := strings.ToLower(strings.TrimSpace(filter.Status))
+	if status != "" && !ValidLessonStatus(status) {
+		return nil, fmt.Errorf("%w: status %q", ErrLessonInvalidFilter, filter.Status)
+	}
+	kind := strings.ToLower(strings.TrimSpace(filter.Kind))
+	if kind != "" && !ValidLessonKind(kind) {
+		return nil, fmt.Errorf("%w: kind %q", ErrLessonInvalidFilter, filter.Kind)
+	}
+	scope := strings.ToLower(strings.TrimSpace(filter.Scope))
+	if scope != "" && !ValidLessonScope(scope) {
+		return nil, fmt.Errorf("%w: scope %q", ErrLessonInvalidFilter, filter.Scope)
+	}
+	if filter.CompanyID < 0 {
+		return nil, fmt.Errorf("%w: company_id must be positive", ErrLessonInvalidFilter)
+	}
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := d.QueryContext(ctx, lessonSelectColumns+`
+		WHERE ($1 = '' OR l.status = $1)
+		  AND ($2 = '' OR l.kind = $2)
+		  AND ($3 = '' OR ($3 = 'generic' AND l.company_id IS NULL) OR ($3 = 'company' AND l.company_id IS NOT NULL))
+		  AND ($4 = 0 OR l.company_id = $4)
+		ORDER BY CASE l.status WHEN 'adopted' THEN 0 WHEN 'candidate' THEN 1 ELSE 2 END,
+		         support DESC, l.updated_at DESC, l.id DESC
+		LIMIT $5`, status, kind, scope, filter.CompanyID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []Lesson{}
 	for rows.Next() {
-		var l Lesson
-		var evidence []byte
-		if err := rows.Scan(&l.ID, &l.Kind, &l.Cue, &l.Action,
-			&l.CategoryID, &l.CompanyID, &l.Status, &l.Support, &evidence); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(evidence, &l.Evidence); err != nil {
+		l, err := scanLessonRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+// SetLessonStatus transitions a lesson between candidate, adopted, and retired.
+// Per RSI.md rule 8, this is an owner-only action and must never be exposed as an agent tool.
+func (d *DB) SetLessonStatus(ctx context.Context, lessonID int64, status string) (*Lesson, error) {
+	if lessonID <= 0 {
+		return nil, ErrLessonNotFound
+	}
+	status = strings.ToLower(strings.TrimSpace(status))
+	if !ValidLessonStatus(status) {
+		return nil, ErrLessonInvalidStatus
+	}
+	var updatedID int64
+	err := d.QueryRowContext(ctx, `
+		UPDATE rsi_lessons
+		SET status=$2, updated_at=now()
+		WHERE id=$1
+		RETURNING id`, lessonID, status).Scan(&updatedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrLessonNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	l, err := scanLessonRow(d.QueryRowContext(ctx, lessonSelectColumns+` WHERE l.id=$1`, updatedID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrLessonNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &l, nil
 }
 
 // LogLessonUsage records that these lessons were considered for a task in the

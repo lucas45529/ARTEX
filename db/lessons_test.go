@@ -1704,3 +1704,349 @@ func TestLessonExtractionFailureRollsBackStatusAndRetest(t *testing.T) {
 		t.Fatalf("positive lesson after FP commit: status=%s support=%d, want retired / 0", status, support)
 	}
 }
+
+func TestLessonKeywordsAndOverlap(t *testing.T) {
+	goalKeys := lessonKeywords("Audit Next.js GraphQL endpoint for SQL injection and SSRF against PostgreSQL")
+	for _, want := range []string{"nextjs", "graphql", "sqli", "ssrf", "postgresql"} {
+		if _, ok := goalKeys[want]; !ok {
+			t.Fatalf("expected canonical keyword %q in %v", want, goalKeys)
+		}
+	}
+	for _, stop := range []string{"audit", "endpoint", "for", "and", "against"} {
+		if _, ok := goalKeys[stop]; ok {
+			t.Fatalf("stopword %q should not be in keywords %v", stop, goalKeys)
+		}
+	}
+
+	bareGoal := lessonKeywords("goal")
+	if len(bareGoal) != 0 {
+		t.Fatalf("boilerplate 'goal' produced keywords %v", bareGoal)
+	}
+	if score := lessonTaskOverlapScore(bareGoal, "xss", "Confirmed xss: reflected in endpoint"); score != 0 {
+		t.Fatalf("boilerplate 'goal' overlap score=%d, want 0", score)
+	}
+
+	cueScore := lessonTaskOverlapScore(goalKeys, "sqli", "Confirmed sqli: raw query")
+	actionOnlyScore := lessonTaskOverlapScore(goalKeys, "auth", "Check graphql resolver")
+	if cueScore <= actionOnlyScore {
+		t.Fatalf("expected cue overlap (%d) > action-only overlap (%d)", cueScore, actionOnlyScore)
+	}
+	bothScore := lessonTaskOverlapScore(goalKeys, "sqli", "Confirmed sqli: Next.js route handler")
+	if bothScore <= cueScore {
+		t.Fatalf("expected cue+tech-stack overlap (%d) > cue-only overlap (%d)", bothScore, cueScore)
+	}
+}
+
+func TestLessonValidationHelpers(t *testing.T) {
+	for _, s := range []string{"candidate", "adopted", "retired"} {
+		if !ValidLessonStatus(s) {
+			t.Fatalf("ValidLessonStatus(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"", "active", "ADOPTED", "pending"} {
+		if ValidLessonStatus(s) {
+			t.Fatalf("ValidLessonStatus(%q) = true, want false", s)
+		}
+	}
+	for _, k := range []string{"positive", "negative", "caution"} {
+		if !ValidLessonKind(k) {
+			t.Fatalf("ValidLessonKind(%q) = false, want true", k)
+		}
+	}
+	if ValidLessonKind("neutral") {
+		t.Fatal("ValidLessonKind(neutral) = true, want false")
+	}
+	for _, sc := range []string{"generic", "company"} {
+		if !ValidLessonScope(sc) {
+			t.Fatalf("ValidLessonScope(%q) = false, want true", sc)
+		}
+	}
+	if ValidLessonScope("global") {
+		t.Fatal("ValidLessonScope(global) = true, want false")
+	}
+	if got := lessonScopeLabel(0); got != "generic" {
+		t.Fatalf("lessonScopeLabel(0) = %q, want generic", got)
+	}
+	if got := lessonScopeLabel(42); got != "company" {
+		t.Fatalf("lessonScopeLabel(42) = %q, want company", got)
+	}
+}
+
+func TestSelectAndRankTaskLessonsStrictIsolationAndGenericOverlap(t *testing.T) {
+	const (
+		companyA = int64(10)
+		companyB = int64(20)
+		catWeb   = int64(3)
+		catOther = int64(9)
+	)
+	candidates := []Lesson{
+		// Company A own lesson (even with lower support/ID, must rank first for A).
+		{ID: 1, Kind: "positive", Cue: "csrf", Action: "Company A CSRF token missing", CompanyID: companyA, Status: "candidate", Support: 1},
+		// Company B lesson with exact tech/vuln match: MUST NEVER leak to A or unscoped tasks.
+		{ID: 99, Kind: "positive", Cue: "sqli", Action: "Company B Next.js SQLi", CompanyID: companyB, Status: "adopted", Support: 10},
+		// Generic lesson matching both cue (sqli) and tech stack (nextjs), adopted.
+		{ID: 10, Kind: "positive", Cue: "sqli", Action: "Confirmed sqli: Prisma raw query in Next.js API", CompanyID: 0, Status: "adopted", Support: 2},
+		// Generic lesson matching only tech stack (nextjs), candidate.
+		{ID: 11, Kind: "caution", Cue: "ssrf", Action: "Recheck Next.js image proxy SSRF", CompanyID: 0, Status: "candidate", Support: 3},
+		// Generic lesson matching task category only.
+		{ID: 12, Kind: "positive", Cue: "cors", Action: "Permissive CORS origin reflection", CategoryID: catWeb, CompanyID: 0, Status: "candidate", Support: 1},
+		// Generic lesson with wrong category: excluded.
+		{ID: 13, Kind: "positive", Cue: "sqli", Action: "Wrong category SQLi", CategoryID: catOther, CompanyID: 0, Status: "adopted", Support: 5},
+		// Generic lesson with zero overlap and no category: excluded for company-scoped A, fallback for unscoped.
+		{ID: 14, Kind: "positive", Cue: "xxe", Action: "XML external entity in SOAP parser", CompanyID: 0, Status: "adopted", Support: 8},
+		// Retired generic lesson: always excluded.
+		{ID: 15, Kind: "positive", Cue: "sqli", Action: "Retired Next.js SQLi", CompanyID: 0, Status: "retired", Support: 9},
+	}
+
+	// 1. Company A task with Next.js + SQL injection + SSRF goal.
+	gotA := selectAndRankTaskLessons(candidates, []int64{companyA}, catWeb, "Web API", "Audit Next.js for SQL injection and SSRF", 8)
+	gotAIDs := make([]int64, 0, len(gotA))
+	for _, l := range gotA {
+		gotAIDs = append(gotAIDs, l.ID)
+		if l.CompanyID == companyB {
+			t.Fatalf("company A task leaked company B lesson %+v", l)
+		}
+		if l.ID == 13 || l.ID == 14 || l.ID == 15 {
+			t.Fatalf("company A task should not see lesson %d (%+v)", l.ID, l)
+		}
+	}
+	// Expected rank for A:
+	// - ID 1 (companyA match)
+	// - ID 12 (category match catWeb)
+	// - ID 10 (generic sqli + nextjs overlap score=3)
+	// - ID 11 (generic ssrf + nextjs overlap score=3, caution after positive / candidate after adopted)
+	wantA := []int64{1, 12, 10, 11}
+	if len(gotAIDs) != len(wantA) {
+		t.Fatalf("company A lesson IDs=%v, want %v", gotAIDs, wantA)
+	}
+	for i := range wantA {
+		if gotAIDs[i] != wantA[i] {
+			t.Fatalf("company A lesson IDs[%d]=%d, want %d (full=%v)", i, gotAIDs[i], wantA[i], gotAIDs)
+		}
+	}
+
+	// 2. Company A task with generic boilerplate goal and no category:
+	// no unrelated generic lessons injected, only company A's lesson.
+	gotABare := selectAndRankTaskLessons(candidates, []int64{companyA}, 0, "", "goal", 8)
+	if len(gotABare) != 1 || gotABare[0].ID != 1 {
+		t.Fatalf("company A bare goal got %+v, want only company A lesson ID 1", gotABare)
+	}
+
+	// 3. Unscoped benchmark task with Next.js + SQL injection goal:
+	// never sees company A (1) or company B (99), ranks overlapping generic lessons before non-overlapping (14).
+	gotUnscoped := selectAndRankTaskLessons(candidates, nil, 0, "", "Test Next.js SQL injection", 8)
+	var saw10, saw11, saw14 bool
+	idx10, idx14 := -1, -1
+	for i, l := range gotUnscoped {
+		if l.CompanyID != 0 {
+			t.Fatalf("unscoped task leaked company lesson %+v", l)
+		}
+		switch l.ID {
+		case 10:
+			saw10, idx10 = true, i
+		case 11:
+			saw11 = true
+		case 14:
+			saw14, idx14 = true, i
+		}
+	}
+	if !saw10 || !saw11 || !saw14 {
+		t.Fatalf("unscoped task missing expected generic lessons: got=%+v", gotUnscoped)
+	}
+	if idx10 > idx14 {
+		t.Fatalf("overlapping generic lesson (10 at %d) should rank ahead of non-overlapping (14 at %d)", idx10, idx14)
+	}
+}
+
+func TestTaskLessonsGenericKeywordOverlapAcrossCompanies(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	stamp := time.Now().UnixNano()
+	cs := d.Companies()
+	companyA, _, err := cs.UpsertCompany(fmt.Sprintf("LessonGenA %d", stamp), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupCompany(d, companyA) })
+	companyB, _, err := cs.UpsertCompany(fmt.Sprintf("LessonGenB %d", stamp), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupCompany(d, companyB) })
+
+	taskA, err := d.CreateTaskWithOptions("generic overlap A", "Audit Next.js routes for SQL injection", TaskCreateOptions{
+		Name: fmt.Sprintf("lesson-gen-a-%d", stamp), CompanyIDs: []int64{companyA},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupErr(t, "task A", d.DeleteTask(taskA.ID)) })
+
+	bench, err := d.CreateTaskWithOptions("generic overlap bench", "Audit Next.js routes for SQL injection", TaskCreateOptions{
+		Name: fmt.Sprintf("lesson-gen-bench-%d", stamp),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupErr(t, "bench", d.DeleteTask(bench.ID)) })
+
+	var aID, bID, genMatchID, genUnrelatedID int64
+	if err := d.QueryRow(`
+		INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,company_id)
+		VALUES ($1,'positive','csrf','company A csrf',$2) RETURNING id`,
+		fmt.Sprintf("gen-a-%d", stamp), companyA).Scan(&aID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupExec(t, d, `DELETE FROM rsi_lessons WHERE id=$1`, aID) })
+
+	if err := d.QueryRow(`
+		INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,company_id)
+		VALUES ($1,'positive','sqli','company B Next.js SQLi',$2) RETURNING id`,
+		fmt.Sprintf("gen-b-%d", stamp), companyB).Scan(&bID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupExec(t, d, `DELETE FROM rsi_lessons WHERE id=$1`, bID) })
+
+	if err := d.QueryRow(`
+		INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,company_id,status)
+		VALUES ($1,'positive','sqli','Confirmed sqli: Next.js Prisma raw query',NULL,'adopted') RETURNING id`,
+		fmt.Sprintf("gen-match-%d", stamp)).Scan(&genMatchID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupExec(t, d, `DELETE FROM rsi_lessons WHERE id=$1`, genMatchID) })
+
+	if err := d.QueryRow(`
+		INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,company_id)
+		VALUES ($1,'positive','xxe','SOAP XML external entity',NULL) RETURNING id`,
+		fmt.Sprintf("gen-other-%d", stamp)).Scan(&genUnrelatedID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupExec(t, d, `DELETE FROM rsi_lessons WHERE id=$1`, genUnrelatedID) })
+
+	gotA, err := d.TaskLessons(t.Context(), taskA.ID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotA) == 0 || gotA[0].ID != aID {
+		t.Fatalf("expected company A lesson first, got %+v", gotA)
+	}
+	var sawMatchA bool
+	for _, l := range gotA {
+		switch l.ID {
+		case bID:
+			t.Fatal("task A leaked company B lesson")
+		case genUnrelatedID:
+			t.Fatal("task A saw unrelated generic lesson")
+		case genMatchID:
+			sawMatchA = true
+			if l.Scope != "generic" {
+				t.Fatalf("generic lesson scope=%q, want generic", l.Scope)
+			}
+		}
+	}
+	if !sawMatchA {
+		t.Fatalf("task A did not receive matching generic lesson %d: %+v", genMatchID, gotA)
+	}
+
+	gotBench, err := d.TaskLessons(t.Context(), bench.ID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matchPos, otherPos := -1, -1
+	for i, l := range gotBench {
+		if l.ID == aID || l.ID == bID {
+			t.Fatalf("benchmark task leaked company lesson %d", l.ID)
+		}
+		if l.ID == genMatchID {
+			matchPos = i
+		}
+		if l.ID == genUnrelatedID {
+			otherPos = i
+		}
+	}
+	if matchPos == -1 || otherPos == -1 || matchPos > otherPos {
+		t.Fatalf("benchmark generic ranking wrong: matchPos=%d otherPos=%d", matchPos, otherPos)
+	}
+}
+
+func TestListLessonsAndSetLessonStatus(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	stamp := time.Now().UnixNano()
+	companyID, _, err := d.Companies().UpsertCompany(fmt.Sprintf("LessonListCo %d", stamp), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupCompany(d, companyID) })
+
+	var genID, coID int64
+	if err := d.QueryRow(`
+		INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,company_id,status)
+		VALUES ($1,'positive','ssrf','generic ssrf',$2,'candidate') RETURNING id`,
+		fmt.Sprintf("list-gen-%d", stamp), sql.NullInt64{}).Scan(&genID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupExec(t, d, `DELETE FROM rsi_lessons WHERE id=$1`, genID) })
+
+	if err := d.QueryRow(`
+		INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,company_id,status)
+		VALUES ($1,'negative','xss','company xss',$2,'candidate') RETURNING id`,
+		fmt.Sprintf("list-co-%d", stamp), companyID).Scan(&coID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupExec(t, d, `DELETE FROM rsi_lessons WHERE id=$1`, coID) })
+
+	if _, err := d.SetLessonStatus(t.Context(), genID, "bogus"); !errors.Is(err, ErrLessonInvalidStatus) {
+		t.Fatalf("invalid status err=%v, want ErrLessonInvalidStatus", err)
+	}
+	if _, err := d.SetLessonStatus(t.Context(), 999999999, "adopted"); !errors.Is(err, ErrLessonNotFound) {
+		t.Fatalf("missing lesson err=%v, want ErrLessonNotFound", err)
+	}
+
+	for _, next := range []string{"adopted", "retired", "candidate"} {
+		updated, err := d.SetLessonStatus(t.Context(), genID, next)
+		if err != nil {
+			t.Fatalf("SetLessonStatus(%s): %v", next, err)
+		}
+		if updated.Status != next || updated.Scope != "generic" {
+			t.Fatalf("updated=%+v, want status=%s scope=generic", updated, next)
+		}
+	}
+
+	if _, err := d.SetLessonStatus(t.Context(), genID, "adopted"); err != nil {
+		t.Fatal(err)
+	}
+
+	adopted, err := d.ListLessons(t.Context(), LessonListFilter{Status: "adopted", Scope: "generic", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundGen bool
+	for _, l := range adopted {
+		if l.CompanyID != 0 || l.Status != "adopted" {
+			t.Fatalf("unexpected row in adopted+generic filter: %+v", l)
+		}
+		if l.ID == genID {
+			foundGen = true
+		}
+	}
+	if !foundGen {
+		t.Fatalf("adopted generic lesson %d missing from ListLessons", genID)
+	}
+
+	companyOnly, err := d.ListLessons(t.Context(), LessonListFilter{Scope: "company", Kind: "negative", CompanyID: companyID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(companyOnly) != 1 || companyOnly[0].ID != coID || companyOnly[0].Scope != "company" {
+		t.Fatalf("company filter=%+v, want only %d", companyOnly, coID)
+	}
+}
