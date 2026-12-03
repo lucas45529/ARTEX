@@ -95,7 +95,7 @@ func TestHealthSyncRetriesFailedSave(t *testing.T) {
 		},
 		func(int64) error { return nil },
 	)
-	h.retryAfter = 20 * time.Millisecond
+	h.setRetryAfter(20 * time.Millisecond)
 	h.enqueue(3, healthOp{st: llmpool.State{Fails: 2, LastError: "blip"}})
 	select {
 	case <-done:
@@ -155,17 +155,16 @@ func TestHealthSyncEnqueueDoesNotWaitOnSave(t *testing.T) {
 }
 
 func TestHealthSyncDropsStaleWrite(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	writes := 0
-	h := newHealthSync(ctx,
-		func(db.LLMHealth) error {
+	h := &healthSync{
+		save: func(db.LLMHealth) error {
 			writes++
 			return nil
 		},
-		func(int64) error { return nil },
-	)
+		clear:   func(int64) error { return nil },
+		pending: map[int64]healthOp{},
+		applied: map[int64]uint64{},
+	}
 	h.mu.Lock()
 	h.seq = 4
 	h.applied[5] = 2

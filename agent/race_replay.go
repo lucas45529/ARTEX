@@ -143,9 +143,12 @@ func runRaceReplay(ctx context.Context, a raceRequest, tc *actool.ToolContext) (
 	}
 	statusCounts := map[string]int{}
 	var outcomes []raceOutcome
+	var nextStreamID uint32 = 1
 	for iteration := 0; iteration < a.Iterations; iteration++ {
 		for i := 0; i < a.Burst; i++ {
-			outcome := raceRoundTrip(framer, writer, u, method, key, value, a.Body, uint32(2*i+1))
+			streamID := nextStreamID
+			nextStreamID += 2
+			outcome := raceRoundTrip(framer, writer, u, method, key, value, a.Body, streamID)
 			outcomes = append(outcomes, outcome)
 			if outcome.Error != "" {
 				statusCounts["error"]++
@@ -184,34 +187,59 @@ func raceRoundTrip(framer *http2.Framer, writer *bufio.Writer, u *url.URL, metho
 		return raceOutcome{Error: err.Error()}
 	}
 	var status int
-	var bodyHash string
+	var bodyBuf []byte
 	for {
 		frame, err := framer.ReadFrame()
 		if err != nil {
 			return raceOutcome{Error: err.Error()}
 		}
 		switch f := frame.(type) {
+		case *http2.SettingsFrame:
+			if !f.IsAck() {
+				_ = framer.WriteSettingsAck()
+				_ = writer.Flush()
+			}
+		case *http2.PingFrame:
+			if !f.IsAck() {
+				_ = framer.WritePing(true, f.Data)
+				_ = writer.Flush()
+			}
+		case *http2.GoAwayFrame:
+			return raceOutcome{Status: status, Error: f.ErrCode.String()}
 		case *http2.MetaHeadersFrame:
+			if f.Header().StreamID != streamID {
+				continue
+			}
 			for _, field := range f.Fields {
 				if field.Name == ":status" {
 					status, _ = strconv.Atoi(field.Value)
 				}
 			}
 			if f.StreamEnded() && status != 0 {
-				return raceOutcome{Status: status, BodySHA256: bodyHash}
+				digest := sha256.Sum256(bodyBuf)
+				return raceOutcome{Status: status, BodySHA256: hex.EncodeToString(digest[:])}
 			}
 		case *http2.DataFrame:
-			data := f.Data()
-			if len(data) > 16384 {
-				data = data[:16384]
+			if f.Header().StreamID != streamID {
+				continue
 			}
-			digest := sha256.Sum256(data)
-			bodyHash = hex.EncodeToString(digest[:])
+			if remain := 16384 - len(bodyBuf); remain > 0 {
+				chunk := f.Data()
+				if len(chunk) > remain {
+					chunk = chunk[:remain]
+				}
+				bodyBuf = append(bodyBuf, chunk...)
+			}
 			if f.StreamEnded() && status != 0 {
-				return raceOutcome{Status: status, BodySHA256: bodyHash}
+				digest := sha256.Sum256(bodyBuf)
+				return raceOutcome{Status: status, BodySHA256: hex.EncodeToString(digest[:])}
 			}
 		case *http2.RSTStreamFrame:
-			return raceOutcome{Status: status, BodySHA256: bodyHash, Error: f.ErrCode.String()}
+			if f.Header().StreamID != streamID {
+				continue
+			}
+			digest := sha256.Sum256(bodyBuf)
+			return raceOutcome{Status: status, BodySHA256: hex.EncodeToString(digest[:]), Error: f.ErrCode.String()}
 		}
 	}
 }

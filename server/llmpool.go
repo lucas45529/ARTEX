@@ -219,14 +219,27 @@ func (h *healthSync) finish() {
 	}
 }
 
+func (h *healthSync) setRetryAfter(d time.Duration) {
+	h.mu.Lock()
+	h.retryAfter = d
+	h.mu.Unlock()
+}
+
+func (h *healthSync) retryDelay() time.Duration {
+	h.mu.Lock()
+	d := h.retryAfter
+	h.mu.Unlock()
+	if d <= 0 {
+		return time.Second
+	}
+	return d
+}
+
 func (h *healthSync) loop(ctx context.Context) {
 	defer close(h.done)
 	for {
 		failed := h.write(h.take())
-		delay := h.retryAfter
-		if delay <= 0 {
-			delay = time.Second
-		}
+		delay := h.retryDelay()
 		var retry <-chan time.Time
 		if failed {
 			retry = time.After(delay)
