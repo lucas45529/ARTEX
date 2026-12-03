@@ -365,7 +365,7 @@ func TestSessionCookieThroughRealMux(t *testing.T) {
 	s.authHashKey = fmt.Sprintf("test.password_hash.%d", stamp)
 	s.authVersionKey = fmt.Sprintf("test.password_version.%d", stamp)
 	defer func() { // deferred, not t.Cleanup: it must run before m.Close
-		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1 OR key=$2`, s.authHashKey, s.authVersionKey)
+		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1 OR key=$2 OR key=$3`, s.authHashKey, s.authVersionKey, authSessionGenKey)
 	}()
 	s.setupMu.Lock()
 	s.setupToken = "setup-ok"
@@ -398,6 +398,13 @@ func TestSessionCookieThroughRealMux(t *testing.T) {
 		t.Fatalf("POST /api/auth/logout: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	wantExpiredCookie(t, sessionCookieOf(rec), false)
+	rec = do("GET", "/api/tasks", "", map[string]string{"Authorization": "Bearer " + tok})
+	if rec.Code != 401 {
+		t.Fatalf("GET /api/tasks after logout: status=%d want 401", rec.Code)
+	}
+	rec = do("POST", "/api/auth/login", `{"username":"ARTEX","password":"correct-horse-1"}`, same)
+	tok = bodyToken(t, rec)
+	wantSessionCookie(t, sessionCookieOf(rec), tok, false)
 
 	// A password change ends every older session. The cookie that carried it
 	// is expired by the next request that shows it is dead, including this

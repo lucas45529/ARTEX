@@ -47,7 +47,20 @@ func (r *zeroCountRows) Next(dest []driver.Value) error {
 	return nil
 }
 
+func restoreSecretState(t *testing.T) {
+	t.Helper()
+	prevBox := activeSecretBox.Load()
+	prevTrace := trafficTraceKey.Load()
+	prevEphemeral := ephemeralSecret.Load()
+	t.Cleanup(func() {
+		activeSecretBox.Store(prevBox)
+		trafficTraceKey.Store(prevTrace)
+		ephemeralSecret.Store(prevEphemeral)
+	})
+}
+
 func TestPrivateModeSecretKeyIsEphemeralInRAM(t *testing.T) {
+	restoreSecretState(t)
 	t.Setenv("ARTEX_PRIVATE_MODE", "1")
 	t.Setenv(secretKeyEnv, "")
 
@@ -119,6 +132,7 @@ func (r *countRows) Next(dest []driver.Value) error {
 }
 
 func TestPrivateModeRefusesGeneratingKeyOverEncryptedBaseline(t *testing.T) {
+	restoreSecretState(t)
 	t.Setenv("ARTEX_PRIVATE_MODE", "1")
 	t.Setenv(secretKeyEnv, "")
 

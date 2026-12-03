@@ -232,6 +232,7 @@ func TestWebFetchRetryAfterLiveSwitchIsPinned(t *testing.T) {
 	scope, res, dialer := dialFixture(t, d, f.taskID)
 	var on atomic.Bool
 	scope.Enabled = on.Load
+	scope.Interceptor.SetDerivedExemptions(func() []string { return []string{"http://127.0.0.1:1"} })
 	addr, port, hits := listener(t, "retry-reached")
 	dialer.route("203.0.113.7:"+port, addr)
 	dialer.route("203.0.113.8:"+port, addr)

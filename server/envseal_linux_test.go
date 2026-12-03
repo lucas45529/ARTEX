@@ -52,7 +52,14 @@ func TestSealedEnvironmentHandoff(t *testing.T) {
 	want := map[string]string{
 		"ARTEX_PG_DSN":      "postgres://artex:p@ss@db.internal/artex?sslmode=disable\nsecond line\twith tab",
 		"ARTEX_PG_PASSWORD": "p/ss w@rd?#%",
+		"POSTGRES_PASSWORD": "pg-test-pass",
+		"PGPASSWORD":        "pgpass-test",
 		"ARTEX_SECRET_KEY":  "",
+		"ARTEX_JWT_KEY":     "jwt-key-test",
+		"ARTEX_JWT_SECRET":  "jwt-secret-test",
+		"ARTEX_TOKEN":       "artex-tok-test",
+		"ARTEX_STUDIO_TEXT_KEY_SHA256": "sha256-studio-test",
+		"SSLKEYLOGFILE":     "/tmp/sslkeylog-test",
 		"ANTHROPIC_API_KEY": "sk-ant-test",
 		"OPENAI_API_KEY":    "=leading-equals",
 		// The Bedrock gateway reads a bearer token and supports multiline headers.
