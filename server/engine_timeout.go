@@ -283,6 +283,22 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
 	}
 }
 
+// finalPlannerRoundContext derives a fresh child context for the terminal
+// judgment round off a non-cancelled parent with at least agent.FinalSettlementBudget,
+// so an already-expired task-deadline parent cannot immediately cancel it.
+func (e *Engine) finalPlannerRoundContext(ctx context.Context, t *Task, budget bool) (context.Context, context.CancelFunc) {
+	base := context.Background()
+	if ctx != nil {
+		base = context.WithoutCancel(ctx)
+	}
+	roundCtx, cancel := context.WithTimeout(base, agent.FinalSettlementBudget)
+	fctx := e.clockCtx(roundCtx, t, !budget)
+	if budget {
+		fctx = e.budgetRoundCtx(fctx, t, true)
+	}
+	return fctx, cancel
+}
+
 // runFinalPlannerRound drives exactly ONE terminal planner round with the
 // task-timeout planner words (final goal judgment; no new intents). Waits for the
 // LLM to be ready (bounded by ctx) so a completable task isn't mis-judged timeout.
@@ -303,12 +319,13 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool)
 		}
 		planner, _ = e.snapshotFor(t)
 	}
-	// Independent ctx (not wired to execCancel, so a pause/hard cancel cannot interrupt this
-	// final round), with Final injecting the task-timeout words.
-	fctx := e.clockCtx(ctx, t, !budget)
+	// Independent ctx (not wired to execCancel or an expired task-deadline parent,
+	// so a pause, hard cancel, or expired deadline cannot interrupt this final round),
+	// bounded by FinalSettlementBudget with Final injecting the task-timeout words.
+	fctx, roundCancel := e.finalPlannerRoundContext(ctx, t, budget)
+	defer roundCancel()
 	label := "task timeout settle"
 	if budget {
-		fctx = e.budgetRoundCtx(fctx, t, true)
 		label = "task budget settle"
 	}
 	if !e.beginTaskOperation(t.ID) {
