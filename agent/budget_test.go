@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Autumn-27/norma/llm"
@@ -154,4 +156,146 @@ func TestRestoreSpendCountsTowardCap(t *testing.T) {
 	}
 	var none *BudgetLedger
 	none.RestoreSpend(Spend{Tokens: 1, Turns: 1})
+}
+
+func TestBudgetWorkerReservationsPreventConcurrentOvershoot(t *testing.T) {
+	// 120k task budget (20k wrap-up reserve, 50k default worker estimate):
+	// at most 2 concurrent workers may reserve before hitting the reserve;
+	// a 3rd simultaneous claimer is blocked.
+	l := NewBudgetLedger(NewBudget(120_000, 0), NewBudget(0, 0))
+	if !l.ReserveWorker(1) {
+		t.Fatal("worker 1 reservation failed")
+	}
+	// Re-reserving the same intentID is idempotent and does not double-subtract.
+	if !l.ReserveWorker(1) {
+		t.Fatal("idempotent re-reservation for intent 1 failed")
+	}
+	if st := l.State(); st.Remaining.Tokens != 70_000 || !st.Dispatch {
+		t.Fatalf("after 1 reservation: %+v, want remaining 70000 and dispatch=true", st)
+	}
+	if !l.ReserveWorker(2) {
+		t.Fatal("worker 2 reservation failed")
+	}
+	if st := l.State(); st.Remaining.Tokens != 20_000 || !st.AtMargin || st.Dispatch {
+		t.Fatalf("after 2 reservations: %+v, want remaining 20000, AtMargin=true, dispatch=false", st)
+	}
+	if l.ReserveWorker(3) {
+		t.Fatal("worker 3 admitted despite reservations exhausting budget to margin")
+	}
+	l.ReleaseWorker(1)
+	if st := l.State(); st.Remaining.Tokens != 70_000 || !st.Dispatch {
+		t.Fatalf("after releasing 1: %+v, want remaining 70000 and dispatch=true", st)
+	}
+	if !l.ReserveWorker(3) {
+		t.Fatal("worker 3 should succeed after worker 1 released")
+	}
+	l.ReleaseWorker(2)
+	l.ReleaseWorker(3)
+
+	// Concurrent 3-worker race against a 70k budget (1 worker capacity above 20k reserve).
+	conc := NewBudgetLedger(NewBudget(70_000, 0), NewBudget(0, 0))
+	var admitted atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := int64(1); i <= 3; i++ {
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			<-start
+			if conc.ReserveWorker(id) {
+				admitted.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if got := admitted.Load(); got != 1 {
+		t.Fatalf("concurrent admissions = %d, want 1 (preventing 3x overshoot)", got)
+	}
+
+	// Nil ledger is a passthrough.
+	var none *BudgetLedger
+	if !none.ReserveWorker(99) {
+		t.Fatal("nil ledger ReserveWorker must return true")
+	}
+	none.ReleaseWorker(99)
+}
+
+func TestBudgetWrapupBlocksAllowsTriageTools(t *testing.T) {
+	allowed := []string{
+		"record_fact",
+		"insert_assets",
+		"report_finding",
+		"update_finding_report",
+		"record_coverage",
+		"list_findings",
+		"traffic_search",
+		"traffic_get",
+		"list_facts",
+	}
+	for _, tool := range allowed {
+		if BudgetWrapupBlocks(tool) {
+			t.Fatalf("BudgetWrapupBlocks(%q) = true, want false (allowed during wrap-up)", tool)
+		}
+	}
+	blocked := []string{"Bash", "WebFetch", "add_intent", "prove_goal"}
+	for _, tool := range blocked {
+		if !BudgetWrapupBlocks(tool) {
+			t.Fatalf("BudgetWrapupBlocks(%q) = false, want true (blocked during wrap-up)", tool)
+		}
+	}
+}
+
+func TestBudgetWrapupTurnCapOnTokenExhaustion(t *testing.T) {
+	if BudgetWrapupMaxTurns != 6 {
+		t.Fatalf("BudgetWrapupMaxTurns = %d, want 6", BudgetWrapupMaxTurns)
+	}
+	for _, tc := range []struct {
+		in, want int
+	}{
+		{0, 6},
+		{-1, 6},
+		{40, 6},
+		{6, 6},
+		{3, 3},
+	} {
+		if got := WrapupTurnCap(tc.in); got != tc.want {
+			t.Fatalf("WrapupTurnCap(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	// Unlimited turns + MaxTurns==0: capped to BudgetWrapupMaxTurns when token budget hits exhaustion.
+	l := NewBudgetLedger(NewBudget(100_000, 0), NewBudget(0, 0))
+	m := l.StartIntent()
+	ctx := WithIntentMeter(context.Background(), m)
+	if got := (&Worker{maxTurns: 0}).turnCap(ctx); got != 0 {
+		t.Fatalf("before token exhaustion: turnCap = %d, want 0 (unlimited)", got)
+	}
+	m.Record(llm.Usage{InputTokens: 80_000}) // hits 20k wrap-up reserve → Remaining().Tokens == 0
+	if !m.Exhausted() {
+		t.Fatal("expected meter to be exhausted at reserve")
+	}
+	if got := (&Worker{maxTurns: 0}).turnCap(ctx); got != BudgetWrapupMaxTurns {
+		t.Fatalf("after token exhaustion with maxTurns=0: turnCap = %d, want %d", got, BudgetWrapupMaxTurns)
+	}
+	if got := (&Worker{maxTurns: 40}).turnCap(ctx); got != BudgetWrapupMaxTurns {
+		t.Fatalf("after token exhaustion with maxTurns=40: turnCap = %d, want %d", got, BudgetWrapupMaxTurns)
+	}
+	if got := (&Worker{maxTurns: 4}).turnCap(ctx); got != 4 {
+		t.Fatalf("after token exhaustion with maxTurns=4: turnCap = %d, want 4", got)
+	}
+
+	// Finite remaining turns tighter than BudgetWrapupMaxTurns still wins.
+	lt := NewBudgetLedger(NewBudget(100_000, 10), NewBudget(0, 0))
+	mt := lt.StartIntent()
+	mt.Record(llm.Usage{InputTokens: 80_000}) // remaining above 2-turn reserve is 7 turns (> 6)
+	if got := mt.TurnCap(0); got != BudgetWrapupMaxTurns {
+		t.Fatalf("token exhausted with 7 turns left: TurnCap(0) = %d, want %d", got, BudgetWrapupMaxTurns)
+	}
+	lt2 := NewBudgetLedger(NewBudget(100_000, 5), NewBudget(0, 0))
+	mt2 := lt2.StartIntent()
+	mt2.Record(llm.Usage{InputTokens: 80_000}) // 5 - 1 - 2 = 2 turns left (< 6)
+	if got := mt2.TurnCap(0); got != 2 {
+		t.Fatalf("token exhausted with 2 turns left: TurnCap(0) = %d, want 2", got)
+	}
 }

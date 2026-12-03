@@ -30,6 +30,7 @@ const (
 	BudgetMarginMinTurns        = 2      // turn floor of the reserve
 	DefaultWorkerEstimateTokens = 50_000 // one worker run, until a worker of this task finished
 	DefaultWorkerEstimateTurns  = 10
+	BudgetWrapupMaxTurns        = 6 // turn cap during wrap-up when token budget hits exhaustion
 )
 
 // Budget caps tokens and turns; a dimension equal to Unlimited has no cap.
@@ -100,7 +101,8 @@ type BudgetLedger struct {
 	spent        Spend // planner rounds + worker runs
 	workerRuns   int64
 	workerSpent  Spend
-	wrapup       bool // the forced wrap-up has started
+	reservations map[int64]struct{} // in-flight worker intent IDs
+	wrapup       bool               // the forced wrap-up has started
 }
 
 // NewBudgetLedger returns nil when no budget is set: callers then change nothing.
@@ -108,7 +110,11 @@ func NewBudgetLedger(task, intent Budget) *BudgetLedger {
 	if task == NewBudget(0, 0) && intent == NewBudget(0, 0) {
 		return nil
 	}
-	return &BudgetLedger{task: task, intent: intent}
+	return &BudgetLedger{
+		task:         task,
+		intent:       intent,
+		reservations: make(map[int64]struct{}),
+	}
 }
 
 // RestoreSpend adds usage that was already recorded before this ledger existed.
@@ -143,20 +149,66 @@ type BudgetState struct {
 
 // State reports the remaining budget and whether a worker may be dispatched:
 // not once the wrap-up started or the reserve is reached, and not when the
-// remaining budget is below one worker's estimated cost (the average of this
-// task's finished worker runs, else the defaults; never above the intent cap).
+// remaining budget (net of active in-flight worker reservations) is below one
+// worker's estimated cost (the average of this task's finished worker runs, else
+// the defaults; never above the intent cap).
 func (l *BudgetLedger) State() BudgetState {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	rem, m := l.task.Remaining(l.spent), WrapupMargin(l.task)
+	return l.stateLocked()
+}
+
+func (l *BudgetLedger) stateLocked() BudgetState {
+	m := WrapupMargin(l.task)
 	est := Spend{DefaultWorkerEstimateTokens, DefaultWorkerEstimateTurns}
 	if l.workerRuns > 0 {
 		est = Spend{l.workerSpent.Tokens / l.workerRuns, l.workerSpent.Turns / l.workerRuns}
 	}
 	est = Spend{min(est.Tokens, l.intent.Tokens), min(est.Turns, l.intent.Turns)}
+	rem := l.task.Remaining(l.spent)
+	if active := int64(len(l.reservations)); active > 0 {
+		rem = Budget{
+			Tokens: left(rem.Tokens, active*est.Tokens),
+			Turns:  left(rem.Turns, active*est.Turns),
+		}
+	}
 	at := (rem.Tokens != Unlimited && rem.Tokens <= m.Tokens) || (rem.Turns != Unlimited && rem.Turns <= m.Turns)
 	return BudgetState{Task: l.task, Remaining: rem, Margin: m, Spent: l.spent, Estimate: est, AtMargin: at,
 		Dispatch: !l.wrapup && !at && rem.Tokens >= est.Tokens && rem.Turns >= est.Turns}
+}
+
+// ReserveWorker reserves one worker slot for intentID if the remaining budget
+// (net of already-active reservations) still permits dispatch. A nil ledger is a
+// passthrough that returns true; reserving an already-reserved intentID is a
+// no-op returning true.
+func (l *BudgetLedger) ReserveWorker(intentID int64) bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.reservations[intentID]; ok {
+		return true
+	}
+	if !l.stateLocked().Dispatch {
+		return false
+	}
+	if l.reservations == nil {
+		l.reservations = make(map[int64]struct{})
+	}
+	l.reservations[intentID] = struct{}{}
+	return true
+}
+
+// ReleaseWorker releases an in-flight worker reservation for intentID. A nil
+// ledger or unreserved intentID is a safe no-op.
+func (l *BudgetLedger) ReleaseWorker(intentID int64) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.reservations, intentID)
 }
 
 // BeginWrapup marks the forced wrap-up; true only for the first caller, so the
@@ -226,9 +278,16 @@ func (m *IntentMeter) Finish() {
 }
 
 // BudgetWrapupBlocks reports whether a worker tool is refused once its budget is
-// exhausted: all but the write-back tools, so the run records facts and stops.
+// exhausted: all but the write-back and read/triage helper tools, so the run
+// can check duplicates, bind evidence, record facts, and stop.
 func BudgetWrapupBlocks(tool string) bool {
-	return tool != "record_fact" && tool != "insert_assets" && tool != "report_finding" && tool != "update_finding_report" && tool != "record_coverage"
+	switch tool {
+	case "record_fact", "insert_assets", "report_finding", "update_finding_report", "record_coverage",
+		"list_findings", "traffic_search", "traffic_get", "list_facts":
+		return false
+	default:
+		return true
+	}
 }
 
 // WorkerBudgetWrapup is returned in place of a refused tool call.
@@ -269,6 +328,36 @@ func plannerBudgetBlock(ctx context.Context) string {
 	return s
 }
 
+// WrapupTurnCap clamps maxTurns to BudgetWrapupMaxTurns when token budget hits
+// exhaustion, even if maxTurns <= 0 (unlimited).
+func WrapupTurnCap(maxTurns int) int {
+	if maxTurns <= 0 || maxTurns > BudgetWrapupMaxTurns {
+		return BudgetWrapupMaxTurns
+	}
+	return maxTurns
+}
+
+// TurnCap returns maxTurns clamped by the intent's effective remaining turns
+// (never 0 when turns are limited, which harness reads as unlimited). When
+// tokens are exhausted, it applies WrapupTurnCap even if maxTurns == 0.
+func (m *IntentMeter) TurnCap(maxTurns int) int {
+	if m == nil {
+		return maxTurns
+	}
+	rem := m.Remaining()
+	capTurns := maxTurns
+	if rem.Tokens == 0 {
+		capTurns = WrapupTurnCap(capTurns)
+	}
+	if rem.Turns == Unlimited {
+		return capTurns
+	}
+	if c := int(max(rem.Turns, 1)); capTurns <= 0 || c < capTurns {
+		return c
+	}
+	return capTurns
+}
+
 // turnCap is the worker's MaxTurns for this run: its own, clamped by the
 // intent's effective remaining turns (never 0, which harness reads as unlimited).
 func (w *Worker) turnCap(ctx context.Context) int {
@@ -276,12 +365,5 @@ func (w *Worker) turnCap(ctx context.Context) int {
 	if m == nil {
 		return w.maxTurns
 	}
-	rem := m.Remaining().Turns
-	if rem == Unlimited {
-		return w.maxTurns
-	}
-	if c := int(max(rem, 1)); w.maxTurns <= 0 || c < w.maxTurns {
-		return c
-	}
-	return w.maxTurns
+	return m.TurnCap(w.maxTurns)
 }

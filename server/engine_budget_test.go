@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,4 +132,85 @@ func TestResetSettledRunReseedsBudgetFromUsage(t *testing.T) {
 		t.Fatalf("reseed still past the wrap-up margin: remaining=%d margin=%d dispatch=%v",
 			got.Remaining.Tokens, got.Margin.Tokens, got.Dispatch)
 	}
+}
+
+func TestEngineBudgetWorkerReservationAndRelease(t *testing.T) {
+	for _, k := range []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
+		t.Setenv(k, "")
+	}
+	ctx := context.Background()
+	eNoBudget := NewEngine(nil)
+	ran := false
+	if !eNoBudget.budgetRunWorker(ctx, "task-none", 1, func(wctx context.Context, m *agent.IntentMeter) {
+		ran = true
+		if wctx != ctx || m != nil {
+			t.Fatal("no budget: expected passthrough context and nil meter")
+		}
+	}) || !ran {
+		t.Fatal("no budget: budgetRunWorker must admit and run callback")
+	}
+
+	// With a 120k task budget (20k reserve, 50k default worker estimate):
+	// 2 workers may reserve concurrently; the 3rd is blocked until one releases.
+	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "120000")
+	e := NewEngine(nil)
+	const taskID = "11"
+	if !e.budgetReserveWorker(taskID, 101) || e.budgetBlocksClaim(taskID) {
+		t.Fatal("worker 101 should reserve and leave room for a second worker")
+	}
+	if !e.budgetReserveWorker(taskID, 102) || !e.budgetBlocksClaim(taskID) {
+		t.Fatal("worker 102 should reserve and then block a 3rd claim")
+	}
+	if e.budgetReserveWorker(taskID, 103) {
+		t.Fatal("worker 103 must be rejected while 101 and 102 hold reservations")
+	}
+	e.budgetReleaseWorker(taskID, 101)
+	if e.budgetBlocksClaim(taskID) {
+		t.Fatal("releasing worker 101 should allow claiming again")
+	}
+	e.budgetReleaseWorker(taskID, 102)
+
+	// budgetRunWorker releases even if fn panics, and folds meter.Finish() when returning normally.
+	func() {
+		defer func() { _ = recover() }()
+		e.budgetRunWorker(ctx, taskID, 104, func(context.Context, *agent.IntentMeter) {
+			panic("boom")
+		})
+	}()
+	if l := e.budgetFor(taskID); l.State().Remaining.Tokens != 120_000 {
+		t.Fatalf("after panic in budgetRunWorker: remaining = %d, want 120000 (reservation released)", l.State().Remaining.Tokens)
+	}
+
+	// Concurrent budgetRunWorker calls against a 70k budget admit only 1 worker at a time.
+	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "70000")
+	eConc := NewEngine(nil)
+	var admitted atomic.Int32
+	gate := make(chan struct{})
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := int64(1); i <= 3; i++ {
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			<-gate
+			eConc.budgetRunWorker(ctx, "12", id, func(_ context.Context, m *agent.IntentMeter) {
+				admitted.Add(1)
+				m.Record(llm.Usage{OutputTokens: 10_000})
+				<-release
+			})
+		}(i)
+	}
+	close(gate)
+	deadline := time.Now().Add(2 * time.Second)
+	for admitted.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := admitted.Load(); got != 1 {
+		close(release)
+		wg.Wait()
+		t.Fatalf("concurrent budgetRunWorker admissions = %d, want 1", got)
+	}
+	close(release)
+	wg.Wait()
 }
