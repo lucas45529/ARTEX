@@ -248,4 +248,33 @@ func TestWaitForLeaseDefaultAndCeiling(t *testing.T) {
 	if !strings.Contains(res.Flatten(), `"acquired":false`) {
 		t.Fatalf("expected acquired=false while lease held, got %s", res.Flatten())
 	}
+
+	// Route-scoped wait_for_lease: /rest held by 1688 does not block /api for 1689,
+	// while /rest blocks until released.
+	gRoute := intercept.NewStatefulTargetGuard()
+	gRoute.AcquireMutationLeaseForRoute("42", "api.lab.local", "/rest", 1688)
+	tsRoute := NewToolSet(nil, "worker#2")
+	tsRoute.SetTaskID(42)
+	tsRoute.SetStatefulGuard(gRoute)
+	ctxRoute := intercept.WithStatefulActor(intercept.WithStatefulGuard(context.Background(), gRoute), "42", 1689)
+
+	apiRes, err := tsRoute.waitForLease().Call(ctxRoute, json.RawMessage(`{"host":"api.lab.local","route_prefix":"/api","max_wait_s":1}`), nil)
+	if err != nil || apiRes.IsError {
+		t.Fatalf("wait_for_lease route_prefix=/api failed: err=%v res=%s", err, apiRes.Flatten())
+	}
+	if !strings.Contains(apiRes.Flatten(), `"acquired":true`) || !strings.Contains(apiRes.Flatten(), `"/api"`) {
+		t.Fatalf("expected immediate acquire for disjoint route /api, got %s", apiRes.Flatten())
+	}
+
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		gRoute.ReleaseIntent("42", 1688)
+	}()
+	restRes, err := tsRoute.waitForLease().Call(ctxRoute, json.RawMessage(`{"host":"api.lab.local","route_prefix":"/rest","max_wait_s":2}`), nil)
+	if err != nil || restRes.IsError {
+		t.Fatalf("wait_for_lease route_prefix=/rest failed: err=%v res=%s", err, restRes.Flatten())
+	}
+	if !strings.Contains(restRes.Flatten(), `"acquired":true`) || !strings.Contains(restRes.Flatten(), `"holder_intent_id":1689`) {
+		t.Fatalf("expected /rest acquired after release, got %s", restRes.Flatten())
+	}
 }

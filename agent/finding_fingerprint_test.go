@@ -247,6 +247,16 @@ func TestFindingFingerprintVulnClassSynonymsAndCWEAliases(t *testing.T) {
 		{"SSRF", "Server-Side Request Forgery", "CWE-918"},
 		{"JWT", "JSON Web Token", "JWT Signature Bypass", "CWE-345", "CWE-347"},
 		{"Mass Assignment", "BOPLA", "Broken Object Property Level Authorization", "CWE-915"},
+		{"SSTI", "Server-Side Template Injection", "Template Injection", "CWE-1336"},
+		{"RCE", "Remote Code Execution", "Command Injection", "OS Command Injection", "CWE-78", "CWE-94"},
+		{"NoSQLi", "NoSQL Injection", "NoSQL", "CWE-943"},
+		{"auth_bypass", "Authentication Bypass", "Improper Authentication", "CWE-287"},
+		{"sensitive_data_exposure", "Information Disclosure", "Data Exposure", "CWE-200"},
+		{"file_upload", "Unrestricted File Upload", "Arbitrary File Upload", "CWE-434"},
+		{"open_redirect", "URL Redirection", "Unvalidated Redirect", "CWE-601"},
+		{"race_condition", "TOCTOU", "CWE-362"},
+		{"deserialization", "Insecure Deserialization", "Deserialization of Untrusted Data", "CWE-502"},
+		{"prototype_pollution", "Prototype Pollution", "CWE-1321"},
 	}
 
 	groupFPs := make([]string, 0, len(synonymGroups))
@@ -418,5 +428,29 @@ func TestFindingFingerprintJuiceShopDuplicates(t *testing.T) {
 	}
 	if fpOther, fpBola := FindingFingerprint(otherEndpoint), FindingFingerprint(bolaA); fpOther == "" || fpOther == fpBola {
 		t.Fatalf("distinct Juice Shop endpoint must not collide: other=%q bola=%q", fpOther, fpBola)
+	}
+
+	// 4. IDOR duplicates across slightly different names and concrete/templated IDs on /rest/basket/{id}.
+	idorNum2 := db.RecordFindingInput{
+		VulnClass: "IDOR",
+		Name:      "Customer Basket Access",
+		Summary:   "GET https://juice-shop.local/rest/basket/2 exposes victim basket",
+		AssetIDs:  []int64{101},
+	}
+	idorTemplate := db.RecordFindingInput{
+		VulnClass: "BOLA",
+		Name:      "Unauthorized read on /rest/basket/{id}",
+		Summary:   "GET https://juice-shop.local/rest/basket/{id} leaks another user's items",
+		AssetIDs:  []int64{101},
+	}
+	idorColon := db.RecordFindingInput{
+		VulnClass: "CWE-639",
+		Name:      "Basket endpoint IDOR",
+		Summary:   "GET https://juice-shop.local/rest/basket/:basketId returns other customer basket",
+		AssetIDs:  []int64{101},
+	}
+	fpNum2, fpTpl, fpColon := FindingFingerprint(idorNum2), FindingFingerprint(idorTemplate), FindingFingerprint(idorColon)
+	if fpNum2 == "" || fpNum2 != fpTpl || fpNum2 != fpColon {
+		t.Fatalf("IDOR variants on /rest/basket/{id} must collapse: num2=%q tpl=%q colon=%q", fpNum2, fpTpl, fpColon)
 	}
 }

@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -375,4 +377,249 @@ func TestProveGoalTrafficDisabledAndCoverageDisabledPG(t *testing.T) {
 		t.Fatalf("goal_met with coverageDisabled=true should not require discovery_artifact: err=%v res=%s", err, gmRes.Flatten())
 	}
 	_ = strconv.FormatInt(goalA, 10)
+}
+
+func TestFactEvidenceLinesArrowSplitAndSingleRecordFactWarningPG(t *testing.T) {
+	lines := factEvidenceLines("curl -s http://target/ -> Server: nginx/1.25.4\ncurl -s http://target/ => X-Powered-By: Express\nshort -> ok")
+	for _, want := range []string{"curl -s http://target/", "Server: nginx/1.25.4", "X-Powered-By: Express"} {
+		if !slices.Contains(lines, want) {
+			t.Fatalf("factEvidenceLines missing %q in %#v", want, lines)
+		}
+	}
+	if slices.Contains(lines, "short") || slices.Contains(lines, "ok") {
+		t.Fatalf("factEvidenceLines should skip sub-segments < 12 runes: %#v", lines)
+	}
+
+	s := guardTaskStore(t)
+	intent := addGuardNode(t, s, db.KindIntent, map[string]any{"summary": "fingerprint header"}, "running")
+	if _, err := s.AppendActivity(db.Activity{
+		NodeID: &intent, Worker: "work#1", Kind: "tool_result", Tool: "Bash",
+		Detail: "HTTP/1.1 200 OK\nServer: nginx/1.25.4",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tsx := NewToolSet(s, "work#1")
+	tsx.SetOwnerNode(intent)
+
+	desc := tsx.recordFact().Description()
+	if !strings.Contains(desc, "command on line 1") || !strings.Contains(desc, "verbatim proving output lines below it") {
+		t.Fatalf("record_fact description should instruct command on line 1 and verbatim output below: %q", desc)
+	}
+
+	// 1. Single-item mode with "cmd -> output" matches verbatim output segment and is NOT downgraded.
+	resOK := callGuardTool(t, tsx.recordFact(), `{"summary":"Server runs nginx","evidence":"curl -si http://t/ -> Server: nginx/1.25.4","confidence":"observed","source":"tool_output"}`)
+	if resOK.IsError || !strings.HasPrefix(resOK.Flatten(), "fact recorded: ") {
+		t.Fatalf("single-item record_fact arrow evidence failed: %s", resOK.Flatten())
+	}
+	okID, err := strconv.ParseInt(strings.TrimPrefix(resOK.Flatten(), "fact recorded: "), 10, 64)
+	if err != nil {
+		t.Fatalf("parse ok fact id: %v", err)
+	}
+	nOK, err := s.GetNode(okID)
+	if err != nil || nOK == nil {
+		t.Fatal(err)
+	}
+	var pOK map[string]any
+	_ = json.Unmarshal(nOK.Payload, &pOK)
+	if pOK["provenance"] != factProvenanceRecorded || pOK["source"] != "tool_output" {
+		t.Fatalf("expected recorded provenance for arrow-split verbatim output, got %#v", pOK)
+	}
+	if len(resOK.Extra) != 0 {
+		t.Fatalf("did not expect provenance_warning Extra for verbatim match, got %+v", resOK.Extra)
+	}
+
+	// 2. Single-item mode with uncorroborated observed tool_output surfaces provenance_warning in Extra while keeping Flatten() parseable.
+	resWarn, err := tsx.recordFact().Call(t.Context(), json.RawMessage(`{"summary":"Server runs Apache","evidence":"saw apache header","confidence":"observed","source":"tool_output"}`), nil)
+	if err != nil || resWarn.IsError {
+		t.Fatalf("single-item record_fact failed: err=%v res=%s", err, resWarn.Flatten())
+	}
+	if _, err := strconv.ParseInt(strings.TrimPrefix(resWarn.Flatten(), "fact recorded: "), 10, 64); err != nil {
+		t.Fatalf("single-item record_fact Flatten() must stay parseable: %q (%v)", resWarn.Flatten(), err)
+	}
+	if len(resWarn.Extra) == 0 || !strings.Contains(resWarn.Extra[0].Text(), "provenance_warning") || !strings.Contains(resWarn.Extra[0].Text(), "downgraded") {
+		t.Fatalf("expected provenance_warning in single-item record_fact Extra, got %+v", resWarn.Extra)
+	}
+}
+
+func TestAddFindingAutoInheritAssetsFlagCorroborationAndStaticProofPG(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+	ensureTestSecrets(t, d)
+	task, err := d.CreateTaskWithOptions("auto-inherit-assets", "verify auto-inherited assets & flag check", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetIntentID, err := d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL:    "https://intent-target.example.test/api",
+		TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetHostID, err := d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL:    "https://host-match.example.test/login",
+		TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.DeleteFindingsByTask(task.ID)
+		_ = d.DeleteTask(task.ID)
+		_, _ = d.Exec(`DELETE FROM assets WHERE id IN ($1,$2)`, assetIntentID, assetHostID)
+	})
+
+	store := d.Exploration(task.ExplorationID)
+	goalA := addGuardNode(t, store, db.KindGoal, map[string]any{"text": "prove intent asset inheritance"}, "open")
+	goalB := addGuardNode(t, store, db.KindGoal, map[string]any{"text": "prove host-matched asset inheritance"}, "open")
+	goalStatic := addGuardNode(t, store, db.KindGoal, map[string]any{"text": "reject static-analysis-unexecuted"}, "open")
+
+	// Intent anchored to assetIntentID.
+	intentID, err := store.AddIntent(map[string]any{"summary": "probe intent-target"}, 5, []int64{assetIntentID}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendActivity(db.Activity{
+		NodeID: &intentID, Worker: "worker-1", Kind: "tool_result", Tool: "Bash",
+		Detail: "HTTP/1.1 200 OK\nCTF{real_live_flag_1234}",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	worker := NewToolSet(store, "worker-1")
+	worker.SetTaskID(task.ID)
+	worker.SetAssetStore(d.Assets(), d.Companies())
+
+	// 1. Omitted asset_ids with intent in RunInfo context inherits assetIntentID and uncorroborated flag warns.
+	ctxWithIntent := WithRunInfo(t.Context(), RunInfo{TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentID})
+	resGuessed, err := worker.addFinding().Call(ctxWithIntent, json.RawMessage(`{"vulnclass":"IDOR","severity":"high","name":"Basket IDOR","summary":"Captured CTF{guessed_flag_9999} from basket","evidence":"saw CTF{guessed_flag_9999}"}`), nil)
+	if err != nil || resGuessed.IsError {
+		t.Fatalf("report_finding failed: err=%v res=%s", err, resGuessed.Flatten())
+	}
+	var outGuessed struct {
+		FindingID        int64  `json:"finding_id,string"`
+		NodeID           int64  `json:"finding_node_id,string"`
+		FlagCorroborated *bool  `json:"flag_corroborated"`
+		EvidenceWarning  string `json:"evidence_warning"`
+	}
+	if err := json.Unmarshal([]byte(strings.SplitN(resGuessed.Flatten(), "\n", 2)[1]), &outGuessed); err != nil {
+		t.Fatal(err)
+	}
+	if outGuessed.FlagCorroborated == nil || *outGuessed.FlagCorroborated {
+		t.Fatalf("expected flag_corroborated=false for uncorroborated flag, got %v", outGuessed.FlagCorroborated)
+	}
+	if !strings.Contains(outGuessed.EvidenceWarning, "tool_result") {
+		t.Fatalf("expected evidence_warning instructing live execution, got %q", outGuessed.EvidenceWarning)
+	}
+	// Verify asset_ids was inherited from intent -> bind traffic and prove_goal succeeds!
+	if err := d.WithEvidenceTx(t.Context(), func(tx *sql.Tx) error {
+		return db.AddFindingTrafficTx(tx, outGuessed.FindingID, []db.PreparedTrafficEvidence{{
+			Ref:      db.TrafficRef{TrafficID: "ex-intent-inherited", Role: "proof", Note: "ok"},
+			Snapshot: seedTestTrafficSnapshot("ex-intent-inherited", "https://intent-target.example.test/api/flag", "rh-1", "sh-1"),
+		}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	planner := NewToolSet(store, "planner")
+	planner.SetTaskID(task.ID)
+	planner.SetAssetStore(d.Assets(), d.Companies())
+	planner.SetTrafficProofChecker(func(_ context.Context, tid string) (bool, error) {
+		return tid == "ex-intent-inherited" || tid == "ex-host-matched", nil
+	})
+	proveIn, _ := json.Marshal(map[string]any{"goal_id": goalA, "evidence_id": outGuessed.NodeID, "reason": "inherited asset"})
+	if pRes := callGuardTool(t, planner.proveGoal(), string(proveIn)); pRes.IsError || nodeState(t, store, goalA) != "met" {
+		t.Fatalf("expected prove_goal to succeed with auto-inherited intent asset: err=%v msg=%s", pRes.IsError, pRes.Flatten())
+	}
+
+	// 2. Verbatim flag in tool_result -> flag_corroborated=true and no flag warning.
+	resReal, err := worker.addFinding().Call(ctxWithIntent, json.RawMessage(`{"vulnclass":"IDOR","severity":"high","name":"Basket IDOR 2","summary":"Captured CTF{real_live_flag_1234} on /rest/basket/2","evidence":"CTF{real_live_flag_1234}"}`), nil)
+	if err != nil || resReal.IsError {
+		t.Fatalf("report_finding failed: err=%v res=%s", err, resReal.Flatten())
+	}
+	var outReal struct {
+		FlagCorroborated *bool  `json:"flag_corroborated"`
+		EvidenceWarning  string `json:"evidence_warning"`
+	}
+	if err := json.Unmarshal([]byte(strings.SplitN(resReal.Flatten(), "\n", 2)[1]), &outReal); err != nil {
+		t.Fatal(err)
+	}
+	if outReal.FlagCorroborated == nil || !*outReal.FlagCorroborated || outReal.EvidenceWarning != "" {
+		t.Fatalf("expected flag_corroborated=true and empty warning, got %+v", outReal)
+	}
+
+	// 3. No intent asset, omitted asset_ids, host URL in summary matches t.as asset -> prove_goal succeeds!
+	resHost, err := worker.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"SQLi","severity":"high","name":"Login SQLi","summary":"SQLi on https://host-match.example.test/login","evidence":"POST https://host-match.example.test/login"}`), nil)
+	if err != nil || resHost.IsError {
+		t.Fatalf("report_finding host-match failed: err=%v res=%s", err, resHost.Flatten())
+	}
+	var outHost struct {
+		FindingID int64 `json:"finding_id,string"`
+		NodeID    int64 `json:"finding_node_id,string"`
+	}
+	if err := json.Unmarshal([]byte(strings.SplitN(resHost.Flatten(), "\n", 2)[1]), &outHost); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WithEvidenceTx(t.Context(), func(tx *sql.Tx) error {
+		return db.AddFindingTrafficTx(tx, outHost.FindingID, []db.PreparedTrafficEvidence{{
+			Ref:      db.TrafficRef{TrafficID: "ex-host-matched", Role: "proof", Note: "ok"},
+			Snapshot: seedTestTrafficSnapshot("ex-host-matched", "https://host-match.example.test/login", "rh-2", "sh-2"),
+		}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	proveHostIn, _ := json.Marshal(map[string]any{"goal_id": goalB, "evidence_id": outHost.NodeID, "reason": "host matched asset"})
+	if pRes := callGuardTool(t, planner.proveGoal(), string(proveHostIn)); pRes.IsError || nodeState(t, store, goalB) != "met" {
+		t.Fatalf("expected prove_goal to succeed with host-matched asset: err=%v msg=%s", pRes.IsError, pRes.Flatten())
+	}
+
+	// 4. proof_basis=static-analysis-unexecuted warns on report_finding and is refused by prove_goal when live capture is required.
+	resStatic, err := worker.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"RCE","severity":"high","name":"Static RCE","summary":"Unvalidated exec on https://host-match.example.test/eval","evidence":"eval(req.body.cmd)","proof_basis":"static-analysis-unexecuted"}`), nil)
+	if err != nil || resStatic.IsError {
+		t.Fatalf("report_finding static failed: err=%v res=%s", err, resStatic.Flatten())
+	}
+	var outStatic struct {
+		NodeID          int64  `json:"finding_node_id,string"`
+		ProofBasis      string `json:"proof_basis"`
+		EvidenceWarning string `json:"evidence_warning"`
+	}
+	if err := json.Unmarshal([]byte(strings.SplitN(resStatic.Flatten(), "\n", 2)[1]), &outStatic); err != nil {
+		t.Fatal(err)
+	}
+	if outStatic.ProofBasis != "static-analysis-unexecuted" || !strings.Contains(outStatic.EvidenceWarning, "static-analysis-unexecuted") {
+		t.Fatalf("expected static-analysis-unexecuted warning, got %+v", outStatic)
+	}
+	proveStaticIn, _ := json.Marshal(map[string]any{"goal_id": goalStatic, "evidence_id": outStatic.NodeID, "reason": "static"})
+	if pRes := callGuardTool(t, planner.proveGoal(), string(proveStaticIn)); !pRes.IsError || !strings.Contains(pRes.Flatten(), "static-analysis-unexecuted") {
+		t.Fatalf("expected prove_goal to refuse static-analysis-unexecuted when live capture required, got err=%v msg=%s", pRes.IsError, pRes.Flatten())
+	}
+}
+
+func TestGraphOverviewFindingListVulnClassSeverityAndSummaryPG(t *testing.T) {
+	s := guardTaskStore(t)
+	addGuardNode(t, s, db.KindFinding, map[string]any{"summary": "Search SQLi", "vulnclass": "SQL Injection", "severity": "high"}, "confirmed")
+	addGuardNode(t, s, db.KindFinding, map[string]any{"summary": "Login SQLi", "vulnclass": "CWE-89", "severity": "critical"}, "confirmed")
+	addGuardNode(t, s, db.KindFinding, map[string]any{"summary": "Template SSTI", "vulnclass": "SSTI", "severity": "high"}, "confirmed")
+	addGuardNode(t, s, db.KindFinding, map[string]any{"summary": "Noise FP", "vulnclass": "XSS", "severity": "low", "status": "false_positive"}, "confirmed")
+
+	ov := NewToolSet(s, "planner").graphOverviewData()
+	list, _ := ov["finding_list"].([]map[string]any)
+	if len(list) != 4 {
+		t.Fatalf("expected 4 findings in finding_list, got %d", len(list))
+	}
+	for _, item := range list {
+		if _, ok := item["vulnclass"]; !ok {
+			t.Fatalf("finding_list entry missing vulnclass: %#v", item)
+		}
+		if _, ok := item["severity"]; !ok {
+			t.Fatalf("finding_list entry missing severity: %#v", item)
+		}
+	}
+	vcs, ok := ov["vuln_class_summary"].(map[string]int)
+	if !ok {
+		t.Fatalf("expected vuln_class_summary map[string]int, got %T", ov["vuln_class_summary"])
+	}
+	if vcs["sqli"] != 2 || vcs["ssti"] != 1 || vcs["xss"] != 0 {
+		t.Fatalf("unexpected vuln_class_summary: %#v", vcs)
+	}
 }
