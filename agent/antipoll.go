@@ -95,7 +95,23 @@ func (d *pollLoopDetector) onToolUse(toolUseID, toolName, inputJSON string) {
 	if d == nil {
 		return
 	}
-	if toolName == "Sleep" {
+	if toolName == "ExecuteExtraTool" {
+		var wrap struct {
+			ToolName string          `json:"tool_name"`
+			Params   json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal([]byte(inputJSON), &wrap) == nil {
+			if inner := strings.TrimSpace(wrap.ToolName); inner != "" && inner != "ExecuteExtraTool" {
+				toolName = inner
+				if len(wrap.Params) > 0 {
+					inputJSON = string(wrap.Params)
+				} else {
+					inputJSON = "{}"
+				}
+			}
+		}
+	}
+	if strings.EqualFold(toolName, "sleep") {
 		d.sawSleep = true
 		return
 	}

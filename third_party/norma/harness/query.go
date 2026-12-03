@@ -210,7 +210,11 @@ func (d *QueryDeps) withDefaults(in QueryInput) {
 func Query(ctx context.Context, in QueryInput, deps QueryDeps) iter.Seq2[Event, error] {
 	deps.withDefaults(in)
 	if in.UntrustedOutputBoundary {
+		prevLen := len(in.System)
 		in.System = withUntrustedNote(in.System)
+		if len(in.System) > prevLen && in.DynamicBoundary > 0 && in.DynamicBoundary >= prevLen {
+			in.DynamicBoundary++
+		}
 	}
 	conc := in.MaxConcurrency
 	if conc <= 0 {

@@ -256,12 +256,32 @@ func TestWireAgentAugment_DefersSecondaryWorkerTools(t *testing.T) {
 		}
 	}
 
-	// Non-worker roles must NOT receive worker secondary tool deferral.
+	// Non-worker, non-planner roles must NOT receive worker/planner secondary tool deferral.
+	_, defMain, clMain := agent.ToolAugment()(context.Background(), "mainagent")
+	clMain()
+	for _, name := range wantSecondary {
+		if slices.Contains(defMain.Deferred, name) {
+			t.Errorf("mainagent unexpectedly deferred %q", name)
+		}
+	}
+
+	// Planner receives its own secondary deferral set (not worker-only tools).
 	_, defPlanner, clPlanner := agent.ToolAugment()(context.Background(), "planner")
 	clPlanner()
-	for _, name := range wantSecondary {
-		if slices.Contains(defPlanner.Deferred, name) {
-			t.Errorf("planner unexpectedly deferred %q", name)
+	for _, name := range agent.SecondaryPlannerToolNames() {
+		if !slices.Contains(defPlanner.Deferred, name) {
+			t.Errorf("planner def.Deferred missing %q", name)
+		}
+		if !slices.Contains(defPlanner.GlobalNames, name) {
+			t.Errorf("planner def.GlobalNames missing %q", name)
+		}
+		if defPlanner.Unlock == nil || !defPlanner.Unlock.Has(name) {
+			t.Errorf("planner def.Unlock missing %q", name)
+		}
+	}
+	for _, workerOnly := range []string{"WebFetch", "TodoWrite", "ingest_bbot", "ingest_scan_output", "red_race", "lease_status", "shell_open"} {
+		if slices.Contains(defPlanner.Deferred, workerOnly) {
+			t.Errorf("planner unexpectedly deferred worker-only tool %q", workerOnly)
 		}
 	}
 
@@ -395,7 +415,8 @@ func TestWireAgentAugment_DefersSecondaryWorkerTools(t *testing.T) {
 		"Bash", "Read", "Write", "Edit", "Glob", "Grep",
 		"list_findings", "report_finding", "record_fact",
 		"insert_assets", "list_assets", "record_coverage",
-		"node_detail", "lease_status", "wait_for_lease", "task_brief",
+		"save_task_credential", "list_task_credentials",
+		"node_detail", "task_brief",
 		"Skill", actool.SearchExtraToolsName, actool.ExecuteExtraToolName,
 	}
 	for _, name := range wantEager {
@@ -584,7 +605,8 @@ func TestSecondaryWorkerToolsDeferredFlow_NoPG(t *testing.T) {
 		"Bash", "Read", "Write", "Edit", "Glob", "Grep",
 		"list_findings", "report_finding", "record_fact",
 		"insert_assets", "list_assets", "record_coverage",
-		"node_detail", "lease_status", "wait_for_lease", "task_brief",
+		"save_task_credential", "list_task_credentials",
+		"node_detail", "task_brief",
 		"Skill", actool.SearchExtraToolsName, actool.ExecuteExtraToolName,
 	} {
 		if !eager[want] {
@@ -607,5 +629,148 @@ func TestSecondaryWorkerToolsDeferredFlow_NoPG(t *testing.T) {
 	}
 	if toolResults[1].IsError || !strings.Contains(toolResults[1].Content[0].Text, "probe.txt") {
 		t.Fatalf("ExecuteExtraTool(LS) failed: %+v", toolResults[1])
+	}
+}
+
+func TestSecondaryPlannerToolsDeferredFlow_NoPG(t *testing.T) {
+	t.Setenv(agent.DeferSecondaryToolsEnv, "")
+
+	wantPlannerSecondary := agent.SecondaryPlannerToolNames()
+
+	// Opt-out check (0, false, off).
+	for _, optOut := range []string{"0", "false", "off"} {
+		t.Setenv(agent.DeferSecondaryToolsEnv, optOut)
+		unlockOff := actool.NewUnlockSet()
+		allOff, globalOff := applyPlannerSecondaryDeferral("planner", nil, nil, map[string]bool{}, unlockOff)
+		if len(allOff) != 0 || len(globalOff) != 0 || len(unlockOff.List()) != 0 {
+			t.Fatalf("ARTEX_DEFER_SECONDARY_TOOLS=%s deferred planner tools unexpectedly: all=%v global=%v", optOut, allOff, globalOff)
+		}
+	}
+	t.Setenv(agent.DeferSecondaryToolsEnv, "")
+
+	// Non-planner roles must not receive planner secondary deferral.
+	for _, role := range []string{"worker", "mainagent", "auto"} {
+		unlockOther := actool.NewUnlockSet()
+		allOther, globalOther := applyPlannerSecondaryDeferral(role, nil, nil, map[string]bool{}, unlockOther)
+		if len(allOther) != 0 || len(globalOther) != 0 {
+			t.Fatalf("%s should not defer planner secondary tools: %v / %v", role, allOther, globalOther)
+		}
+	}
+
+	unlock := actool.NewUnlockSet()
+	allNames, globalNames := applyPlannerSecondaryDeferral("planner", nil, nil, map[string]bool{}, unlock)
+	for _, name := range wantPlannerSecondary {
+		if !slices.Contains(allNames, name) {
+			t.Errorf("planner def.Deferred missing %q", name)
+		}
+		if !slices.Contains(globalNames, name) {
+			t.Errorf("planner def.GlobalNames missing %q", name)
+		}
+		if !unlock.Has(name) {
+			t.Errorf("planner def.Unlock missing %q", name)
+		}
+	}
+
+	ts := agent.NewToolSet(nil, "planner")
+	tools := append([]actool.CoreTool{}, ts.PlannerTools()...)
+	tools = append(tools, actool.DefaultTools()...)
+
+	avail := make(map[string]bool, len(tools))
+	for _, tl := range tools {
+		avail[tl.Name()] = true
+	}
+	for _, sec := range wantPlannerSecondary {
+		if !avail[sec] {
+			t.Fatalf("deferred planner tool %q missing from planner tool registry", sec)
+		}
+	}
+
+	captureTools := func(deferred []string, u *actool.UnlockSet, turnToolCall string) ([]llm.ToolSchema, []llm.ContentBlock) {
+		var capturedReqs []llm.CompletionRequest
+		turn := 0
+		callModel := func(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+			capturedReqs = append(capturedReqs, req)
+			var evs []llm.StreamEvent
+			if turn == 0 && turnToolCall != "" {
+				evs = []llm.StreamEvent{
+					{Type: llm.SEToolUseStart, ToolID: "p1", ToolName: actool.SearchExtraToolsName},
+					{Type: llm.SEToolInputJSON, Text: turnToolCall},
+					{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+				}
+			} else {
+				evs = []llm.StreamEvent{
+					{Type: llm.SETextDelta, Text: "done"},
+					{Type: llm.SEMessageDelta, StopReason: "end_turn"},
+				}
+			}
+			turn++
+			return func(yield func(llm.StreamEvent, error) bool) {
+				for _, e := range evs {
+					if !yield(e, nil) {
+						return
+					}
+				}
+			}
+		}
+		sess := agentcore.NewSession(agentcore.Options{
+			SystemPrompt:   []string{"PLANNER_STATIC\n\n" + actool.RenderDeferredToolsBlock(globalNames)},
+			Tools:          tools,
+			DeferredTools:  deferred,
+			UnlockSet:      u,
+			WorkingDir:     t.TempDir(),
+			PermissionMode: permission.ModeBypass,
+			Deps:           harness.QueryDeps{CallModel: callModel},
+		})
+		defer sess.Close()
+		var results []llm.ContentBlock
+		for ev, err := range sess.Prompt(context.Background(), "plan") {
+			if err != nil {
+				t.Fatalf("sess.Prompt: %v", err)
+			}
+			if ev.Kind == harness.KindToolResult && ev.ToolResult != nil {
+				results = append(results, *ev.ToolResult)
+			}
+		}
+		if len(capturedReqs) == 0 {
+			t.Fatal("expected model requests")
+		}
+		return capturedReqs[0].Tools, results
+	}
+
+	eagerBaseline, _ := captureTools(nil, nil, "")
+	eagerDeferred, results := captureTools(allNames, unlock, `{"query":"select:list_companies,knowledge_lookup,wait_for_lease,LS"}`)
+
+	// Baseline has all tools; deferred removes 13 secondary tools and adds 2 meta-tools (net drop >= 11).
+	if gotDrop := len(eagerBaseline) - len(eagerDeferred); gotDrop < len(wantPlannerSecondary)-2 {
+		t.Fatalf("planner eager schema drop = %d (baseline=%d deferred=%d), want >= %d",
+			gotDrop, len(eagerBaseline), len(eagerDeferred), len(wantPlannerSecondary)-2)
+	}
+
+	eager := make(map[string]bool, len(eagerDeferred))
+	for _, s := range eagerDeferred {
+		eager[s.Name] = true
+	}
+	for _, want := range []string{
+		"graph_overview", "lease_status", "list_findings", "list_facts",
+		"node_detail", "list_goals", "add_intent", "prove_goal",
+		"Bash", "Read", actool.SearchExtraToolsName, actool.ExecuteExtraToolName,
+	} {
+		if !eager[want] {
+			t.Errorf("planner eager schema missing %q", want)
+		}
+	}
+	for _, sec := range wantPlannerSecondary {
+		if eager[sec] {
+			t.Errorf("deferred planner tool %q leaked into eager schema", sec)
+		}
+	}
+	if len(results) < 1 {
+		t.Fatal("expected SearchExtraTools result")
+	}
+	searchOut := results[0].Content[0].Text
+	for _, want := range []string{"## list_companies", "## knowledge_lookup", "## wait_for_lease", "## LS"} {
+		if !strings.Contains(searchOut, want) {
+			t.Errorf("SearchExtraTools missing %q in:\n%s", want, searchOut)
+		}
 	}
 }

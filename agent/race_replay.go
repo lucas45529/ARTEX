@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -11,11 +12,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/norma/permission"
@@ -47,9 +50,9 @@ func (t *ToolSet) raceReplay() actool.CoreTool {
 	const name = "red_race"
 	return actool.Build(actool.Spec{
 		Name:        name,
-		Description: "Burst-replay one own request over real HTTP/2 HPACK frames. Each burst sends its headers and body in one flush per request. Only explicit host scope and own objects; GET is read-only. Writes require allow_write and own_objects. header_env names a same-header test credential; its value is never returned. Responses are status counts and bounded hashes, not findings.",
+		Description: "Burst-replay one own request with last-byte synchronization over HTTP/2 HPACK frames (https) or concurrent HTTP/1.1 barrier release (http). Only explicit host scope and own objects; GET is read-only. Writes require allow_write and own_objects. header_env names a same-header test credential; its value is never returned. Responses are status counts and bounded hashes, not findings.",
 		Schema: obj(map[string]any{
-			"url": str("absolute https URL"), "method": str("GET (default) or own-object write method"),
+			"url": str("absolute http or https URL"), "method": str("GET (default) or own-object write method"),
 			"scope": str("exact host[:port] regex, required"), "header_env": str("environment variable with Header: value"),
 			"body": str("optional request body"), "burst": intp("requests per burst, 1-32 (default 8)"),
 			"iterations": intp("bursts, 1-5 (default 1)"), "allow_write": map[string]any{"type": "boolean"},
@@ -88,8 +91,8 @@ func raceHeader(name string) (string, string, error) {
 
 func runRaceReplay(ctx context.Context, a raceRequest, tc *actool.ToolContext) (actool.Result, error) {
 	u, err := url.Parse(a.URL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-		return actool.Errorf("url must be an absolute https URL"), nil
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+		return actool.Errorf("url must be an absolute http or https URL"), nil
 	}
 	if a.Scope == "" {
 		return actool.Errorf("scope is required"), nil
@@ -126,125 +129,367 @@ func runRaceReplay(ctx context.Context, a raceRequest, tc *actool.ToolContext) (
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
-	conn, err := raceDial(ctx, u, a.Insecure, tc)
+
+	var outcomes []raceOutcome
+	if u.Scheme == "http" {
+		outcomes, err = runRaceReplayHTTP1(ctx, u, a.URL, method, key, value, a.Body, a.Burst, a.Iterations, tc)
+	} else {
+		outcomes, err = runRaceReplayHTTP2(ctx, u, method, key, value, a.Body, a.Burst, a.Iterations, a.Insecure, tc)
+	}
 	if err != nil {
-		return actool.Errorf("dial: " + err.Error()), nil
-	}
-	defer conn.Close()
-	preface := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-	if _, err := io.WriteString(conn, preface); err != nil {
-		return actool.Errorf("preface: " + err.Error()), nil
-	}
-	writer := bufio.NewWriter(conn)
-	framer := http2.NewFramer(writer, conn)
-	framer.ReadMetaHeaders = hpack.NewDecoder(4096, func(hpack.HeaderField) {})
-	if err := framer.WriteSettings(); err != nil {
-		return actool.Errorf("settings: " + err.Error()), nil
+		return actool.Errorf(err.Error()), nil
 	}
 	statusCounts := map[string]int{}
-	var outcomes []raceOutcome
-	var nextStreamID uint32 = 1
-	for iteration := 0; iteration < a.Iterations; iteration++ {
-		for i := 0; i < a.Burst; i++ {
-			streamID := nextStreamID
-			nextStreamID += 2
-			outcome := raceRoundTrip(framer, writer, u, method, key, value, a.Body, streamID)
-			outcomes = append(outcomes, outcome)
-			if outcome.Error != "" {
-				statusCounts["error"]++
-			} else {
-				statusCounts[strconv.Itoa(outcome.Status)]++
-			}
+	for _, outcome := range outcomes {
+		if outcome.Error != "" {
+			statusCounts["error"]++
+		} else {
+			statusCounts[strconv.Itoa(outcome.Status)]++
 		}
 	}
 	return jsonResult(map[string]any{"requests": len(outcomes), "status_counts": statusCounts, "outcomes": outcomes})
 }
 
-func raceRoundTrip(framer *http2.Framer, writer *bufio.Writer, u *url.URL, method, key, value, body string, streamID uint32) raceOutcome {
-	var headerBlock strings.Builder
-	encoder := hpack.NewEncoder(&headerBlock)
-	for _, field := range []hpack.HeaderField{
-		{Name: ":method", Value: method}, {Name: ":scheme", Value: u.Scheme},
-		{Name: ":authority", Value: u.Host}, {Name: ":path", Value: u.RequestURI()},
-	} {
-		_ = encoder.WriteField(field)
-	}
-	if key != "" {
-		_ = encoder.WriteField(hpack.HeaderField{Name: strings.ToLower(key), Value: value})
-	}
-	if body != "" {
-		_ = encoder.WriteField(hpack.HeaderField{Name: "content-type", Value: "application/json"})
-	}
-	if err := framer.WriteHeaders(http2.HeadersFrameParam{StreamID: streamID, BlockFragment: []byte(headerBlock.String()), EndHeaders: true, EndStream: body == ""}); err != nil {
-		return raceOutcome{Error: err.Error()}
-	}
-	if body != "" {
-		if err := framer.WriteData(streamID, true, []byte(body)); err != nil {
-			return raceOutcome{Error: err.Error()}
-		}
-	}
-	if err := writer.Flush(); err != nil {
-		return raceOutcome{Error: err.Error()}
-	}
-	var status int
-	var bodyBuf []byte
-	for {
-		frame, err := framer.ReadFrame()
-		if err != nil {
-			return raceOutcome{Error: err.Error()}
-		}
-		switch f := frame.(type) {
-		case *http2.SettingsFrame:
-			if !f.IsAck() {
-				_ = framer.WriteSettingsAck()
-				_ = writer.Flush()
-			}
-		case *http2.PingFrame:
-			if !f.IsAck() {
-				_ = framer.WritePing(true, f.Data)
-				_ = writer.Flush()
-			}
-		case *http2.GoAwayFrame:
-			return raceOutcome{Status: status, Error: f.ErrCode.String()}
-		case *http2.MetaHeadersFrame:
-			if f.Header().StreamID != streamID {
-				continue
-			}
-			for _, field := range f.Fields {
-				if field.Name == ":status" {
-					status, _ = strconv.Atoi(field.Value)
-				}
-			}
-			if f.StreamEnded() && status != 0 {
-				digest := sha256.Sum256(bodyBuf)
-				return raceOutcome{Status: status, BodySHA256: hex.EncodeToString(digest[:])}
-			}
-		case *http2.DataFrame:
-			if f.Header().StreamID != streamID {
-				continue
-			}
-			if remain := 16384 - len(bodyBuf); remain > 0 {
-				chunk := f.Data()
-				if len(chunk) > remain {
-					chunk = chunk[:remain]
-				}
-				bodyBuf = append(bodyBuf, chunk...)
-			}
-			if f.StreamEnded() && status != 0 {
-				digest := sha256.Sum256(bodyBuf)
-				return raceOutcome{Status: status, BodySHA256: hex.EncodeToString(digest[:])}
-			}
-		case *http2.RSTStreamFrame:
-			if f.Header().StreamID != streamID {
-				continue
-			}
-			digest := sha256.Sum256(bodyBuf)
-			return raceOutcome{Status: status, BodySHA256: hex.EncodeToString(digest[:]), Error: f.ErrCode.String()}
-		}
-	}
+type raceStreamState struct {
+	outcome raceOutcome
+	bodyBuf []byte
+	done    bool
 }
 
-func raceDial(ctx context.Context, u *url.URL, insecure bool, tc *actool.ToolContext) (net.Conn, error) {
+func runRaceReplayHTTP2(ctx context.Context, u *url.URL, method, key, value, body string, burst, iterations int, insecure bool, tc *actool.ToolContext) ([]raceOutcome, error) {
+	conn, err := raceDial(ctx, u, insecure, tc)
+	if err != nil {
+		return nil, fmt.Errorf("dial: %w", err)
+	}
+	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
+
+	const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+	if _, err := io.WriteString(conn, preface); err != nil {
+		return nil, fmt.Errorf("preface: %w", err)
+	}
+	writer := bufio.NewWriter(conn)
+	framer := http2.NewFramer(writer, conn)
+	framer.ReadMetaHeaders = hpack.NewDecoder(4096, func(hpack.HeaderField) {})
+	if err := framer.WriteSettings(); err != nil {
+		return nil, fmt.Errorf("settings: %w", err)
+	}
+	if err := writer.Flush(); err != nil {
+		return nil, fmt.Errorf("settings flush: %w", err)
+	}
+
+	var headerBlock bytes.Buffer
+	encoder := hpack.NewEncoder(&headerBlock)
+	encodeHeaders := func() []byte {
+		headerBlock.Reset()
+		for _, field := range []hpack.HeaderField{
+			{Name: ":method", Value: method},
+			{Name: ":scheme", Value: u.Scheme},
+			{Name: ":authority", Value: u.Host},
+			{Name: ":path", Value: u.RequestURI()},
+		} {
+			_ = encoder.WriteField(field)
+		}
+		if key != "" {
+			_ = encoder.WriteField(hpack.HeaderField{Name: strings.ToLower(key), Value: value})
+		}
+		if body != "" {
+			_ = encoder.WriteField(hpack.HeaderField{Name: "content-type", Value: "application/json"})
+		}
+		return headerBlock.Bytes()
+	}
+
+	outcomes := make([]raceOutcome, 0, burst*iterations)
+	var nextStreamID uint32 = 1
+	for iteration := 0; iteration < iterations; iteration++ {
+		streamIDs := make([]uint32, burst)
+		for i := 0; i < burst; i++ {
+			streamIDs[i] = nextStreamID
+			nextStreamID += 2
+		}
+
+		// Last-byte-sync burst:
+		// 1) For non-empty bodies, send HEADERS + DATA(body[:n-1], endStream=false) for all
+		//    streams and flush so the server buffers every request before the barrier.
+		// 2) Send all final-byte DATA(body[n-1:], endStream=true) frames (or all
+		//    HEADERS(endStream=true) frames for empty body) in ONE writer.Flush().
+		var sendErr error
+		if len(body) > 0 {
+			bodyBytes := []byte(body)
+			prefix := bodyBytes[:len(bodyBytes)-1]
+			lastByte := bodyBytes[len(bodyBytes)-1:]
+			for _, sid := range streamIDs {
+				if err := framer.WriteHeaders(http2.HeadersFrameParam{
+					StreamID:      sid,
+					BlockFragment: encodeHeaders(),
+					EndHeaders:    true,
+					EndStream:     false,
+				}); err != nil {
+					sendErr = err
+					break
+				}
+				if len(prefix) > 0 {
+					if err := framer.WriteData(sid, false, prefix); err != nil {
+						sendErr = err
+						break
+					}
+				}
+			}
+			if sendErr == nil {
+				sendErr = writer.Flush()
+			}
+			if sendErr == nil {
+				for _, sid := range streamIDs {
+					if err := framer.WriteData(sid, true, lastByte); err != nil {
+						sendErr = err
+						break
+					}
+				}
+			}
+			if sendErr == nil {
+				sendErr = writer.Flush()
+			}
+		} else {
+			for _, sid := range streamIDs {
+				if err := framer.WriteHeaders(http2.HeadersFrameParam{
+					StreamID:      sid,
+					BlockFragment: encodeHeaders(),
+					EndHeaders:    true,
+					EndStream:     true,
+				}); err != nil {
+					sendErr = err
+					break
+				}
+			}
+			if sendErr == nil {
+				sendErr = writer.Flush()
+			}
+		}
+		if sendErr != nil {
+			for range streamIDs {
+				outcomes = append(outcomes, raceOutcome{Error: sendErr.Error()})
+			}
+			return outcomes, nil
+		}
+
+		states := make(map[uint32]*raceStreamState, burst)
+		outcomesByStream := make(map[uint32]*raceOutcome, burst)
+		for _, sid := range streamIDs {
+			st := &raceStreamState{}
+			states[sid] = st
+			outcomesByStream[sid] = &st.outcome
+		}
+		finishStream := func(st *raceStreamState, errMsg string) {
+			if st.done {
+				return
+			}
+			digest := sha256.Sum256(st.bodyBuf)
+			st.outcome.BodySHA256 = hex.EncodeToString(digest[:])
+			if errMsg != "" {
+				st.outcome.Error = errMsg
+			}
+			st.done = true
+		}
+
+		remaining := burst
+		for remaining > 0 {
+			frame, err := framer.ReadFrame()
+			if err != nil {
+				for _, sid := range streamIDs {
+					st := states[sid]
+					if !st.done {
+						finishStream(st, err.Error())
+						remaining--
+					}
+				}
+				break
+			}
+			switch f := frame.(type) {
+			case *http2.SettingsFrame:
+				if !f.IsAck() {
+					_ = framer.WriteSettingsAck()
+					_ = writer.Flush()
+				}
+			case *http2.PingFrame:
+				if !f.IsAck() {
+					_ = framer.WritePing(true, f.Data)
+					_ = writer.Flush()
+				}
+			case *http2.GoAwayFrame:
+				for _, sid := range streamIDs {
+					st := states[sid]
+					if !st.done && (sid > f.LastStreamID || f.ErrCode != http2.ErrCodeNo) {
+						finishStream(st, f.ErrCode.String())
+						remaining--
+					}
+				}
+			case *http2.MetaHeadersFrame:
+				sid := f.Header().StreamID
+				st := states[sid]
+				if st == nil || st.done {
+					continue
+				}
+				var status int
+				for _, field := range f.Fields {
+					if field.Name == ":status" {
+						status, _ = strconv.Atoi(field.Value)
+					}
+				}
+				if status >= 200 || (status != 0 && st.outcome.Status == 0) {
+					st.outcome.Status = status
+				}
+				if f.StreamEnded() && st.outcome.Status != 0 {
+					finishStream(st, "")
+					remaining--
+				}
+			case *http2.DataFrame:
+				sid := f.Header().StreamID
+				chunk := f.Data()
+				if n := len(chunk); n > 0 {
+					_ = framer.WriteWindowUpdate(0, uint32(n))
+					if !f.StreamEnded() {
+						_ = framer.WriteWindowUpdate(sid, uint32(n))
+					}
+					_ = writer.Flush()
+				}
+				st := states[sid]
+				if st == nil || st.done {
+					continue
+				}
+				if remain := 16384 - len(st.bodyBuf); remain > 0 {
+					if len(chunk) > remain {
+						chunk = chunk[:remain]
+					}
+					st.bodyBuf = append(st.bodyBuf, chunk...)
+				}
+				if f.StreamEnded() && st.outcome.Status != 0 {
+					finishStream(st, "")
+					remaining--
+				}
+			case *http2.RSTStreamFrame:
+				sid := f.Header().StreamID
+				st := states[sid]
+				if st == nil || st.done {
+					continue
+				}
+				finishStream(st, f.ErrCode.String())
+				remaining--
+			}
+		}
+
+		for _, sid := range streamIDs {
+			outcomes = append(outcomes, *outcomesByStream[sid])
+		}
+	}
+	return outcomes, nil
+}
+
+func runRaceReplayHTTP1(ctx context.Context, u *url.URL, rawURL, method, key, value, body string, burst, iterations int, tc *actool.ToolContext) ([]raceOutcome, error) {
+	proxy := raceProxy(u, tc)
+	dialAddr := u.Host
+	if u.Port() == "" {
+		dialAddr = net.JoinHostPort(u.Hostname(), "80")
+	}
+	viaProxy := false
+	if proxy != "" {
+		pu, parseErr := url.Parse(proxy)
+		if parseErr != nil || pu.Host == "" {
+			return nil, errors.New("invalid HTTP_PROXY")
+		}
+		dialAddr = pu.Host
+		viaProxy = true
+	}
+
+	reqTmpl, err := http.NewRequest(method, rawURL, strings.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("request: %w", err)
+	}
+	reqTmpl.Close = true
+	if key != "" {
+		reqTmpl.Header.Set(key, value)
+	}
+	if body != "" {
+		reqTmpl.Header.Set("Content-Type", "application/json")
+	}
+	var rawBuf bytes.Buffer
+	if viaProxy {
+		err = reqTmpl.WriteProxy(&rawBuf)
+	} else {
+		err = reqTmpl.Write(&rawBuf)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("serialize request: %w", err)
+	}
+	rawReq := rawBuf.Bytes()
+	prefix := rawReq[:len(rawReq)-1]
+	lastByte := rawReq[len(rawReq)-1:]
+
+	outcomes := make([]raceOutcome, 0, burst*iterations)
+	for iteration := 0; iteration < iterations; iteration++ {
+		iterOutcomes := make([]raceOutcome, burst)
+		var ready sync.WaitGroup
+		ready.Add(burst)
+		release := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(burst)
+
+		for i := 0; i < burst; i++ {
+			idx := i
+			go func() {
+				defer wg.Done()
+				conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", dialAddr)
+				if err != nil {
+					iterOutcomes[idx] = raceOutcome{Error: err.Error()}
+					ready.Done()
+					<-release
+					return
+				}
+				stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+				defer stopCancel()
+				defer conn.Close()
+
+				if _, err := conn.Write(prefix); err != nil {
+					iterOutcomes[idx] = raceOutcome{Error: err.Error()}
+					ready.Done()
+					<-release
+					return
+				}
+				ready.Done()
+				<-release
+
+				if _, err := conn.Write(lastByte); err != nil {
+					iterOutcomes[idx] = raceOutcome{Error: err.Error()}
+					return
+				}
+				resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: method, Close: true})
+				if err != nil {
+					iterOutcomes[idx] = raceOutcome{Error: err.Error()}
+					return
+				}
+				defer resp.Body.Close()
+				bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16384))
+				if readErr != nil {
+					iterOutcomes[idx] = raceOutcome{Status: resp.StatusCode, Error: readErr.Error()}
+					return
+				}
+				digest := sha256.Sum256(bodyBytes)
+				iterOutcomes[idx] = raceOutcome{
+					Status:     resp.StatusCode,
+					BodySHA256: hex.EncodeToString(digest[:]),
+				}
+			}()
+		}
+
+		ready.Wait()
+		close(release)
+		wg.Wait()
+		outcomes = append(outcomes, iterOutcomes...)
+	}
+	return outcomes, nil
+}
+
+func raceProxy(u *url.URL, tc *actool.ToolContext) string {
 	proxy := ""
 	if tc != nil {
 		for _, item := range tc.Env {
@@ -254,12 +499,17 @@ func raceDial(ctx context.Context, u *url.URL, insecure bool, tc *actool.ToolCon
 			}
 		}
 	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() || u.Hostname() == "localhost" {
+		return ""
+	}
+	return proxy
+}
+
+func raceDial(ctx context.Context, u *url.URL, insecure bool, tc *actool.ToolContext) (net.Conn, error) {
+	proxy := raceProxy(u, tc)
 	hostPort := u.Host
 	if u.Port() == "" {
 		hostPort = net.JoinHostPort(u.Hostname(), "443")
-	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() || u.Hostname() == "localhost" {
-		proxy = ""
 	}
 	var conn net.Conn
 	var err error

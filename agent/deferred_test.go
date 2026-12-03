@@ -4,19 +4,29 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
 func TestDeferredSystem_NoGlobal(t *testing.T) {
-	// No global MCP names → plain single-segment system, no cache boundary.
+	// No global MCP names → single-segment system, whole static prompt cached when non-empty.
 	sys, boundary := deferredSystem("SYS", DeferredInfo{})
-	if len(sys) != 1 || sys[0] != "SYS" || boundary != 0 {
-		t.Fatalf("expected [SYS],0 — got %v,%d", sys, boundary)
+	if len(sys) != 1 || sys[0] != "SYS" || boundary != 1 {
+		t.Fatalf("expected [SYS],1 — got %v,%d", sys, boundary)
+	}
+	emptySys, emptyBound := deferredSystem("", DeferredInfo{})
+	if len(emptySys) != 1 || emptySys[0] != "" || emptyBound != 0 {
+		t.Fatalf("expected [\"\"],0 — got %v,%d", emptySys, emptyBound)
 	}
 }
 
@@ -458,12 +468,89 @@ func TestDeferSecondaryToolsEnv(t *testing.T) {
 		}
 	}
 	names := SecondaryWorkerToolNames()
-	if len(names) != 16 {
-		t.Fatalf("SecondaryWorkerToolNames len = %d, want 16", len(names))
+	if len(names) != 17 {
+		t.Fatalf("SecondaryWorkerToolNames len = %d, want 17: %v", len(names), names)
 	}
-	for _, n := range names {
-		if n == "MultiEdit" {
-			t.Fatalf("SecondaryWorkerToolNames must not include MultiEdit (excluded by Worker)")
+	for _, want := range []string{"red_race", "wait_for_lease", "lease_status"} {
+		if !slices.Contains(names, want) {
+			t.Fatalf("SecondaryWorkerToolNames missing %q", want)
 		}
+	}
+	for _, forbidden := range []string{"MultiEdit", "save_task_credential", "list_task_credentials"} {
+		if slices.Contains(names, forbidden) {
+			t.Fatalf("SecondaryWorkerToolNames must not include %q", forbidden)
+		}
+	}
+
+	pNames := SecondaryPlannerToolNames()
+	if len(pNames) != 13 {
+		t.Fatalf("SecondaryPlannerToolNames len = %d, want 13: %v", len(pNames), pNames)
+	}
+	for _, want := range []string{
+		"list_companies", "add_company_scope", "expand_digest",
+		"get_worker_trace", "search_all_worker_traces", "knowledge_lookup",
+		"wait_for_lease", "Write", "Edit", "MultiEdit", "Glob", "Grep", "LS",
+	} {
+		if !slices.Contains(pNames, want) {
+			t.Fatalf("SecondaryPlannerToolNames missing %q", want)
+		}
+	}
+}
+
+func TestCorePentestSkillsMatchSkillsDirectory(t *testing.T) {
+	if len(corePentestSkills) == 0 {
+		t.Fatal("corePentestSkills is empty")
+	}
+	for name := range corePentestSkills {
+		dir := filepath.Join("..", "skills", name)
+		fi, err := os.Stat(dir)
+		if err != nil || !fi.IsDir() {
+			t.Fatalf("corePentestSkills entry %q missing real directory %s: err=%v", name, dir, err)
+		}
+	}
+}
+
+func TestQueryWithUntrustedNotePreservesFullStaticBoundary(t *testing.T) {
+	run := func(sys []string, boundary int) llm.CompletionRequest {
+		t.Helper()
+		var got llm.CompletionRequest
+		deps := harness.QueryDeps{
+			CallModel: func(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+				got = req
+				return func(yield func(llm.StreamEvent, error) bool) {
+					if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "ok"}, nil) {
+						return
+					}
+					yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn"}, nil)
+				}
+			},
+		}
+		for range harness.Query(context.Background(), harness.QueryInput{
+			System:                  sys,
+			DynamicBoundary:         boundary,
+			Messages:                []llm.Message{llm.UserText("go")},
+			PermissionMode:          permission.ModeBypass,
+			UntrustedOutputBoundary: true,
+		}, deps) {
+		}
+		return got
+	}
+
+	// Full static prefix (boundary == len(sys)) increments to cover the appended static untrusted note.
+	reqFull := run([]string{"STATIC"}, 1)
+	if len(reqFull.System) != 2 || reqFull.DynamicBoundary != 2 {
+		t.Fatalf("full static prefix: len(System)=%d DynamicBoundary=%d, want 2, 2", len(reqFull.System), reqFull.DynamicBoundary)
+	}
+
+	// Split static+dynamic (boundary < len(sys)) keeps boundary=1 so dynamic tail stays uncached.
+	reqSplit := run([]string{"STATIC", "DYNAMIC"}, 1)
+	if len(reqSplit.System) != 3 || reqSplit.DynamicBoundary != 1 {
+		t.Fatalf("split prefix: len(System)=%d DynamicBoundary=%d, want 3, 1", len(reqSplit.System), reqSplit.DynamicBoundary)
+	}
+
+	// Uncached (boundary == 0) remains 0.
+	reqOff := run([]string{"STATIC"}, 0)
+	if len(reqOff.System) != 2 || reqOff.DynamicBoundary != 0 {
+		t.Fatalf("uncached: len(System)=%d DynamicBoundary=%d, want 2, 0", len(reqOff.System), reqOff.DynamicBoundary)
 	}
 }
