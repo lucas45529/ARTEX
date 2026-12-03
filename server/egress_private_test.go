@@ -38,22 +38,21 @@ func TestMCPStdioLaunchPrivateModeAndProxyInheritance(t *testing.T) {
 		t.Fatalf("inherited proxy/CA missing from stdio MCP env: %+v", env)
 	}
 
-	// Browser MCP without --proxy-server or --cdp-endpoint fails closed in private / tor-strict mode.
+	// Browser MCP without --proxy-server or --cdp-endpoint fails closed in strict Tor mode (and still runs in non-Tor Mullvad private mode).
 	browser := &db.MCPServer{
 		Name:      browserMCPName,
 		Transport: "stdio",
 		Command:   "playwright-mcp",
 		Args:      encodeJSON([]string{"--headless", "--browser", "chromium"}),
 	}
-	for _, envKey := range []string{"ARTEX_PRIVATE_MODE", "ARTEX_TOR_STRICT"} {
-		t.Run(envKey, func(t *testing.T) {
-			t.Setenv("ARTEX_PRIVATE_MODE", "")
-			t.Setenv("ARTEX_TOR_STRICT", "")
-			t.Setenv(envKey, "1")
-			if _, _, _, err := mcpStdioLaunch(context.Background(), ExecPrivilege{}, browser); err == nil {
-				t.Fatalf("expected browser MCP without proxy to fail closed in %s=1", envKey)
-			}
-		})
+	t.Setenv("ARTEX_PRIVATE_MODE", "1")
+	t.Setenv("ARTEX_TOR_STRICT", "")
+	if _, _, _, err := mcpStdioLaunch(context.Background(), ExecPrivilege{}, browser); err != nil {
+		t.Fatalf("expected browser MCP without proxy to succeed in non-Tor private mode: %v", err)
+	}
+	t.Setenv("ARTEX_TOR_STRICT", "1")
+	if _, _, _, err := mcpStdioLaunch(context.Background(), ExecPrivilege{}, browser); err == nil {
+		t.Fatal("expected browser MCP without proxy to fail closed in ARTEX_TOR_STRICT=1")
 	}
 }
 
@@ -66,9 +65,15 @@ func TestWebSearchPrivateModeFailClosedAndFallback(t *testing.T) {
 	t.Setenv("ARTEX_PRIVATE_MODE", "1")
 	t.Setenv("ARTEX_TOR_STRICT", "")
 
-	// Empty web_search_proxy and empty globalProxy -> disabled (fail closed).
+	// Empty web_search_proxy is allowed in non-Tor Mullvad private mode; invalid proxy scheme fails closed.
+	if opts := m.WebSearchOpts(); !opts.Enabled {
+		t.Fatalf("WebSearchOpts without proxy in non-Tor private mode = %+v, want Enabled=true", opts)
+	}
+
+	t.Setenv("ARTEX_TOR_STRICT", "1")
+	// Empty web_search_proxy and empty globalProxy -> disabled (fail closed) under ARTEX_TOR_STRICT=1.
 	if opts := m.WebSearchOpts(); opts.Enabled {
-		t.Fatalf("WebSearchOpts without any proxy in private mode = %+v, want Enabled=false", opts)
+		t.Fatalf("WebSearchOpts without any proxy in strict Tor mode = %+v, want Enabled=false", opts)
 	}
 
 	// Falls back to globalProxy when web_search_proxy is empty.
@@ -78,13 +83,13 @@ func TestWebSearchPrivateModeFailClosedAndFallback(t *testing.T) {
 		t.Fatalf("WebSearchOpts fallback = %+v, want Enabled=true with globalProxy", opts)
 	}
 
-	// HTTP /api/settings/web-search/test fails closed without proxy in private mode.
+	// HTTP /api/settings/web-search/test fails closed without proxy in strict Tor mode.
 	s := &Server{m: &Manager{webSearchBackend: "ddgs"}}
 	req := httptest.NewRequest(http.MethodPost, "/api/settings/web-search/test", strings.NewReader(`{}`))
 	w := httptest.NewRecorder()
 	s.testWebSearch(w, req)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "private mode") {
-		t.Fatalf("testWebSearch in private mode = %d %s, want private mode error", w.Code, w.Body.String())
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "strict Tor mode") {
+		t.Fatalf("testWebSearch in strict Tor mode = %d %s, want strict Tor mode error", w.Code, w.Body.String())
 	}
 }
 

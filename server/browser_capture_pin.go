@@ -124,7 +124,7 @@ func browserMCPForRun(ctx context.Context, browser *sharedBrowser, m *db.MCPServ
 	if browser != nil && isSharedBrowserMCP(m) {
 		var ensureErr error
 		dial, shared, revoke, ensureErr = prepareSharedBrowserMCP(ctx, browser, m, ri, holder)
-		if !shared && isStrictPrivateEgress() {
+		if !shared && isTorStrict() {
 			return nil, false, nil, ensureErr
 		}
 		if dial == nil {

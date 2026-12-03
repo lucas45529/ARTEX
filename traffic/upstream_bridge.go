@@ -48,7 +48,7 @@ func envBool(key string) bool {
 }
 
 func strictPrivateEgress() bool {
-	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
+	return envBool("ARTEX_TOR_STRICT")
 }
 
 func (t *Traffic) upstreamProxyForMitm(_ *http.Request) (*url.URL, error) {

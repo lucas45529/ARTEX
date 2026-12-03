@@ -117,6 +117,10 @@ func isStrictPrivateEgress() bool {
 	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
 }
 
+func isTorStrict() bool {
+	return envBool("ARTEX_TOR_STRICT")
+}
+
 func buildClient(proxy func() string) *http.Client {
 	tr := &http.Transport{
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
@@ -125,39 +129,38 @@ func buildClient(proxy func() string) *http.Client {
 		DialContext:         intercept.PinnedDialer("enrich", true),
 	}
 	tr.Proxy = func(req *http.Request) (*url.URL, error) {
-		if isStrictPrivateEgress() {
-			if proxy == nil {
-				return nil, errors.New("enrich: egress proxy required in private mode")
-			}
-			p := strings.TrimSpace(proxy())
-			if p == "" {
-				return nil, errors.New("enrich: egress proxy required in private mode")
-			}
-			if !strings.Contains(p, "://") {
-				p = "http://" + p
-			}
-			u, err := url.Parse(p)
-			if err != nil || u.Host == "" {
-				return nil, errors.New("enrich: invalid egress proxy in private mode")
-			}
-			switch strings.ToLower(u.Scheme) {
-			case "http", "https", "socks5", "socks5h":
-				return u, nil
-			default:
-				return nil, fmt.Errorf("enrich: unsupported egress proxy scheme %q in private mode", u.Scheme)
-			}
+		p := ""
+		if proxy != nil {
+			p = strings.TrimSpace(proxy())
 		}
-		if proxy == nil {
-			return nil, nil // direct
+		if p == "" {
+			if isTorStrict() {
+				return nil, errors.New("enrich: egress proxy required in strict Tor mode")
+			}
+			return nil, nil
 		}
-		if intercept.GateOn(req.Context()) {
+		if intercept.GateOn(req.Context()) && !isTorStrict() {
 			return nil, nil // direct: the dialer decides on the target
 		}
-		p := proxy()
-		if p == "" {
-			return nil, nil // direct
+		if !strings.Contains(p, "://") {
+			p = "http://" + p
 		}
-		return url.Parse(p)
+		u, err := url.Parse(p)
+		if err != nil || u.Host == "" {
+			if isStrictPrivateEgress() {
+				return nil, errors.New("enrich: invalid egress proxy in private mode")
+			}
+			return nil, nil
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+			return u, nil
+		default:
+			if isStrictPrivateEgress() {
+				return nil, fmt.Errorf("enrich: unsupported egress proxy scheme %q in private mode", u.Scheme)
+			}
+			return nil, nil
+		}
 	}
 	return &http.Client{
 		Transport: egress.Dynamic("enrich", tr),

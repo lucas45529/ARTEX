@@ -77,8 +77,8 @@ func envBool(key string) bool {
 	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on")
 }
 
-func isPrivateMode() bool {
-	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
+func isTorStrict() bool {
+	return envBool("ARTEX_TOR_STRICT")
 }
 
 func isLoopbackDialAddr(addr string) bool {
@@ -103,8 +103,8 @@ func mcpTransport(insecure bool) *http.Transport {
 	t.Proxy = nil
 	baseDial := (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
 	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if isPrivateMode() && t.Proxy == nil && !isLoopbackDialAddr(addr) {
-			return nil, fmt.Errorf("mcp: proxy required in private mode (refusing direct dial to %s)", addr)
+		if isTorStrict() && t.Proxy == nil && !isLoopbackDialAddr(addr) {
+			return nil, fmt.Errorf("mcp: proxy required in strict Tor mode (refusing direct dial to %s)", addr)
 		}
 		return baseDial(ctx, network, addr)
 	}

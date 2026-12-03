@@ -63,7 +63,7 @@ func connectMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (mcpCl
 // (the settings page tests one) keeps the shared executor identity. It fails when
 // the run's scope cannot be determined, and then nothing starts.
 func mcpStdioLaunch(ctx context.Context, priv ExecPrivilege, m *db.MCPServer) (command string, args []string, env map[string]string, err error) {
-	if isStrictPrivateEgress() && isSharedBrowserMCP(m) {
+	if isTorStrict() && isSharedBrowserMCP(m) {
 		rawArgs := jsonStrSlice(m.Args)
 		rawEnv := jsonStrMap(m.Env)
 		proxy, _ := browserMCPProxy(rawArgs, rawEnv)

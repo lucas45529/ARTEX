@@ -276,13 +276,14 @@ func TestPrivateModeWave3HeadersCORSAndLogoutCleanup(t *testing.T) {
 	}
 }
 
-func TestSharedBrowserGuardNoFallbackInStrictPrivateEgress(t *testing.T) {
+func TestSharedBrowserGuardNoFallbackInStrictTorEgress(t *testing.T) {
 	t.Setenv("ARTEX_PRIVATE_MODE", "1")
+	t.Setenv("ARTEX_TOR_STRICT", "1")
 	b := newSharedBrowser(context.Background(), sharedBrowserConfig{})
-	// Missing proxy causes b.Ensure to fail in strict private egress.
+	// Missing proxy causes b.Ensure to fail in strict Tor egress without silent fallback.
 	row := browserRow([]string{"--headless", "--browser", "chromium"}, map[string]string{})
 	dial, shared, revoke, err := browserMCPForRun(context.Background(), b, row, agent.RunInfo{TaskID: 7}, "t7/auto")
 	if err == nil || shared || dial != nil || revoke != nil {
-		t.Fatalf("expected fail-closed error with no fallback, got dial=%v shared=%v revoke=%v err=%v", dial, shared, revoke != nil, err)
+		t.Fatalf("expected fail-closed error with no fallback in ARTEX_TOR_STRICT=1, got dial=%v shared=%v revoke=%v err=%v", dial, shared, revoke != nil, err)
 	}
 }

@@ -283,32 +283,43 @@ func TestTargetProbeCloseLeavesTheSharedTransportAlone(t *testing.T) {
 	}
 }
 
-func TestTargetFingerprintPrivateModeFailsClosedWithoutProxy(t *testing.T) {
+func TestTargetFingerprintStrictTorFailsClosedWithoutProxy(t *testing.T) {
 	t.Setenv("ARTEX_PRIVATE_MODE", "1")
+	t.Setenv("ARTEX_TOR_STRICT", "1")
 
 	root, err := url.Parse("http://target.invalid/")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// (a) targetEgressTransport() returns (nil, nil): must fail closed, never fall back to http.DefaultTransport.
+	// (a) targetEgressTransport() returns (nil, nil): must fail closed in strict Tor mode.
 	target := newStubLocalTarget(t)
-	if _, err := probeServer("").newTargetProbe(context.Background(), root); err == nil || !strings.Contains(err.Error(), "private mode") {
-		t.Fatalf("newTargetProbe without proxy in private mode = %v, want private mode error", err)
+	if _, err := probeServer("").newTargetProbe(context.Background(), root); err == nil || !strings.Contains(err.Error(), "strict Tor mode") {
+		t.Fatalf("newTargetProbe without proxy in strict Tor mode = %v, want strict Tor mode error", err)
 	}
 	if _, _, err := runProbe(t, probeServer(""), target.url()); err == nil {
-		t.Fatal("runProbe without proxy succeeded in private mode")
+		t.Fatal("runProbe without proxy succeeded in strict Tor mode")
 	}
 	if n := target.connections(); n != 0 {
 		t.Fatalf("target received %d direct connection(s), want 0", n)
 	}
 
-	// (b) targetEgressTransport() returns an error: must fail closed.
+	// (b) Non-Tor Private Mode allows direct Mullvad probe when no proxy is configured.
+	t.Setenv("ARTEX_TOR_STRICT", "")
+	if _, _, err := runProbe(t, probeServer(""), target.url()); err != nil {
+		t.Fatalf("runProbe without proxy in non-Tor private mode: %v", err)
+	}
+	if n := target.connections(); n != 1 {
+		t.Fatalf("target received %d connection(s) in non-Tor private mode, want 1", n)
+	}
+	t.Setenv("ARTEX_TOR_STRICT", "1")
+
+	// (c) targetEgressTransport() returns an error: must fail closed.
 	if _, err := probeServer("ftp://127.0.0.1:9999").newTargetProbe(context.Background(), root); err == nil {
-		t.Fatal("newTargetProbe with unsupported proxy scheme succeeded in private mode")
+		t.Fatal("newTargetProbe with unsupported proxy scheme succeeded in strict Tor mode")
 	}
 
-	// (c) Valid egress proxy configured: probe succeeds through the proxy.
+	// (d) Valid egress proxy configured: probe succeeds through the proxy.
 	stub := newStubSOCKS5(t)
 	_, resp, err := runProbe(t, probeServer("socks5://"+stub.addr()), "http://"+probeTargetHost+":8080/")
 	if err != nil {

@@ -154,7 +154,7 @@ func TestTorStrictBlocksDirectClearnetEvenWithAllowNotify(t *testing.T) {
 	if _, err := (webhookChannel{}).Send(context.Background(), map[string]any{"url": "https://hooks.example.com/hook"}, msg); err == nil {
 		t.Fatal("webhookChannel.Send bypassed ARTEX_TOR_STRICT=1 via ARTEX_PRIVATE_ALLOW_NOTIFY=1")
 	}
-	if resp, err := NewGuardedClient(2*time.Second).Get("https://api.telegram.org/bot123/getMe"); err == nil {
+	if resp, err := NewGuardedClient(2 * time.Second).Get("https://api.telegram.org/bot123/getMe"); err == nil {
 		_ = resp.Body.Close()
 		t.Fatal("NewGuardedClient bypassed ARTEX_TOR_STRICT=1 via ARTEX_PRIVATE_ALLOW_NOTIFY=1")
 	}

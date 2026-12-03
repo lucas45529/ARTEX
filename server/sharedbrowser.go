@@ -350,7 +350,7 @@ func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string) []string {
 		"--disable-dev-shm-usage",
 		fmt.Sprintf("--window-size=%d,%d", sharedBrowserWidth, sharedBrowserHeight),
 		"--disable-quic",
-		"--disable-features=DnsOverHttps",
+		"--disable-features="+browserDisabledFeatures,
 		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 		"--disable-crash-reporter",
 		"--disable-breakpad",
@@ -380,7 +380,7 @@ func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string) []string {
 func validateSharedBrowserArgs(args []string, requireProxy bool) error {
 	required := []string{
 		"--disable-quic",
-		"--disable-features=DnsOverHttps",
+		"--disable-features=" + browserDisabledFeatures,
 		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 		"--disable-crash-reporter",
 		"--disable-breakpad",
@@ -411,9 +411,10 @@ func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, ho
 	scope = sanitizeProfileScope(scope)
 	proxy = strings.TrimSpace(proxy)
 	strict := isStrictPrivateEgress()
+	torStrict := isTorStrict()
 	if proxy == "" {
-		if strict {
-			return errors.New("shared browser requires an egress proxy in private mode")
+		if torStrict {
+			return errors.New("shared browser requires an egress proxy in strict Tor mode")
 		}
 	} else if _, err := traffic.ValidateProxyURL(proxy); err != nil {
 		return errors.New("shared browser: invalid egress proxy URL")

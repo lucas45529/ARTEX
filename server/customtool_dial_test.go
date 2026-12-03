@@ -367,10 +367,9 @@ func TestCustomHTTPPrivateModeFailsClosedWithoutValidProxy(t *testing.T) {
 		exec   map[string]any
 		global string
 	}{
-		{name: "private mode empty proxy", envKey: "ARTEX_PRIVATE_MODE", exec: map[string]any{"url": targetURL}},
 		{name: "tor strict empty proxy", envKey: "ARTEX_TOR_STRICT", exec: map[string]any{"url": targetURL}},
 		{name: "private mode invalid proxy scheme", envKey: "ARTEX_PRIVATE_MODE", exec: map[string]any{"url": targetURL, "proxy": "ftp://127.0.0.1:21"}},
-		{name: "private mode use_recording_proxy empty global", envKey: "ARTEX_PRIVATE_MODE", exec: map[string]any{"url": targetURL, "use_recording_proxy": true}},
+		{name: "tor strict use_recording_proxy empty global", envKey: "ARTEX_TOR_STRICT", exec: map[string]any{"url": targetURL, "use_recording_proxy": true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("ARTEX_PRIVATE_MODE", "")
@@ -389,4 +388,18 @@ func TestCustomHTTPPrivateModeFailsClosedWithoutValidProxy(t *testing.T) {
 			}
 		})
 	}
+
+	// Non-Tor Private Mode (ARTEX_PRIVATE_MODE=1, ARTEX_TOR_STRICT=0) permits direct Mullvad egress when no proxy is configured.
+	t.Run("private mode direct mullvad", func(t *testing.T) {
+		t.Setenv("ARTEX_PRIVATE_MODE", "1")
+		t.Setenv("ARTEX_TOR_STRICT", "")
+		s := &Server{m: &Manager{}}
+		res, err := s.runHTTPTool(context.Background(), "probe", execJSON(t, map[string]any{"url": targetURL}), map[string]any{}, nil)
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if res.IsError || hits.Load() != 1 {
+			t.Fatalf("expected direct Mullvad call to succeed: err=%v hits=%d out=%q", res.IsError, hits.Load(), res.Flatten())
+		}
+	})
 }

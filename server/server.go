@@ -308,10 +308,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		wireAgentAugmentWithDataDir(m.pg, s.skillDir, m.dir, s.hostTools, s.execPriv, s.browser) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		domainReg := s.buildDomainReg()
-		wireTools(m.pg, domainReg)                                    // built-in tools table: filter per agent + override description/schema + inject defaults
-		seedPrompts(m.pg)                                             // seed built-in agent default prompt bodies into agent_prompts (only when empty)
-		warnBrokenSkills(s.skillDir, privateTempRoot(m.dir))          // surface skills whose frontmatter silently failed to parse
-		s.seedOrchestrationTools()                                    // seed P2 cross-task orchestration tools into the tools table (bindable per agent)
+		wireTools(m.pg, domainReg)                           // built-in tools table: filter per agent + override description/schema + inject defaults
+		seedPrompts(m.pg)                                    // seed built-in agent default prompt bodies into agent_prompts (only when empty)
+		warnBrokenSkills(s.skillDir, privateTempRoot(m.dir)) // surface skills whose frontmatter silently failed to parse
+		s.seedOrchestrationTools()                           // seed P2 cross-task orchestration tools into the tools table (bindable per agent)
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
@@ -4515,12 +4515,12 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	if isMaskedSecret(proxy) {
 		proxy = storedProxy
 	}
-	if isStrictPrivateEgress() {
+	if isTorStrict() {
 		if proxy == "" && s.m != nil {
 			proxy = strings.TrimSpace(s.m.GlobalProxy())
 		}
 		if _, err := traffic.ValidateProxyURL(proxy); err != nil {
-			writeJSON(w, 200, map[string]any{"ok": false, "error": "web search requires a valid egress proxy in private mode", "backend": backend})
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "web search requires a valid egress proxy in strict Tor mode", "backend": backend})
 			return
 		}
 	} else if proxy != "" {

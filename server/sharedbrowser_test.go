@@ -228,7 +228,7 @@ func TestSharedBrowserArgsHardening(t *testing.T) {
 	}
 	for _, wantFlag := range []string{
 		"--disable-quic",
-		"--disable-features=DnsOverHttps",
+		"--disable-features=" + browserDisabledFeatures,
 		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 		"--disable-crash-reporter",
 		"--disable-breakpad",
@@ -269,23 +269,26 @@ func TestSharedBrowserArgsHardening(t *testing.T) {
 	}
 }
 
-func TestSharedBrowserPrivateModeFailsClosedAndScrubsEnv(t *testing.T) {
-	for _, envKey := range []string{"ARTEX_PRIVATE_MODE", "ARTEX_TOR_STRICT"} {
-		t.Run(envKey, func(t *testing.T) {
-			t.Setenv("ARTEX_PRIVATE_MODE", "")
-			t.Setenv("ARTEX_TOR_STRICT", "")
-			t.Setenv(envKey, "1")
-			b := newSharedBrowser(context.Background(), sharedBrowserConfig{ProfileDir: t.TempDir()})
-			if err := b.Ensure(context.Background(), "task-1", "", "", "t1/a"); err == nil || !strings.Contains(err.Error(), "private mode") {
-				t.Fatalf("Ensure without proxy in %s=1 = %v, want private mode error", envKey, err)
-			}
-			if err := b.Ensure(context.Background(), "task-1", "ftp://127.0.0.1:21", "", "t1/a"); err == nil {
-				t.Fatalf("Ensure with unsupported proxy scheme in %s=1 succeeded", envKey)
-			}
-			if err := b.Ensure(context.Background(), "task-1", "http://127.0.0.1:8788", "/nonexistent/ca.pem", "t1/a"); err == nil {
-				t.Fatalf("Ensure with unreadable CA in %s=1 succeeded", envKey)
-			}
-		})
+func TestSharedBrowserStrictTorFailsClosedAndScrubsEnv(t *testing.T) {
+	t.Setenv("ARTEX_PRIVATE_MODE", "1")
+	t.Setenv("ARTEX_TOR_STRICT", "1")
+	b := newSharedBrowser(context.Background(), sharedBrowserConfig{ProfileDir: t.TempDir()})
+	if err := b.Ensure(context.Background(), "task-1", "", "", "t1/a"); err == nil || !strings.Contains(err.Error(), "strict Tor mode") {
+		t.Fatalf("Ensure without proxy in ARTEX_TOR_STRICT=1 = %v, want strict Tor mode error", err)
+	}
+	if err := b.Ensure(context.Background(), "task-1", "ftp://127.0.0.1:21", "", "t1/a"); err == nil {
+		t.Fatal("Ensure with unsupported proxy scheme in ARTEX_TOR_STRICT=1 succeeded")
+	}
+	if err := b.Ensure(context.Background(), "task-1", "http://127.0.0.1:8788", "/nonexistent/ca.pem", "t1/a"); err == nil {
+		t.Fatal("Ensure with unreadable CA in ARTEX_TOR_STRICT=1 succeeded")
+	}
+	// Non-Tor Private Mode still refuses unreadable capture CA & invalid proxy scheme.
+	t.Setenv("ARTEX_TOR_STRICT", "")
+	if err := b.Ensure(context.Background(), "task-1", "ftp://127.0.0.1:21", "", "t1/a"); err == nil {
+		t.Fatal("Ensure with unsupported proxy scheme in non-Tor private mode succeeded")
+	}
+	if err := b.Ensure(context.Background(), "task-1", "http://127.0.0.1:8788", "/nonexistent/ca.pem", "t1/a"); err == nil {
+		t.Fatal("Ensure with unreadable CA in non-Tor private mode succeeded")
 	}
 
 	scrubbed := scrubBrowserEnv([]string{

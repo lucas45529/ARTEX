@@ -99,8 +99,10 @@ func TestPrivateModeSecretKeyIsEphemeralInRAM(t *testing.T) {
 
 type countConnector struct{ count int64 }
 
-func (c countConnector) Connect(context.Context) (driver.Conn, error) { return countConn{count: c.count}, nil }
-func (countConnector) Driver() driver.Driver                        { return zeroCountDriver{} }
+func (c countConnector) Connect(context.Context) (driver.Conn, error) {
+	return countConn{count: c.count}, nil
+}
+func (countConnector) Driver() driver.Driver { return zeroCountDriver{} }
 
 type countConn struct{ count int64 }
 

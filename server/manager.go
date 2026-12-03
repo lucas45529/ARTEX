@@ -472,7 +472,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// Behind any proxy in the path (the recording proxy, the global egress proxy,
 	// or a custom tool's own proxy) the proxy chooses the address, so a target
 	// approval is name-only.
-	m.interceptor.SetUpstreamProxyCheck(func() bool { return m.ProxyAddr() != "" || isStrictPrivateEgress() })
+	m.interceptor.SetUpstreamProxyCheck(func() bool { return m.ProxyAddr() != "" || isTorStrict() })
 	m.interceptor.SetToolProxyCheck(m.toolUsesProxy)
 	// The platform's own endpoints need no target approval.
 	m.interceptor.SetDerivedExemptions(m.targetGateEndpoints)
@@ -693,7 +693,7 @@ func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, keenableKe
 // its key (so a half-configured backend never silently drops the tool at session build).
 func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 	on, backend, braveKey, tavilyKey, keenableKey, proxy := m.WebSearch()
-	if isStrictPrivateEgress() {
+	if isTorStrict() {
 		if strings.TrimSpace(proxy) == "" {
 			proxy = m.GlobalProxy()
 		}

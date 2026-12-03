@@ -54,7 +54,7 @@ func webFetchConfig(ctx context.Context, proxy, caCert string) actool.WebFetchCo
 		CACert:             caCert,
 		CheckRedirect:      intercept.RedirectCheck("WebFetch"),
 		DialContext:        dialCtx,
-		DisableDirectRetry: trimmedProxy != "" || strict || gated,
+		DisableDirectRetry: trimmedProxy != "" || strict || privateModeEnabled() || gated,
 	}
 }
 
@@ -72,7 +72,7 @@ func privateModeEnabled() bool {
 }
 
 func strictPrivateEgress() bool {
-	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
+	return envBool("ARTEX_TOR_STRICT")
 }
 
 func validateEgressProxyURL(raw string) (*url.URL, error) {
@@ -152,6 +152,13 @@ func (f privateGuardedFetch) Call(ctx context.Context, input json.RawMessage, tc
 	} else if trimmedProxy != "" {
 		if _, err := validateEgressProxyURL(trimmedProxy); err != nil {
 			return actool.Errorf(fmt.Sprintf("Error: WebFetch invalid proxy URL: %v", err)), nil
+		}
+		if privateModeEnabled() {
+			if ca := strings.TrimSpace(f.caCert); ca != "" {
+				if _, err := os.ReadFile(ca); err != nil {
+					return actool.Errorf(fmt.Sprintf("Error: WebFetch unreadable proxy CA in private mode: %v", err)), nil
+				}
+			}
 		}
 	}
 	return f.CoreTool.Call(ctx, input, tc)

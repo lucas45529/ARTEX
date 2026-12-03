@@ -44,8 +44,8 @@ type settingsStubConn struct {
 }
 
 func (settingsStubConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not supported") }
-func (settingsStubConn) Close() error                       { return nil }
-func (settingsStubConn) Begin() (driver.Tx, error)          { return nil, errors.New("not supported") }
+func (settingsStubConn) Close() error                        { return nil }
+func (settingsStubConn) Begin() (driver.Tx, error)           { return nil, errors.New("not supported") }
 
 func (c settingsStubConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if strings.Contains(query, "FROM settings WHERE key=$1") && len(args) == 1 {

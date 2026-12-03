@@ -21,6 +21,10 @@ func isStrictPrivateEgress() bool {
 	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
 }
 
+func isTorStrict() bool {
+	return envBool("ARTEX_TOR_STRICT")
+}
+
 func updateCheckEnabled() bool {
 	if isStrictPrivateEgress() {
 		return false

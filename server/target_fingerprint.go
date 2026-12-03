@@ -314,8 +314,8 @@ func (s *Server) newTargetProbe(ctx context.Context, root *url.URL) (*targetProb
 	if err != nil {
 		return nil, fmt.Errorf("target_fingerprint: %w", err)
 	}
-	if tr == nil && isStrictPrivateEgress() {
-		return nil, fmt.Errorf("target_fingerprint: egress proxy required in private mode")
+	if tr == nil && isTorStrict() {
+		return nil, fmt.Errorf("target_fingerprint: egress proxy required in strict Tor mode")
 	}
 	p := &targetProbe{}
 	p.client = &http.Client{

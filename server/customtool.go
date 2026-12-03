@@ -674,8 +674,8 @@ func (s *Server) httpToolTransportErr(ctx context.Context, key string, spec http
 	if tr != nil {
 		return tr, nil
 	}
-	if isStrictPrivateEgress() {
-		return nil, errors.New("custom http tool requires an egress proxy in private mode")
+	if isTorStrict() {
+		return nil, errors.New("custom http tool requires an egress proxy in strict Tor mode")
 	}
 	if !intercept.GateOn(ctx) {
 		return nil, nil
@@ -715,8 +715,8 @@ func (s *Server) httpProxyTransportErr(spec httpExec) (*http.Transport, error) {
 		}
 	}
 	if proxyStr == "" {
-		if isStrictPrivateEgress() {
-			return nil, errors.New("custom http tool requires an egress proxy in private mode")
+		if isTorStrict() {
+			return nil, errors.New("custom http tool requires an egress proxy in strict Tor mode")
 		}
 		return nil, nil
 	}

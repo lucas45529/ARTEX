@@ -52,35 +52,51 @@ func TestProbeSiteFailsClosedInPrivateMode(t *testing.T) {
 		Enabled: func() bool { return true },
 	})
 
-	for _, env := range []string{"ARTEX_PRIVATE_MODE", "ARTEX_TOR_STRICT"} {
-		for _, tc := range []struct {
-			name  string
-			proxy func() string
-			ctx   context.Context
-		}{
-			{"nil proxy", nil, scopedCtx},
-			{"empty proxy", func() string { return "" }, scopedCtx},
-			{"dead proxy", func() string { return "http://" + deadProxyAddr }, scopedCtx},
-			{"gated scope nil proxy", nil, gatedCtx},
-			{"gated scope dead proxy", func() string { return "http://" + deadProxyAddr }, gatedCtx},
-		} {
-			t.Run(env+"/"+tc.name, func(t *testing.T) {
-				t.Setenv(env, "1")
-				targetHits.Store(0)
+	for _, tc := range []struct {
+		name  string
+		priv  string
+		tor   string
+		proxy func() string
+		ctx   context.Context
+	}{
+		{"tor strict nil proxy", "1", "1", nil, scopedCtx},
+		{"tor strict empty proxy", "1", "1", func() string { return "" }, scopedCtx},
+		{"tor strict gated scope nil proxy", "1", "1", nil, gatedCtx},
+		{"private mode dead proxy", "1", "", func() string { return "http://" + deadProxyAddr }, scopedCtx},
+		{"private mode invalid proxy", "1", "", func() string { return "ftp://" + deadProxyAddr }, scopedCtx},
+		{"tor strict dead proxy", "", "1", func() string { return "http://" + deadProxyAddr }, scopedCtx},
+		{"tor strict gated scope dead proxy", "", "1", func() string { return "http://" + deadProxyAddr }, gatedCtx},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ARTEX_PRIVATE_MODE", tc.priv)
+			t.Setenv("ARTEX_TOR_STRICT", tc.tor)
+			targetHits.Store(0)
 
-				e := New(deadAssetStore(t), tc.proxy, 1)
-				t.Cleanup(e.Close)
+			e := New(deadAssetStore(t), tc.proxy, 1)
+			t.Cleanup(e.Close)
 
-				e.doHTTP(tc.ctx, 1, targetURL)
-				e.ProbeSite(tc.ctx, 2, targetURL)
-				time.Sleep(150 * time.Millisecond)
+			e.doHTTP(tc.ctx, 1, targetURL)
+			e.ProbeSite(tc.ctx, 2, targetURL)
+			time.Sleep(150 * time.Millisecond)
 
-				if got := targetHits.Load(); got != 0 {
-					t.Fatalf("%s (%s): target received %d direct connection(s), want 0", env, tc.name, got)
-				}
-			})
-		}
+			if got := targetHits.Load(); got != 0 {
+				t.Fatalf("%s: target received %d direct connection(s), want 0", tc.name, got)
+			}
+		})
 	}
+
+	// Non-Tor Private Mode (ARTEX_PRIVATE_MODE=1, ARTEX_TOR_STRICT=0) permits direct Mullvad egress when no proxy is configured.
+	t.Run("non-tor private mode empty proxy allows direct", func(t *testing.T) {
+		t.Setenv("ARTEX_PRIVATE_MODE", "1")
+		t.Setenv("ARTEX_TOR_STRICT", "")
+		targetHits.Store(0)
+		e := New(deadAssetStore(t), nil, 1)
+		t.Cleanup(e.Close)
+		e.doHTTP(scopedCtx, 4, targetURL)
+		if got := targetHits.Load(); got != 1 {
+			t.Fatalf("non-Tor private mode empty proxy hits = %d, want 1", got)
+		}
+	})
 
 	// Positive control: with an active proxy in private mode, requests go through the proxy.
 	t.Run("active proxy works in private mode", func(t *testing.T) {

@@ -21,6 +21,10 @@ func envBool(key string) bool {
 }
 
 func strictPrivateEgress() bool {
+	return envBool("ARTEX_TOR_STRICT")
+}
+
+func privateOrTorStrict() bool {
 	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
 }
 
@@ -226,7 +230,7 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	i.mu.RUnlock()
 	// Behind a proxy (or in private/strict-Tor mode) local DNS resolution is
 	// skipped and every pin is name-only for this call, whatever the pin row says.
-	nameOnly := strictPrivateEgress() || (proxied != nil && proxied()) || (toolProxy != nil && toolProxy(c.tool)) || (dialerFromContext(c.ctx, nil) != nil)
+	nameOnly := privateOrTorStrict() || (proxied != nil && proxied()) || (toolProxy != nil && toolProxy(c.tool)) || (dialerFromContext(c.ctx, nil) != nil)
 
 	// Only then are the names resolved, and the rules matched on the addresses.
 	// A name the configuration exempts, or a call routed through an upstream/tool

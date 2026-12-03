@@ -156,7 +156,7 @@ func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPSer
 	proxy, caCertPath := browserMCPProxy(args, jsonStrMap(m.Env))
 	scope := browserProfileScope(ri)
 	if err := b.Ensure(ctx, scope, proxy, caCertPath, holder); err != nil {
-		if isStrictPrivateEgress() {
+		if isTorStrict() || proxy != "" {
 			return nil, false, nil, err
 		}
 		logSharedBrowserFallback(err)
@@ -164,7 +164,7 @@ func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPSer
 	}
 	endpoint, revoke, err := b.IssueMCPEndpoint(holder)
 	if err != nil {
-		if isStrictPrivateEgress() {
+		if isTorStrict() || proxy != "" {
 			return nil, false, nil, err
 		}
 		logSharedBrowserFallback(err)
