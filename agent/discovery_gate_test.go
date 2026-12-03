@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -138,5 +139,86 @@ func TestDiscoveryQualityGateTableDriven(t *testing.T) {
 	res, err = plannerTS.goalMet().Call(t.Context(), exhaustGoalMet, nil)
 	if err != nil || res.IsError {
 		t.Fatalf("expected exhaustion goal_met accepted after full discovery_artifact, got err=%v res=%s", err, res.Flatten())
+	}
+}
+
+func TestExtractDiscoveryClaimHostsFiltersFalsePositives(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want []string
+	}{
+		{
+			name: "version strings and prose abbreviations",
+			text: "Route space exhausted in v1.2 and 1.0.0 (e.g. legacy API, i.e. old handler) using jwt.token and app.py",
+			want: nil,
+		},
+		{
+			name: "code identifiers and filenames",
+			text: "Exhausted user.id lookup across main.go, static/app.js, config.yaml, schema.sql, and api.txt",
+			want: nil,
+		},
+		{
+			name: "explicit URLs keep host and ignore path tokens",
+			text: "Exhausted https://api.example.org/v1.2/static/app.py and http://localhost:8080/jwt.token and http://[::1]:8080/health",
+			want: []string{"api.example.org", "localhost", "::1"},
+		},
+		{
+			name: "bare valid TLDs and explicit IPv4",
+			text: "Exhausted estate.lab.local, api.example.com, svc.internal, and 10.0.0.5 after checking v2.1 and e.g. app.py",
+			want: []string{"estate.lab.local", "api.example.com", "svc.internal", "10.0.0.5"},
+		},
+		{
+			name: "many preceding false positives do not crowd out real host",
+			text: "Checked v1.0 v1.1 v1.2 v1.3 v1.4 v1.5 v1.6 v1.7 v1.8 v1.9 v2.0 v2.1 v2.2 v2.3 v2.4 v2.5 v2.6 v2.7 app.py jwt.token on portal.example.com",
+			want: []string{"portal.example.com"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractDiscoveryClaimHosts(tc.text)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("extractDiscoveryClaimHosts(%q) = %#v, want %#v", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDiscoveryCoverageScanBeyond500Facts(t *testing.T) {
+	var nodes []*db.Node
+	for id := int64(800); id > 100; id-- {
+		nodes = append(nodes, makeStubFactNode(id, map[string]any{
+			"summary": "generic scan fact",
+		}))
+	}
+	nodes = append(nodes, makeStubFactNode(15, map[string]any{
+		"subtype": db.FactSubtypeDiscoveryCoverage,
+		"surface": "https://api.lab.local/",
+		"host":    "api.lab.local",
+		"artifact": DiscoveryArtifact{
+			WordlistRun: DiscoveryWordlistRun{
+				Wordlist:      "skills/api-recon/wordlists/api.txt",
+				EntriesTested: MinDiscoveryWordlistEntries,
+			},
+			NestedPaths:          []string{"/api/v1/users/profile"},
+			ParametersTested:     []string{"id"},
+			MethodMatrix:         []string{"GET", "POST"},
+			StaticDocsJSReviewed: []string{"/static/app.js"},
+		},
+	}))
+
+	covNodes, err := listFactsBySubtypeFromLister(&stubFactPageLister{nodes: nodes}, db.FactSubtypeDiscoveryCoverage)
+	if err != nil {
+		t.Fatalf("listFactsBySubtypeFromLister failed: %v", err)
+	}
+	if len(covNodes) != 1 {
+		t.Fatalf("expected 1 discovery_coverage node beyond 500 facts, got %d", len(covNodes))
+	}
+	if !hasCompleteDiscoveryCoverageWithNodes(covNodes, "route space exhausted on api.lab.local (v1.2, app.py, jwt.token)", nil) {
+		t.Fatal("expected complete discovery_coverage beyond 500 facts to satisfy api.lab.local claim")
+	}
+	if hasCompleteDiscoveryCoverageWithNodes(covNodes, "route space exhausted on other.lab.local", nil) {
+		t.Fatal("expected api.lab.local coverage NOT to satisfy other.lab.local claim")
 	}
 }

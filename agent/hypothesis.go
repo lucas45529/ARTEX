@@ -4,11 +4,91 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+const maxSubtypeFactScan = 5000
+
+var goalAnchorSuffixRe = regexp.MustCompile(`(?i)[\s,;:\-\x{2013}\x{2014}]*(?:\(\s*serves\s+goal\s+#\d+\s*\)|\[\s*serves\s+goal\s+#\d+\s*\]|serves\s+goal\s+#\d+)[\s.;,]*$`)
+
+func normalizeHypothesisDirection(s string) string {
+	trimmed := strings.TrimSpace(s)
+	for trimmed != "" {
+		next := strings.TrimSpace(goalAnchorSuffixRe.ReplaceAllString(trimmed, ""))
+		if next == trimmed {
+			break
+		}
+		trimmed = next
+	}
+	return normalizeDirection(trimmed)
+}
+
+type factPageLister interface {
+	ListByKindPage(kind string, before int64, limit int) ([]*db.Node, bool, error)
+}
+
+func factPayloadSubtype(n *db.Node) string {
+	if n == nil || n.Kind != db.KindFact {
+		return ""
+	}
+	var p struct {
+		Subtype string `json:"subtype"`
+	}
+	if json.Unmarshal(n.Payload, &p) != nil {
+		return ""
+	}
+	return p.Subtype
+}
+
+// listFactsBySubtype returns fact nodes matching subtype (newest first),
+// scanning up to maxSubtypeFactScan facts via pagination so explorations with
+// more than 500 facts do not drop older hypotheses, capabilities, or coverage.
+func listFactsBySubtype(ts *db.ExplorationStore, subtype string) ([]*db.Node, error) {
+	if ts == nil {
+		return nil, nil
+	}
+	if sf, ok := any(ts).(interface {
+		ListFactsBySubtype(subtype string, limit int) ([]*db.Node, error)
+	}); ok {
+		return sf.ListFactsBySubtype(subtype, maxSubtypeFactScan)
+	}
+	return listFactsBySubtypeFromLister(ts, subtype)
+}
+
+func listFactsBySubtypeFromLister(l factPageLister, subtype string) ([]*db.Node, error) {
+	if l == nil {
+		return nil, nil
+	}
+	const pageSize = 500
+	var out []*db.Node
+	var before int64
+	scanned := 0
+	for scanned < maxSubtypeFactScan {
+		limit := pageSize
+		if rem := maxSubtypeFactScan - scanned; rem < limit {
+			limit = rem
+		}
+		page, more, err := l.ListByKindPage(db.KindFact, before, limit)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range page {
+			if factPayloadSubtype(n) == subtype {
+				out = append(out, n)
+			}
+			before = n.ID
+		}
+		scanned += len(page)
+		if !more || len(page) == 0 {
+			break
+		}
+	}
+	return out, nil
+}
 
 type hypothesisPayload struct {
 	Subtype      string `json:"subtype"`
@@ -81,10 +161,8 @@ func (t *ToolSet) upsertHypothesis() actool.CoreTool {
 				if err != nil || !ok {
 					return actool.Errorf(fmt.Sprintf("hypothesis #%d not found", id)), nil
 				}
-				if status == "closed" && isRouteExhaustionClaim(claimContext+" "+p.Hypothesis+" "+p.Direction) {
-					if gerr := missingDiscoveryCoverageErrorForClaim(t.ts, claimContext+" "+p.Hypothesis+" "+p.Direction); gerr != nil {
-						return actool.Errorf(gerr.Error()), nil
-					}
+				if gerr := t.checkHypothesisDiscoveryCoverage(status, claimContext+" "+p.Hypothesis+" "+p.Direction); gerr != nil {
+					return actool.Errorf(gerr.Error()), nil
 				}
 				if p.Status == "closed" && status == "open" {
 					if strings.TrimSpace(a.NewEvidence) == "" || strings.TrimSpace(a.ReopenReason) == "" {
@@ -108,10 +186,8 @@ func (t *ToolSet) upsertHypothesis() actool.CoreTool {
 				return jsonResult(map[string]any{"id": id, "status": status, "hypothesis": p.Hypothesis, "close_reason": p.CloseReason})
 			}
 
-			if status == "closed" && isRouteExhaustionClaim(claimContext) {
-				if gerr := missingDiscoveryCoverageErrorForClaim(t.ts, claimContext); gerr != nil {
-					return actool.Errorf(gerr.Error()), nil
-				}
+			if gerr := t.checkHypothesisDiscoveryCoverage(status, claimContext); gerr != nil {
+				return actool.Errorf(gerr.Error()), nil
 			}
 			hypText := strings.TrimSpace(a.Hypothesis)
 			if hypText == "" {
@@ -136,6 +212,13 @@ func (t *ToolSet) upsertHypothesis() actool.CoreTool {
 		})
 }
 
+func (t *ToolSet) checkHypothesisDiscoveryCoverage(status, claimText string) error {
+	if t.coverageDisabled || status != "closed" || !isRouteExhaustionClaim(claimText) {
+		return nil
+	}
+	return missingDiscoveryCoverageErrorForClaim(t.ts, claimText)
+}
+
 func (t *ToolSet) updateHypothesisNode(id int64, p hypothesisPayload, status string) error {
 	p.Subtype = db.FactSubtypeHypothesis
 	p.Status = status
@@ -147,36 +230,11 @@ func (t *ToolSet) checkClosedHypothesis(it intentItem) error {
 	if t.ts == nil {
 		return nil
 	}
-	nodes, err := t.ts.ListByKind(db.KindFact, 500)
+	nodes, err := listFactsBySubtype(t.ts, db.FactSubtypeHypothesis)
 	if err != nil || len(nodes) == 0 {
 		return nil
 	}
-	hypID := pid(it.HypothesisID)
-	intentDir := normalizeDirection(it.Summary)
-	var matched *db.Node
-	var matchedPayload hypothesisPayload
-	for _, n := range nodes {
-		p, ok := isHypothesisNode(n)
-		if !ok || p.Status != "closed" {
-			continue
-		}
-		if hypID > 0 && n.ID == hypID {
-			matched = n
-			matchedPayload = p
-			break
-		}
-		if intentDir != "" {
-			hDir := normalizeDirection(p.Direction)
-			if hDir == "" {
-				hDir = normalizeDirection(p.Hypothesis)
-			}
-			if hDir != "" && hDir == intentDir {
-				matched = n
-				matchedPayload = p
-				break
-			}
-		}
-	}
+	matched, matchedPayload := matchClosedHypothesis(nodes, it)
 	if matched == nil {
 		return nil
 	}
@@ -189,14 +247,42 @@ func (t *ToolSet) checkClosedHypothesis(it intentItem) error {
 	return nil
 }
 
+func matchClosedHypothesis(nodes []*db.Node, it intentItem) (*db.Node, hypothesisPayload) {
+	hypID := pid(it.HypothesisID)
+	intentDir := normalizeHypothesisDirection(it.Summary)
+	for _, n := range nodes {
+		p, ok := isHypothesisNode(n)
+		if !ok || p.Status != "closed" {
+			continue
+		}
+		if hypID > 0 && n.ID == hypID {
+			return n, p
+		}
+		if intentDir != "" {
+			hDir := normalizeHypothesisDirection(p.Direction)
+			if hDir == "" {
+				hDir = normalizeHypothesisDirection(p.Hypothesis)
+			}
+			if hDir != "" && hDir == intentDir {
+				return n, p
+			}
+		}
+	}
+	return nil, hypothesisPayload{}
+}
+
 func (t *ToolSet) hypothesisOverview() (openList, closedList []map[string]any) {
 	if t.ts == nil {
 		return nil, nil
 	}
-	nodes, err := t.ts.ListByKind(db.KindFact, 500)
+	nodes, err := listFactsBySubtype(t.ts, db.FactSubtypeHypothesis)
 	if err != nil {
 		return nil, nil
 	}
+	return buildHypothesisOverview(nodes)
+}
+
+func buildHypothesisOverview(nodes []*db.Node) (openList, closedList []map[string]any) {
 	for _, n := range nodes {
 		p, ok := isHypothesisNode(n)
 		if !ok {
