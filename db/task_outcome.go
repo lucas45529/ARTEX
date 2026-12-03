@@ -1,6 +1,9 @@
 package db
 
-import "context"
+import (
+	"context"
+	"strconv"
+)
 
 // The per-task outcome card is the baseline layer for RSI comparisons. It
 // consolidates what a task produced and what it cost so a later harness or
@@ -39,24 +42,29 @@ type TaskOutcomeTokens struct {
 
 // TaskOutcome is one task's production and cost baseline.
 type TaskOutcome struct {
-	TaskID      int64               `json:"task_id"`
-	Status      string              `json:"status"`
-	CategoryID  int64               `json:"category_id"`
-	CompanyID   int64               `json:"company_id"`
-	Findings    TaskOutcomeFindings `json:"findings"`
-	Retests     TaskOutcomeRetests  `json:"retests"`
-	Tokens      TaskOutcomeTokens   `json:"tokens"`
-	ToolCalls   int                 `json:"tool_calls"`
-	SkillMisses int                 `json:"skill_misses"`
-	WallSeconds int64               `json:"wall_seconds"`
+	TaskID                    int64               `json:"task_id"`
+	Status                    string              `json:"status"`
+	CategoryID                int64               `json:"category_id"`
+	CompanyID                 int64               `json:"company_id"`
+	Findings                  TaskOutcomeFindings `json:"findings"`
+	Retests                   TaskOutcomeRetests  `json:"retests"`
+	Tokens                    TaskOutcomeTokens   `json:"tokens"`
+	ToolCalls                 int                 `json:"tool_calls"`
+	SkillMisses               int                 `json:"skill_misses"`
+	SkillsLoaded              int                 `json:"skills_loaded"`
+	CachedTokens              int                 `json:"cached_tokens"`
+	CostEur                   *float64            `json:"cost_eur,omitempty"`
+	TokensPerConfirmedFinding *float64            `json:"tokens_per_confirmed_finding,omitempty"`
+	WallSeconds               int64               `json:"wall_seconds"`
 }
 
 // TaskOutcome returns the outcome card for one live task. sql.ErrNoRows means
 // the task does not exist or is deleted.
 func (d *DB) TaskOutcome(ctx context.Context, taskID int64) (TaskOutcome, error) {
 	var o TaskOutcome
+	var expID int64
 	err := d.QueryRowContext(ctx, `
-		SELECT t.id, t.status,
+		SELECT t.id, t.exploration_id, t.status,
 		       COALESCE(t.category_id,0), COALESCE(t.company_id,0),
 		       COALESCE(f.total,0), COALESCE(f.confirmed,0), COALESCE(f.open,0),
 		       COALESCE(f.false_positive,0), COALESCE(f.duplicate,0),
@@ -65,7 +73,7 @@ func (d *DB) TaskOutcome(ctx context.Context, taskID int64) (TaskOutcome, error)
 		       COALESCE(r.reproduced,0), COALESCE(r.fixed,0), COALESCE(r.inconclusive,0),
 		       COALESCE(a.input_tokens,0), COALESCE(a.output_tokens,0),
 		       COALESCE(a.cache_read_tokens,0), COALESCE(a.cache_write_tokens,0),
-		       COALESCE(tu.calls,0), COALESCE(su.misses,0),
+		       COALESCE(tu.calls,0), COALESCE(su.misses,0), COALESCE(su.loaded,0),
 		       GREATEST(0, EXTRACT(EPOCH FROM
 		           (COALESCE(t.completed_at, now()) - COALESCE(t.first_run_at, t.created_at)))::bigint)
 		FROM tasks t
@@ -102,10 +110,12 @@ func (d *DB) TaskOutcome(ctx context.Context, taskID int64) (TaskOutcome, error)
 			SELECT COUNT(*) AS calls FROM tool_usage WHERE task_id=t.id
 		) tu ON true
 		LEFT JOIN LATERAL (
-			SELECT COUNT(*) AS misses FROM skill_usage WHERE task_id=t.id AND NOT found
+			SELECT COUNT(*) FILTER (WHERE NOT found) AS misses,
+			       COUNT(*) FILTER (WHERE found)     AS loaded
+			FROM skill_usage WHERE task_id=t.id
 		) su ON true
 		WHERE t.id=$1 AND t.deleted_at IS NULL`, taskID).Scan(
-		&o.TaskID, &o.Status,
+		&o.TaskID, &expID, &o.Status,
 		&o.CategoryID, &o.CompanyID,
 		&o.Findings.Total, &o.Findings.Confirmed, &o.Findings.Open,
 		&o.Findings.FalsePositive, &o.Findings.Duplicate,
@@ -113,7 +123,66 @@ func (d *DB) TaskOutcome(ctx context.Context, taskID int64) (TaskOutcome, error)
 		&o.Retests.Reproduced, &o.Retests.Fixed, &o.Retests.Inconclusive,
 		&o.Tokens.InputTokens, &o.Tokens.OutputTokens,
 		&o.Tokens.CacheReadTokens, &o.Tokens.CacheWriteTokens,
-		&o.ToolCalls, &o.SkillMisses, &o.WallSeconds,
+		&o.ToolCalls, &o.SkillMisses, &o.SkillsLoaded, &o.WallSeconds,
 	)
-	return o, err
+	if err != nil {
+		return o, err
+	}
+
+	rows, err := d.QueryContext(ctx, `
+		SELECT COALESCE(profile_name,''),
+		       COALESCE(SUM(input_tokens),0),
+		       COALESCE(SUM(output_tokens),0),
+		       COALESCE(SUM(cache_read),0),
+		       COALESCE(SUM(cache_write),0)
+		FROM llm_usage
+		WHERE task_id = $1 OR exploration_id = $2
+		GROUP BY profile_name`, strconv.FormatInt(taskID, 10), expID)
+	if err != nil {
+		return o, err
+	}
+	defer rows.Close()
+
+	var buckets []ProfileUsage
+	llmTotalTokens := 0
+	for rows.Next() {
+		var p ProfileUsage
+		if err := rows.Scan(&p.ProfileName, &p.InputTokens, &p.OutputTokens, &p.CacheReadTokens, &p.CacheWriteTokens); err != nil {
+			return o, err
+		}
+		o.CachedTokens += p.CacheReadTokens
+		llmTotalTokens += p.InputTokens + p.OutputTokens
+		buckets = append(buckets, p)
+	}
+	if err := rows.Err(); err != nil {
+		return o, err
+	}
+
+	if len(buckets) > 0 {
+		if err := applyCostEur(d, buckets); err != nil {
+			return o, err
+		}
+		var totalCost float64
+		hasCost := false
+		for _, b := range buckets {
+			if b.CostEur != nil {
+				totalCost += *b.CostEur
+				hasCost = true
+			}
+		}
+		if hasCost {
+			o.CostEur = &totalCost
+		}
+	}
+
+	if o.Findings.Confirmed > 0 {
+		totalTokens := llmTotalTokens
+		if totalTokens == 0 {
+			totalTokens = o.Tokens.InputTokens + o.Tokens.OutputTokens
+		}
+		v := float64(totalTokens) / float64(o.Findings.Confirmed)
+		o.TokensPerConfirmedFinding = &v
+	}
+
+	return o, nil
 }

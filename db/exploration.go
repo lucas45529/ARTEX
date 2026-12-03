@@ -112,6 +112,9 @@ type Node struct {
 	Inherited     bool            `json:"inherited,omitempty"`
 }
 
+// ExplorationNode aliases Node for callers referencing the exploration node type by full name.
+type ExplorationNode = Node
+
 // Activity is one worker execution step (= old task_activity).
 type Activity struct {
 	ID        int64           `json:"id"`
@@ -831,6 +834,20 @@ func (s *ExplorationStore) ListByKind(kind string, limit int) ([]*Node, error) {
 	}
 	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
 WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
+// ListFactsBySubtype lists fact nodes whose payload carries the given subtype (newest first).
+func (s *ExplorationStore) ListFactsBySubtype(subtype string, limit int) ([]*ExplorationNode, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='fact' AND payload->>'subtype' = $2 ORDER BY id DESC LIMIT $3`, s.expID, subtype, limit)
 	if err != nil {
 		return nil, err
 	}
