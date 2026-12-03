@@ -194,18 +194,6 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason()))
 		}
 	}
-	// Only then are the names resolved, and the rules matched on the addresses.
-	// A name the configuration exempts is never resolved.
-	for _, ct := range checked {
-		if ct.Kind != TargetDomain || ex.derived[db.TargetKey(ct.Host, ct.Port)] {
-			continue
-		}
-		c.resolve(ct, c.fresh)
-		if rule, hit := blockRule(rules, ct); hit {
-			return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", ct.Target, rule.Reason()))
-		}
-	}
-
 	i.mu.RLock()
 	proxied := i.upstreamProxy
 	toolProxy := i.toolProxy
@@ -215,6 +203,19 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	// turned on after a pin was approved. The recording proxy, the global egress
 	// proxy and a custom tool's own proxy all count.
 	nameOnly := (proxied != nil && proxied()) || (toolProxy != nil && toolProxy(c.tool))
+
+	// Only then are the names resolved, and the rules matched on the addresses.
+	// A name the configuration exempts, or a call routed through an upstream/tool
+	// proxy (nameOnly), is never resolved locally so DNS queries never leak.
+	for _, ct := range checked {
+		if ct.Kind != TargetDomain || ex.derived[db.TargetKey(ct.Host, ct.Port)] || nameOnly {
+			continue
+		}
+		c.resolve(ct, c.fresh)
+		if rule, hit := blockRule(rules, ct); hit {
+			return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", ct.Target, rule.Reason()))
+		}
+	}
 
 	var unpinned []TargetRequest
 	var uses []func()
@@ -226,7 +227,7 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			continue
 		}
 		if ex.stored[key] {
-			if exemptionHolds(ct) {
+			if exemptionHolds(ct, nameOnly) {
 				ct.cover = coverStored
 				uses = append(uses, func() { c.exemptUsed(ct, ex.digest) })
 				continue
@@ -242,7 +243,7 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			return c.block(TargetGateUnavailable, "gate_unavailable", ct, "the pins could not be read: "+err.Error())
 		}
 		pin := coveringPin(pins, ct.ips, nameOnly)
-		if pin == nil && ct.Kind == TargetDomain && !c.fresh {
+		if pin == nil && ct.Kind == TargetDomain && !c.fresh && !nameOnly {
 			// A request is about to be raised: the addresses a human reads and
 			// pins are resolved now, never taken from the cache. A fresh run
 			// already has them.
@@ -262,8 +263,12 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			uses = append(uses, func() { c.pinUsed(ct, pin, nameOnly) })
 			continue
 		}
+		resolver := ct.resolver
+		if nameOnly && resolver == "" && len(ct.ips) == 0 {
+			resolver = "proxy"
+		}
 		req := TargetRequest{Host: ct.Host, Port: ct.Port, Kind: ct.Kind, ResolvedIPs: ct.ips,
-			Resolver: ct.resolver, ResolvedAt: ct.resolvedAt, Reason: "no_pin", ExemptVoid: ct.exemptVoid}
+			Resolver: resolver, ResolvedAt: ct.resolvedAt, Reason: "no_pin", ExemptVoid: ct.exemptVoid, NameOnly: nameOnly}
 		if len(pins) > 0 {
 			// The request is raised on the key of the pin that exists (the one on
 			// the exact port when both exist), so that an approval extends that pin.
@@ -381,13 +386,20 @@ func blockRule(rules []db.AssetInterceptRule, ct *checkedTarget) (db.AssetInterc
 
 // exemptionHolds reports whether the stored exemption on a target applies. On a
 // name it is void when the name does not resolve or one of its addresses is
-// private, loopback or otherwise local. An IP literal is not resolved; it holds
-// unless it is an address that can never be exempt.
-func exemptionHolds(ct *checkedTarget) bool {
+// private, loopback or otherwise local (unless behind an upstream proxy, where
+// local DNS is skipped and ValidateExemptionHost governs the hostname). An IP
+// literal is not resolved; it holds unless it is an address that can never be exempt.
+func exemptionHolds(ct *checkedTarget, nameOnly bool) bool {
 	if ct.Kind == TargetIP {
 		return ValidateExemptionHost(ct.Host) == nil
 	}
-	if ct.Kind != TargetDomain || ct.err != nil || len(ct.ips) == 0 {
+	if ct.Kind != TargetDomain {
+		return false
+	}
+	if nameOnly {
+		return ValidateExemptionHost(ct.Host) == nil
+	}
+	if ct.err != nil || len(ct.ips) == 0 {
 		return false
 	}
 	for _, ip := range ct.ips {

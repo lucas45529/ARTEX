@@ -223,9 +223,13 @@ type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 // front ends, which resolve names locally.
 func (t *Traffic) guardDial(inner dialFunc) dialFunc {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		proxied := t.upstream.Load() != nil
+		if !proxied && strictPrivateEgress() {
+			return nil, errors.New("traffic: upstream proxy required in private mode")
+		}
 		if host, ps, err := net.SplitHostPort(addr); err == nil {
 			if port, err := strconv.Atoi(ps); err == nil {
-				if err := t.checkDest(ctx, host, port, true); err != nil {
+				if err := t.checkDest(ctx, host, port, !proxied); err != nil {
 					return nil, err
 				}
 			}
@@ -234,9 +238,11 @@ func (t *Traffic) guardDial(inner dialFunc) dialFunc {
 		if err != nil {
 			return nil, err
 		}
-		if err := t.checkRemote(conn.RemoteAddr()); err != nil {
-			_ = conn.Close()
-			return nil, err
+		if !proxied {
+			if err := t.checkRemote(conn.RemoteAddr()); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
 		}
 		return conn, nil
 	}
@@ -278,6 +284,13 @@ func (t *Traffic) guardProxyRequest(res http.ResponseWriter, req *http.Request) 
 	host, port, ok := proxyDestination(req)
 	if !ok {
 		return true, nil
+	}
+	if t.upstream.Load() == nil && strictPrivateEgress() {
+		slog.Warn("[traffic] refused proxy request without upstream in private mode", "method", req.Method, "dest", net.JoinHostPort(host, strconv.Itoa(port)))
+		res.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		res.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(res, "artex: upstream proxy required in private mode\n")
+		return false, errors.New("traffic: upstream proxy required in private mode")
 	}
 	if err := t.checkDest(req.Context(), host, port, t.upstream.Load() == nil); err != nil {
 		slog.Warn("[traffic] refused a destination that is this server's own listener", "method", req.Method, "dest", net.JoinHostPort(host, strconv.Itoa(port)))

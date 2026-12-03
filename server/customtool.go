@@ -18,12 +18,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/notify"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -192,7 +194,11 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	tc := &actool.ToolContext{WorkingDir: s.m.dir} // run in the project dir, like a real call
+	var sessionEnv []string
+	if s.m != nil {
+		sessionEnv = agent.ProxyEnv(s.m.ProxyAddr(), s.m.ProxyCACert())
+	}
+	tc := &actool.ToolContext{WorkingDir: s.m.dir, Env: sessionEnv} // run in the project dir, like a real call
 	var res actool.Result
 	switch req.Kind {
 	case "command":
@@ -615,7 +621,11 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	// under the noise profile (off by default: the base transport itself). It is
 	// resolved per request, so a changed profile applies to the next call.
 	var base http.RoundTripper = http.DefaultTransport
-	if tr := s.httpToolTransport(ctx, key, spec); tr != nil {
+	tr, err := s.httpToolTransportErr(ctx, key, spec)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	if tr != nil {
 		base = tr
 	}
 	client.Transport = egress.Current().Transport(key, base)
@@ -649,31 +659,54 @@ func assessmentRedirectCheck(check func(*http.Request, []*http.Request) error) f
 // dials the proxy, which makes the connection to the target. A direct call in
 // a gated scope connects through the pinned dialer, to addresses a pin covers.
 func (s *Server) httpToolTransport(ctx context.Context, key string, spec httpExec) *http.Transport {
-	if tr := s.httpProxyTransport(spec); tr != nil {
-		return tr
+	tr, err := s.httpToolTransportErr(ctx, key, spec)
+	if err != nil {
+		return nil
+	}
+	return tr
+}
+
+func (s *Server) httpToolTransportErr(ctx context.Context, key string, spec httpExec) (*http.Transport, error) {
+	tr, err := s.httpProxyTransportErr(spec)
+	if err != nil {
+		return nil, err
+	}
+	if tr != nil {
+		return tr, nil
+	}
+	if isStrictPrivateEgress() {
+		return nil, errors.New("custom http tool requires an egress proxy in private mode")
 	}
 	if !intercept.GateOn(ctx) {
-		return nil
+		return nil, nil
 	}
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		base = &http.Transport{}
 	}
-	tr := base.Clone()
+	tr = base.Clone()
 	// An environment proxy would be dialled instead of the target.
 	tr.Proxy = nil
 	tr.DialContext = intercept.PinnedDialer(key, true)
 	// One request per call: no idle connection outlives the call.
 	tr.DisableKeepAlives = true
-	return tr
+	return tr, nil
 }
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
 // (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
 func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
+	tr, err := s.httpProxyTransportErr(spec)
+	if err != nil {
+		return nil
+	}
+	return tr
+}
+
+func (s *Server) httpProxyTransportErr(spec httpExec) (*http.Transport, error) {
 	proxyStr := proxyURLString(spec.Proxy)
 	var caFile string
-	if spec.UseRecordingProxy {
+	if proxyStr == "" && (spec.UseRecordingProxy || isStrictPrivateEgress()) && s.m != nil {
 		if tr := s.m.Traffic(); tr != nil && s.m.TrafficEnabled() {
 			proxyStr = proxyURLString(tr.ProxyAddr())
 			caFile = tr.CACertPath()
@@ -682,24 +715,33 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 		}
 	}
 	if proxyStr == "" {
-		return nil
+		if isStrictPrivateEgress() {
+			return nil, errors.New("custom http tool requires an egress proxy in private mode")
+		}
+		return nil, nil
 	}
-	pu, err := url.Parse(proxyStr)
+	pu, err := traffic.ValidateProxyURL(proxyStr)
 	if err != nil {
-		return nil
+		return nil, errors.New("custom http tool: invalid proxy URL")
 	}
 	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
 	if caFile != "" {
 		// Keep recorded HTTP requests on separate connections across redirects.
 		tr.DisableKeepAlives = true
-		if pem, err := os.ReadFile(caFile); err == nil {
-			pool := x509.NewCertPool()
-			if pool.AppendCertsFromPEM(pem) {
-				tr.TLSClientConfig = &tls.Config{RootCAs: pool}
-			}
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, errors.New("custom http tool: unreadable proxy CA certificate")
 		}
+		pool, _ := x509.SystemCertPool()
+		if pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, errors.New("custom http tool: proxy CA certificate could not be parsed")
+		}
+		tr.TLSClientConfig = &tls.Config{RootCAs: pool}
 	}
-	return tr
+	return tr, nil
 }
 
 // targetEgressTransport is the transport of a request the server sends to a

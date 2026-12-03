@@ -11,16 +11,20 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/traffic"
 )
 
 // The shared browser.
@@ -302,6 +306,30 @@ func findChromium() (string, error) {
 //     SPKI pin (--ignore-certificate-errors-spki-list) when caSPKI is non-empty.
 //   - Never passes anti-bot stealth flags (--disable-blink-features=AutomationControlled
 //     or --user-agent HeadlessChrome rewriting).
+func browserChromiumProxy(raw string) (proxyFlag, proxyHost string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw, ""
+	}
+	if strings.EqualFold(u.Scheme, "socks5h") {
+		u.Scheme = "socks5"
+	}
+	u.User = nil
+	return u.String(), u.Hostname()
+}
+
+func browserHostResolverRules(proxyHost string) string {
+	exclude := []string{"127.0.0.1", "localhost"}
+	if h := strings.TrimSpace(proxyHost); h != "" && h != "127.0.0.1" && !strings.EqualFold(h, "localhost") {
+		exclude = append(exclude, h)
+	}
+	return "MAP * ~NOTFOUND , EXCLUDE " + strings.Join(exclude, ",")
+}
+
 func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string) []string {
 	args := []string{
 		"--headless=new", // a container has no display; the live view uses screencasts
@@ -321,14 +349,26 @@ func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string) []string {
 		"--password-store=basic",
 		"--disable-dev-shm-usage",
 		fmt.Sprintf("--window-size=%d,%d", sharedBrowserWidth, sharedBrowserHeight),
+		"--disable-quic",
+		"--disable-features=DnsOverHttps",
+		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--disable-crash-reporter",
+		"--disable-breakpad",
+		"--disable-background-networking",
+		"--disable-component-update",
+		"--disable-sync",
+		"--disable-default-apps",
 	)
 	if goos == "linux" {
 		// The image has no setuid sandbox helper and no user namespaces for the
 		// executor; Playwright's own launches pass the same flag.
 		args = append(args, "--no-sandbox")
 	}
-	if proxy != "" {
-		args = append(args, "--proxy-server="+proxy)
+	if chromiumProxy, proxyHost := browserChromiumProxy(proxy); chromiumProxy != "" {
+		args = append(args,
+			"--proxy-server="+chromiumProxy,
+			"--host-resolver-rules="+browserHostResolverRules(proxyHost),
+		)
 	}
 	if caSPKI != "" {
 		// Pin only ARTEX's recording-proxy CA public key; never disable TLS verification globally.
@@ -337,14 +377,54 @@ func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string) []string {
 	return append(args, "about:blank")
 }
 
+func validateSharedBrowserArgs(args []string, requireProxy bool) error {
+	required := []string{
+		"--disable-quic",
+		"--disable-features=DnsOverHttps",
+		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--disable-crash-reporter",
+		"--disable-breakpad",
+	}
+	for _, flag := range required {
+		if !slices.Contains(args, flag) {
+			return fmt.Errorf("shared browser missing required hardening flag %s", flag)
+		}
+	}
+	if requireProxy {
+		hasProxy := false
+		for _, a := range args {
+			if strings.HasPrefix(a, "--proxy-server=") && len(a) > len("--proxy-server=") {
+				hasProxy = true
+				break
+			}
+		}
+		if !hasProxy {
+			return errors.New("shared browser requires --proxy-server in private mode")
+		}
+	}
+	return nil
+}
+
 // Ensure starts the browser for the given isolated profile scope (task or
 // session), or restarts it when the scope, proxy, or capture CA pin changed.
 func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, holder string) error {
 	scope = sanitizeProfileScope(scope)
+	proxy = strings.TrimSpace(proxy)
+	strict := isStrictPrivateEgress()
+	if proxy == "" {
+		if strict {
+			return errors.New("shared browser requires an egress proxy in private mode")
+		}
+	} else if _, err := traffic.ValidateProxyURL(proxy); err != nil {
+		return errors.New("shared browser: invalid egress proxy URL")
+	}
 	var caSPKI string
 	if proxy != "" && caCertPath != "" {
 		hash, err := certSPKIHash(caCertPath)
 		if err != nil {
+			if strict {
+				return fmt.Errorf("shared browser capture CA %q unreadable in private mode: %w", caCertPath, err)
+			}
 			// Fail closed: never fall back to --ignore-certificate-errors.
 			log.Printf("[browser] capture CA %q unreadable (%v); refusing to disable TLS verification", caCertPath, err)
 		} else {
@@ -419,6 +499,9 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	}
 
 	args := sharedBrowserArgs(profileDir, proxy, caSPKI, runtime.GOOS)
+	if err := validateSharedBrowserArgs(args, isStrictPrivateEgress()); err != nil {
+		return err
+	}
 	cmd, err := sharedBrowserCommand(exe, args, b.cfg.Priv)
 	if err != nil {
 		return fmt.Errorf("browser command: %w", err)
@@ -452,13 +535,44 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	return nil
 }
 
+var scrubbedBrowserEnvNames = map[string]bool{
+	"LD_PRELOAD":            true,
+	"LD_LIBRARY_PATH":       true,
+	"DYLD_INSERT_LIBRARIES": true,
+	"DYLD_LIBRARY_PATH":     true,
+	"DYLD_FRAMEWORK_PATH":   true,
+	"XDG_CONFIG_HOME":       true,
+	"CHROME_CONFIG_HOME":    true,
+	"GOOGLE_API_KEY":        true,
+	"HTTP_PROXY":            true,
+	"HTTPS_PROXY":           true,
+	"http_proxy":            true,
+	"https_proxy":           true,
+	"ALL_PROXY":             true,
+	"all_proxy":             true,
+	"NO_PROXY":              true,
+	"no_proxy":              true,
+}
+
+func scrubBrowserEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok || name == "" || scrubbedBrowserEnvNames[name] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 // sharedBrowserCommand builds the Chromium command: the executor's environment, the
 // executor credential, and no_new_privs through the drop shim (viaDropShim). The
 // shim execs Chromium, so cmd.Process is Chromium itself: the kill, the wait, the
 // stderr pipe and the pipe descriptors of startSharedBrowserCDP act on the browser.
 func sharedBrowserCommand(exe string, args []string, priv ExecPrivilege) (*exec.Cmd, error) {
 	cmd := exec.Command(exe, args...)
-	cmd.Env = agentProcessEnv(priv)
+	cmd.Env = scrubBrowserEnv(agentProcessEnv(priv))
 	applyExecCredential(cmd, priv) // after Env: runs as the executor, HOME in its home
 	if err := viaDropShim(cmd, priv); err != nil {
 		return nil, err

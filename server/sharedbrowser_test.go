@@ -226,6 +226,85 @@ func TestSharedBrowserArgsHardening(t *testing.T) {
 	if !hasSPKI {
 		t.Fatalf("expected --ignore-certificate-errors-spki-list=%s, got %v", spki, args)
 	}
+	for _, wantFlag := range []string{
+		"--disable-quic",
+		"--disable-features=DnsOverHttps",
+		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--disable-crash-reporter",
+		"--disable-breakpad",
+		"--disable-background-networking",
+		"--disable-component-update",
+		"--disable-sync",
+		"--disable-default-apps",
+		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1,localhost",
+	} {
+		found := false
+		for _, a := range args {
+			if a == wantFlag {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing required hardening flag %s in %v", wantFlag, args)
+		}
+	}
+	if args[len(args)-1] != "about:blank" {
+		t.Fatalf("last arg = %q, want about:blank", args[len(args)-1])
+	}
+
+	// socks5h:// maps to socks5:// for Chromium and excludes the proxy hostname from resolver block.
+	torArgs := sharedBrowserArgs("/data/browser-profiles/task-8", "socks5h://artex:anonym@tor:9050", "", "linux")
+	hasTorProxy, hasTorResolver := false, false
+	for _, a := range torArgs {
+		if a == "--proxy-server=socks5://tor:9050" {
+			hasTorProxy = true
+		}
+		if a == "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1,localhost,tor" {
+			hasTorResolver = true
+		}
+	}
+	if !hasTorProxy || !hasTorResolver {
+		t.Fatalf("socks5h mapping failed: args=%v", torArgs)
+	}
+}
+
+func TestSharedBrowserPrivateModeFailsClosedAndScrubsEnv(t *testing.T) {
+	for _, envKey := range []string{"ARTEX_PRIVATE_MODE", "ARTEX_TOR_STRICT"} {
+		t.Run(envKey, func(t *testing.T) {
+			t.Setenv("ARTEX_PRIVATE_MODE", "")
+			t.Setenv("ARTEX_TOR_STRICT", "")
+			t.Setenv(envKey, "1")
+			b := newSharedBrowser(context.Background(), sharedBrowserConfig{ProfileDir: t.TempDir()})
+			if err := b.Ensure(context.Background(), "task-1", "", "", "t1/a"); err == nil || !strings.Contains(err.Error(), "private mode") {
+				t.Fatalf("Ensure without proxy in %s=1 = %v, want private mode error", envKey, err)
+			}
+			if err := b.Ensure(context.Background(), "task-1", "ftp://127.0.0.1:21", "", "t1/a"); err == nil {
+				t.Fatalf("Ensure with unsupported proxy scheme in %s=1 succeeded", envKey)
+			}
+			if err := b.Ensure(context.Background(), "task-1", "http://127.0.0.1:8788", "/nonexistent/ca.pem", "t1/a"); err == nil {
+				t.Fatalf("Ensure with unreadable CA in %s=1 succeeded", envKey)
+			}
+		})
+	}
+
+	scrubbed := scrubBrowserEnv([]string{
+		"PATH=/usr/bin",
+		"HOME=/app/data/exec-home",
+		"LD_PRELOAD=/tmp/evil.so",
+		"XDG_CONFIG_HOME=/tmp/disk",
+		"HTTP_PROXY=http://leak:8080",
+		"NO_PROXY=*",
+	})
+	for _, kv := range scrubbed {
+		if strings.HasPrefix(kv, "LD_PRELOAD=") || strings.HasPrefix(kv, "XDG_CONFIG_HOME=") ||
+			strings.HasPrefix(kv, "HTTP_PROXY=") || strings.HasPrefix(kv, "NO_PROXY=") {
+			t.Fatalf("scrubBrowserEnv kept forbidden var %q", kv)
+		}
+	}
+	if len(scrubbed) != 2 {
+		t.Fatalf("scrubBrowserEnv = %v, want [PATH=... HOME=...]", scrubbed)
+	}
 }
 
 // TestSharedBrowserProfileIsolation verifies per-task and per-session profile

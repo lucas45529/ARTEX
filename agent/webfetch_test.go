@@ -127,3 +127,61 @@ func TestWebFetchConfigDisableDirectRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestWebFetchPrivateModeFailsClosedWithoutValidProxy(t *testing.T) {
+	pinNoiseOff(t)
+
+	var hits atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("direct-leak"))
+	}))
+	t.Cleanup(target.Close)
+
+	for _, tc := range []struct {
+		name   string
+		envKey string
+		proxy  string
+		caCert string
+	}{
+		{name: "private mode empty proxy", envKey: "ARTEX_PRIVATE_MODE", proxy: ""},
+		{name: "tor strict empty proxy", envKey: "ARTEX_TOR_STRICT", proxy: ""},
+		{name: "private mode invalid proxy", envKey: "ARTEX_PRIVATE_MODE", proxy: "://bad"},
+		{name: "private mode unsupported scheme", envKey: "ARTEX_PRIVATE_MODE", proxy: "ftp://127.0.0.1:8080"},
+		{name: "private mode unreadable CA", envKey: "ARTEX_PRIVATE_MODE", proxy: "http://127.0.0.1:8788", caCert: "/nonexistent/ca.pem"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ARTEX_PRIVATE_MODE", "")
+			t.Setenv("ARTEX_TOR_STRICT", "")
+			t.Setenv(tc.envKey, "1")
+			before := hits.Load()
+			tools := withWebFetch(t.Context(), nil, tc.proxy, tc.caCert)
+			res, err := tools[0].Call(t.Context(), json.RawMessage(fetchInputJSON(target.URL+"/")), &actool.ToolContext{})
+			if err != nil {
+				t.Fatalf("unexpected Go error: %v", err)
+			}
+			if !res.IsError {
+				t.Fatalf("expected WebFetch to fail closed, got success: %q", res.Flatten())
+			}
+			if got := hits.Load() - before; got != 0 {
+				t.Fatalf("target hit %d time(s), want 0", got)
+			}
+		})
+	}
+}
+
+func TestSanitizeWebSearchOptsPrivateMode(t *testing.T) {
+	t.Setenv("ARTEX_PRIVATE_MODE", "1")
+	t.Setenv("ARTEX_TOR_STRICT", "")
+
+	if got := sanitizeWebSearchOpts(WebSearchOpts{Enabled: true, Backend: "ddgs", Proxy: ""}); got.Enabled {
+		t.Fatalf("expected web search disabled without proxy in private mode, got %+v", got)
+	}
+	if got := sanitizeWebSearchOpts(WebSearchOpts{Enabled: true, Backend: "ddgs", Proxy: "ftp://bad:21"}); got.Enabled {
+		t.Fatalf("expected web search disabled with invalid proxy scheme, got %+v", got)
+	}
+	if got := sanitizeWebSearchOpts(WebSearchOpts{Enabled: true, Backend: "ddgs", Proxy: "socks5h://127.0.0.1:9050"}); !got.Enabled || got.Proxy != "socks5h://127.0.0.1:9050" {
+		t.Fatalf("expected valid socks5h proxy kept, got %+v", got)
+	}
+}

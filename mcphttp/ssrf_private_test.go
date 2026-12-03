@@ -14,35 +14,41 @@ import (
 )
 
 func TestMCPPrivateModeFailsClosedWithoutProxy(t *testing.T) {
-	t.Setenv("ARTEX_PRIVATE_MODE", "1")
-	t.Setenv(AllowLocalTargetsEnv, "")
+	for _, envKey := range []string{"ARTEX_PRIVATE_MODE", "ARTEX_TOR_STRICT"} {
+		t.Run(envKey, func(t *testing.T) {
+			t.Setenv("ARTEX_PRIVATE_MODE", "")
+			t.Setenv("ARTEX_TOR_STRICT", "")
+			t.Setenv(envKey, "1")
+			t.Setenv(AllowLocalTargetsEnv, "")
 
-	tr := mcpTransport(false)
-	for _, addr := range []string{"203.0.113.10:443", "10.0.0.5:8080", "remote.invalid:443"} {
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		_, err := tr.DialContext(ctx, "tcp", addr)
-		cancel()
-		if err == nil || !strings.Contains(err.Error(), "proxy required in private mode") {
-			t.Fatalf("DialContext(%q) = %v, want error containing 'proxy required in private mode'", addr, err)
-		}
-	}
+			tr := mcpTransport(false)
+			for _, addr := range []string{"203.0.113.10:443", "10.0.0.5:8080", "remote.invalid:443"} {
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				_, err := tr.DialContext(ctx, "tcp", addr)
+				cancel()
+				if err == nil || !strings.Contains(err.Error(), "proxy required in private mode") {
+					t.Fatalf("DialContext(%q) = %v, want error containing 'proxy required in private mode'", addr, err)
+				}
+			}
 
-	// Even with ARTEX_MCP_ALLOW_LOCAL=1, non-loopback targets still require a proxy in private mode.
-	t.Setenv(AllowLocalTargetsEnv, "1")
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	_, err := tr.DialContext(ctx, "tcp", "203.0.113.10:443")
-	cancel()
-	if err == nil || !strings.Contains(err.Error(), "proxy required in private mode") {
-		t.Fatalf("DialContext non-loopback with allow-local = %v, want 'proxy required in private mode'", err)
-	}
+			// Even with ARTEX_MCP_ALLOW_LOCAL=1, non-loopback targets still require a proxy in private mode.
+			t.Setenv(AllowLocalTargetsEnv, "1")
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			_, err := tr.DialContext(ctx, "tcp", "203.0.113.10:443")
+			cancel()
+			if err == nil || !strings.Contains(err.Error(), "proxy required in private mode") {
+				t.Fatalf("DialContext non-loopback with allow-local = %v, want 'proxy required in private mode'", err)
+			}
 
-	// Streamable HTTP and legacy SSE clients fail closed without reaching external DNS/TCP.
-	t.Setenv(AllowLocalTargetsEnv, "")
-	if _, err := New(context.Background(), "remote", "https://remote.invalid/mcp", nil, false, 1); err == nil || !strings.Contains(err.Error(), "proxy required in private mode") {
-		t.Fatalf("New() = %v, want 'proxy required in private mode'", err)
-	}
-	if _, err := NewSSE(context.Background(), "remote-sse", "https://remote.invalid/sse", nil, false); err == nil || !strings.Contains(err.Error(), "proxy required in private mode") {
-		t.Fatalf("NewSSE() = %v, want 'proxy required in private mode'", err)
+			// Streamable HTTP and legacy SSE clients fail closed without reaching external DNS/TCP.
+			t.Setenv(AllowLocalTargetsEnv, "")
+			if _, err := New(context.Background(), "remote", "https://remote.invalid/mcp", nil, false, 1); err == nil || !strings.Contains(err.Error(), "proxy required in private mode") {
+				t.Fatalf("New() = %v, want 'proxy required in private mode'", err)
+			}
+			if _, err := NewSSE(context.Background(), "remote-sse", "https://remote.invalid/sse", nil, false); err == nil || !strings.Contains(err.Error(), "proxy required in private mode") {
+				t.Fatalf("NewSSE() = %v, want 'proxy required in private mode'", err)
+			}
+		})
 	}
 }
 

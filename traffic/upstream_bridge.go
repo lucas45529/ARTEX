@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -37,9 +38,25 @@ const (
 // an in-process loopback HTTP-to-SOCKS5 bridge that dials the configured SOCKS5
 // upstream safely (passing domain names via ATYP 0x03 without local DNS) and
 // returns HTTP 502 cleanly on any failure without falling back to direct dial.
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func strictPrivateEgress() bool {
+	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
+}
+
 func (t *Traffic) upstreamProxyForMitm(_ *http.Request) (*url.URL, error) {
 	u := t.upstream.Load()
 	if u == nil {
+		if strictPrivateEgress() {
+			return nil, errors.New("traffic: upstream proxy required in private mode")
+		}
 		return nil, nil
 	}
 	switch u.Scheme {

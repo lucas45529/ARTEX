@@ -117,23 +117,24 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		}
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	reqCtx = intercept.WithTargetScope(reqCtx, t.targetScope(intercept.DefaultTargetWaitBound))
-	if res := intercept.GateRenderedURL(reqCtx, "target_fingerprint", rawURL); res.Code != "" {
-		return nil, 0, fmt.Errorf("target_fingerprint gated (%s): %s", res.Code, res.Reason)
-	}
-
 	rootHost := strings.ToLower(u.Hostname())
 	cleanRoot := *u
 	cleanRoot.User = nil
 	sanitizedURL := cleanRoot.String()
+
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	reqCtx = intercept.WithTargetScope(reqCtx, t.targetScope(intercept.DefaultTargetWaitBound))
 
 	probe, err := s.newTargetProbe(reqCtx, &cleanRoot)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer probe.close()
+
+	if res := intercept.GateRenderedURL(reqCtx, "target_fingerprint", rawURL); res.Code != "" {
+		return nil, 0, fmt.Errorf("target_fingerprint gated (%s): %s", res.Code, res.Reason)
+	}
 	client := probe.client
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, sanitizedURL, nil)
@@ -313,7 +314,7 @@ func (s *Server) newTargetProbe(ctx context.Context, root *url.URL) (*targetProb
 	if err != nil {
 		return nil, fmt.Errorf("target_fingerprint: %w", err)
 	}
-	if tr == nil && isPrivateMode() {
+	if tr == nil && isStrictPrivateEgress() {
 		return nil, fmt.Errorf("target_fingerprint: egress proxy required in private mode")
 	}
 	p := &targetProbe{}

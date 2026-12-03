@@ -357,7 +357,7 @@ WHERE `+targetPinScope+` AND host=$3 AND port=$4`, scope.TaskID, scope.Conversat
 			ips[ip] = true
 		}
 	}
-	if len(ips) == 0 {
+	if len(ips) == 0 && !t.NameOnlyEffective {
 		return nil, ErrTargetPinEmpty
 	}
 	prev, err := scanTargetPin(tx.QueryRow(`SELECT `+targetPinCols+` FROM target_pins

@@ -356,3 +356,37 @@ func TestTargetGateEndToEndDialRebindBlocked(t *testing.T) {
 		t.Fatal("the worker run did not end")
 	}
 }
+
+func TestCustomHTTPPrivateModeFailsClosedWithoutValidProxy(t *testing.T) {
+	_, hits, host, port := countingServer(t)
+	targetURL := "http://" + host + ":" + port + "/leak"
+
+	for _, tc := range []struct {
+		name   string
+		envKey string
+		exec   map[string]any
+		global string
+	}{
+		{name: "private mode empty proxy", envKey: "ARTEX_PRIVATE_MODE", exec: map[string]any{"url": targetURL}},
+		{name: "tor strict empty proxy", envKey: "ARTEX_TOR_STRICT", exec: map[string]any{"url": targetURL}},
+		{name: "private mode invalid proxy scheme", envKey: "ARTEX_PRIVATE_MODE", exec: map[string]any{"url": targetURL, "proxy": "ftp://127.0.0.1:21"}},
+		{name: "private mode use_recording_proxy empty global", envKey: "ARTEX_PRIVATE_MODE", exec: map[string]any{"url": targetURL, "use_recording_proxy": true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ARTEX_PRIVATE_MODE", "")
+			t.Setenv("ARTEX_TOR_STRICT", "")
+			t.Setenv(tc.envKey, "1")
+			s := &Server{m: &Manager{globalProxy: tc.global}}
+			res, err := s.runHTTPTool(context.Background(), "probe", execJSON(t, tc.exec), map[string]any{}, nil)
+			if err != nil {
+				t.Fatalf("unexpected Go error: %v", err)
+			}
+			if !res.IsError {
+				t.Fatalf("expected error in %s=1, got success: %q", tc.envKey, res.Flatten())
+			}
+			if hits.Load() != 0 {
+				t.Fatalf("direct target hit %d time(s), want 0", hits.Load())
+			}
+		})
+	}
+}

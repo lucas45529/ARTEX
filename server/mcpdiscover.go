@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -60,6 +63,21 @@ func connectMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (mcpCl
 // (the settings page tests one) keeps the shared executor identity. It fails when
 // the run's scope cannot be determined, and then nothing starts.
 func mcpStdioLaunch(ctx context.Context, priv ExecPrivilege, m *db.MCPServer) (command string, args []string, env map[string]string, err error) {
+	if isStrictPrivateEgress() && isSharedBrowserMCP(m) {
+		rawArgs := jsonStrSlice(m.Args)
+		rawEnv := jsonStrMap(m.Env)
+		proxy, _ := browserMCPProxy(rawArgs, rawEnv)
+		hasCDP := false
+		for i := 0; i < len(rawArgs); i++ {
+			if rawArgs[i] == "--cdp-endpoint" || strings.HasPrefix(rawArgs[i], "--cdp-endpoint=") {
+				hasCDP = true
+				break
+			}
+		}
+		if proxy == "" && !hasCDP {
+			return "", nil, nil, errors.New("browser MCP requires an egress proxy or shared browser endpoint in private mode")
+		}
+	}
 	priv, err = priv.forRun(agent.RunInfoFrom(ctx))
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("no execution scope for this run: %w", err)
@@ -68,15 +86,34 @@ func mcpStdioLaunch(ctx context.Context, priv ExecPrivilege, m *db.MCPServer) (c
 	if err != nil {
 		return "", nil, nil, err
 	}
+	mergedEnv := jsonStrMap(m.Env)
+	if !isSharedBrowserMCP(m) {
+		for _, kv := range strings.Split(os.Getenv("ARTEX_EXEC_SHELL_ENV"), "\n") {
+			name, value, ok := strings.Cut(kv, "=")
+			if !ok || name == "" {
+				continue
+			}
+			if mergedEnv == nil {
+				mergedEnv = map[string]string{}
+			}
+			if _, exists := mergedEnv[name]; !exists {
+				mergedEnv[name] = value
+			}
+		}
+	}
 	// The drop shim rebuilds the environment from the allowlist; the configured
 	// variables of the server are named so it keeps them.
-	return command, args, withScopeEnv(priv, withExecKeep(priv, jsonStrMap(m.Env))), nil
+	return command, args, withScopeEnv(priv, withExecKeep(priv, mergedEnv)), nil
 }
 
 // discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
 // names to mcp_tools_cache so the UI shows them without a live connection.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
-	cl, err := connectMCP(ctx, m, s.execPriv)
+	dial, _, revoke := browserMCPForRun(ctx, s.browser, m, agent.RunInfo{}, "discover")
+	if revoke != nil {
+		defer revoke()
+	}
+	cl, err := connectMCP(ctx, dial, s.execPriv)
 	if err != nil {
 		_ = s.m.pg.UpdateMCPHealth(m.ID, false, err.Error())
 		return err

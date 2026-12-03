@@ -174,7 +174,7 @@ func sessionDirInside(workDir, sessionWorkDir string) bool {
 // worker lane.
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
 	// gate the global web-search opts by this agent's own flag.
-	ws := c.webSearch
+	ws := sanitizeWebSearchOpts(c.webSearch)
 	if !webSearch {
 		ws.Enabled = false
 	}

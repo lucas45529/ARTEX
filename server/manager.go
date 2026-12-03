@@ -683,13 +683,27 @@ func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, keenableKe
 // its key (so a half-configured backend never silently drops the tool at session build).
 func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 	on, backend, braveKey, tavilyKey, keenableKey, proxy := m.WebSearch()
+	if isStrictPrivateEgress() {
+		if strings.TrimSpace(proxy) == "" {
+			proxy = m.GlobalProxy()
+		}
+		if _, err := traffic.ValidateProxyURL(proxy); err != nil {
+			on = false
+			proxy = ""
+		}
+	} else if strings.TrimSpace(proxy) != "" {
+		if _, err := traffic.ValidateProxyURL(proxy); err != nil {
+			on = false
+			proxy = ""
+		}
+	}
 	if on && backend == "brave-free" && strings.TrimSpace(braveKey) == "" {
 		on = false
 	}
 	if on && backend == "tavily" && strings.TrimSpace(tavilyKey) == "" {
 		on = false
 	}
-	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, KeenableKey: keenableKey, Proxy: proxy}
+	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, KeenableKey: keenableKey, Proxy: strings.TrimSpace(proxy)}
 	if backend == deepSeekWebSearchBackend {
 		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()
 	}
@@ -756,6 +770,11 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, kee
 	}
 	if proxy != nil {
 		p := strings.TrimSpace(*proxy)
+		if p != "" {
+			if _, err := traffic.ValidateProxyURL(p); err != nil {
+				return err
+			}
+		}
 		if err := m.pg.SetSetting(settingWebSearchProxy, p); err != nil {
 			return err
 		}
@@ -796,15 +815,29 @@ func (m *Manager) syncBrowserMCPProxy() {
 	// carry user:password; the row is listed by GET /api/mcp and the address is
 	// logged below, so the credentials are left out of both.
 	proxy := proxyWithoutCredentials(m.ProxyAddr())
+	chromiumProxy, _ := browserChromiumProxy(proxy)
 	cert := m.ProxyCACert() // "" when capture off
 
 	args := stripProxyArgs(decodeStrSlice(srv.Args))
 	env := decodeStrMap(srv.Env)
-	delete(env, "NODE_EXTRA_CA_CERTS")
+	for _, k := range []string{
+		"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+		"http_proxy", "https_proxy", "all_proxy", "NODE_USE_ENV_PROXY",
+	} {
+		delete(env, k)
+	}
 	if proxy != "" {
-		args = append(args, "--proxy-server", proxy)
+		if chromiumProxy != "" {
+			args = append(args, "--proxy-server", chromiumProxy)
+		}
+		env["HTTP_PROXY"] = proxy
+		env["HTTPS_PROXY"] = proxy
+		env["ALL_PROXY"] = proxy
+		env["NODE_USE_ENV_PROXY"] = "1"
 		if cert != "" {
 			env["NODE_EXTRA_CA_CERTS"] = cert
+			env["SSL_CERT_FILE"] = cert
 		}
 	}
 	srv.Args = encodeJSON(args)
@@ -927,6 +960,9 @@ func (m *Manager) toolUsesProxy(key string) bool {
 	}
 	if t == nil || t.Kind != "http" {
 		return false
+	}
+	if isStrictPrivateEgress() && m.ProxyAddr() != "" {
+		return true
 	}
 	var spec struct {
 		Proxy             string `json:"proxy"`

@@ -359,11 +359,11 @@ func TestProxyTurnedOnAfterApprovalMakesPinNameOnly(t *testing.T) {
 		!slices.Equal(after[0].PinnedIPs, []string{"203.0.113.7"}) {
 		t.Fatalf("pins after the call = %+v, want the same row, unchanged", after)
 	}
-	// The use of the pin is on record, with the address the platform saw.
+	// The use of the pin is on record; local DNS was skipped behind the proxy.
 	rows := decidedRows(t, d, scope)
 	last := rows[len(rows)-1]
 	if target := last.Audit.Targets[0]; last.Status != "allowed" || target.Outcome != "pin_match" || target.PinID != approved[0].ID ||
-		!slices.Equal(target.ResolvedIPs, []string{"198.51.100.99"}) {
+		len(target.ResolvedIPs) != 0 {
 		t.Fatalf("last row = %+v audit=%+v", last.InterceptApprovalRow, last.Audit)
 	}
 

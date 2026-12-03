@@ -954,20 +954,32 @@ func TestUpstreamProxyMakesPinsNameOnlyAtCallTime(t *testing.T) {
 	if pin.NameOnlyEffective || !slices.Equal(pin.PinnedIPs, []string{"203.0.113.7"}) {
 		t.Fatalf("the pin row changed: %+v", pin)
 	}
-	// The name still has to resolve, and block rules still apply.
+	// Behind the proxy local DNS is skipped (zero LookupIPs calls): even an
+	// unresolvable or .onion host passes if pinned, while domain block rules
+	// still apply.
+	callsBefore := g.res.calls["app.example.com"]
 	g.res.errs["app.example.com"] = errors.New("no such host")
 	g.expire()
-	g.blocked("unresolvable under the proxy", TargetResolveFailed, g.fetch(appURL))
-	g.res.set("app.example.com", "198.51.100.99")
-	g.store.rules = []db.AssetInterceptRule{{Enabled: true, Kind: "exact_ip", Pattern: "198.51.100.99"}}
-	g.blocked("block rule under the proxy", TargetRuleBlocked, g.fetch(appURL))
+	g.passes("unresolvable under the proxy skips local DNS", g.fetch(appURL))
+	if g.res.calls["app.example.com"] != callsBefore {
+		t.Fatalf("LookupIPs called %d time(s) under upstream proxy, want 0", g.res.calls["app.example.com"]-callsBefore)
+	}
+	g.store.rules = []db.AssetInterceptRule{{Enabled: true, Kind: "exact_domain", Pattern: "app.example.com"}}
+	g.blocked("domain block rule under the proxy", TargetRuleBlocked, g.fetch(appURL))
 	g.store.rules = nil
-	// A host without a pin still asks under the proxy.
-	g.res.set("other.example.com", "203.0.113.50")
-	g.requests("no pin under the proxy", g.fetch("https://other.example.com/"))
+	// A host without a pin still asks under the proxy, without local DNS.
+	otherCalls := g.res.calls["other.example.com"]
+	req := g.requests("no pin under the proxy", g.fetch("https://other.example.com/"))
+	if !req.NameOnly || len(req.ResolvedIPs) != 0 {
+		t.Fatalf("unpinned request under proxy = %+v, want NameOnly=true and no local ResolvedIPs", req)
+	}
+	if g.res.calls["other.example.com"] != otherCalls {
+		t.Fatalf("LookupIPs called %d time(s) for unpinned host under proxy, want 0", g.res.calls["other.example.com"]-otherCalls)
+	}
 
-	// Proxy off again: the address comparison is back.
+	// Proxy off again: the address comparison and local DNS are back.
 	proxied = false
+	g.res.set("app.example.com", "198.51.100.99")
 	g.requests("changed address, proxy off again", g.fetch(appURL))
 
 	// A pin whose row is name-only stays name-only without the proxy.
@@ -1063,5 +1075,35 @@ func TestSystemResolverAndLimits(t *testing.T) {
 	}
 	if !slices.Contains(res.ips, "127.0.0.1") && !slices.Contains(res.ips, "::1") {
 		t.Fatalf("localhost = %v, want a loopback address", res.ips)
+	}
+}
+
+func TestUpstreamProxySkipsLocalDNSResolution(t *testing.T) {
+	g := newGate(t)
+	g.ic.SetUpstreamProxyCheck(func() bool { return true })
+	g.res.errs["secret-service.onion"] = errors.New("no such host")
+	g.res.errs["exempt.example.com"] = errors.New("no such host")
+	g.store.exempt = []db.TargetExemption{{Host: "exempt.example.com", Port: 443}}
+
+	// Stored exemption behind proxy passes with 0 DNS lookups.
+	g.passes("stored exemption under proxy", g.fetch("https://exempt.example.com/"))
+	if g.res.calls["exempt.example.com"] != 0 {
+		t.Fatalf("LookupIPs called %d time(s) for stored exemption under proxy, want 0", g.res.calls["exempt.example.com"])
+	}
+
+	// Unpinned .onion domain skips local DNS and returns a NameOnly TargetRequest.
+	req := g.requests("onion under proxy", g.fetch("http://secret-service.onion/api"))
+	if !req.NameOnly || req.Host != "secret-service.onion" || len(req.ResolvedIPs) != 0 {
+		t.Fatalf("onion request = %+v, want NameOnly=true and empty ResolvedIPs", req)
+	}
+	if g.res.calls["secret-service.onion"] != 0 {
+		t.Fatalf("LookupIPs called %d time(s) for .onion under proxy, want 0", g.res.calls["secret-service.onion"])
+	}
+
+	// Once pinned, .onion passes with 0 DNS lookups.
+	g.store.approve(req)
+	g.passes("pinned onion under proxy", g.fetch("http://secret-service.onion/api"))
+	if g.res.calls["secret-service.onion"] != 0 {
+		t.Fatalf("LookupIPs called %d time(s) for pinned .onion under proxy, want 0", g.res.calls["secret-service.onion"])
 	}
 }

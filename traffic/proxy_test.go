@@ -445,3 +445,70 @@ func TestDeadUpstreamProxyClean502NoPanicNoDirectFallback(t *testing.T) {
 		t.Fatalf("target received %d direct connection(s), want 0", got)
 	}
 }
+
+func TestPrivateModeEmptyUpstreamFailsClosedZeroLocalDNS(t *testing.T) {
+	var directHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHits.Add(1)
+		_, _ = io.WriteString(w, "direct-leak")
+	}))
+	t.Cleanup(target.Close)
+	targetAddr := target.Listener.Addr().String()
+
+	for _, envKey := range []string{"ARTEX_PRIVATE_MODE", "ARTEX_TOR_STRICT"} {
+		t.Run(envKey, func(t *testing.T) {
+			t.Setenv("ARTEX_PRIVATE_MODE", "")
+			t.Setenv("ARTEX_TOR_STRICT", "")
+			t.Setenv(envKey, "1")
+
+			lookups := stubLookup(t, func(host string) []netip.Addr {
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}
+			})
+			tr, _, proxyURL := startProxy(t)
+			pu, _ := url.Parse(proxyURL)
+			client := &http.Client{
+				Timeout:   5 * time.Second,
+				Transport: &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true},
+			}
+
+			// 1. Plain HTTP to IP literal must fail closed (502/403), zero direct hits.
+			resp, err := client.Get("http://" + targetAddr + "/leak")
+			if err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					t.Fatal("plain HTTP with empty upstream succeeded in private mode")
+				}
+			}
+			// 2. Domain GET must fail closed with ZERO local DNS lookups.
+			resp2, err := client.Get("http://secret-leak-check.example.invalid/leak")
+			if err == nil {
+				_ = resp2.Body.Close()
+				if resp2.StatusCode == http.StatusOK {
+					t.Fatal("domain GET with empty upstream succeeded in private mode")
+				}
+			}
+			// 3. CONNECT must fail closed with ZERO local DNS lookups.
+			proxyAddr := strings.TrimPrefix(proxyURL, "http://")
+			c, err := net.DialTimeout("tcp", proxyAddr, 3*time.Second)
+			if err != nil {
+				t.Fatalf("dial proxy: %v", err)
+			}
+			_, _ = fmt.Fprintf(c, "CONNECT secret-connect.example.invalid:443 HTTP/1.1\r\nHost: secret-connect.example.invalid:443\r\n\r\n")
+			cresp, err := http.ReadResponse(bufio.NewReader(c), &http.Request{Method: http.MethodConnect})
+			_ = c.Close()
+			if err == nil && cresp.StatusCode == http.StatusOK {
+				t.Fatal("CONNECT with empty upstream succeeded in private mode")
+			}
+			// 4. Direct upstreamProxyForMitm check.
+			if u, err := tr.upstreamProxyForMitm(nil); err == nil || u != nil {
+				t.Fatalf("upstreamProxyForMitm = (%v, %v), want (nil, error)", u, err)
+			}
+			if lookups.Load() != 0 {
+				t.Fatalf("local guardLookup called %d times with empty upstream in %s=1, want 0", lookups.Load(), envKey)
+			}
+		})
+	}
+	if got := directHits.Load(); got != 0 {
+		t.Fatalf("target received %d direct connection(s), want 0", got)
+	}
+}

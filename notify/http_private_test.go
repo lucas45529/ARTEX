@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -80,5 +81,61 @@ func TestPrivateModeAllowsNotifyWhenExplicitlyOptedIn(t *testing.T) {
 	}
 	if got := hits.Load(); got != 2 {
 		t.Fatalf("hits = %d, want 2", got)
+	}
+}
+
+func TestPrivateModeRefusesOutboundEmailFailClosed(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var conns atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			_ = c.Close()
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port := 0
+	for _, ch := range portStr {
+		port = port*10 + int(ch-'0')
+	}
+	cfg := map[string]any{
+		"host": host,
+		"port": port,
+		"from": "artex@example.com",
+		"to":   []string{"ops@example.com"},
+		"tls":  false,
+	}
+	msg := Message{Items: []Item{{FindingID: 1, Name: "SQLi", Severity: "high"}}}
+
+	for _, envKey := range []string{"ARTEX_PRIVATE_MODE", "ARTEX_TOR_STRICT"} {
+		t.Run(envKey, func(t *testing.T) {
+			t.Setenv("ARTEX_PRIVATE_MODE", "")
+			t.Setenv("ARTEX_TOR_STRICT", "")
+			t.Setenv("ARTEX_PRIVATE_ALLOW_NOTIFY", "")
+			t.Setenv(AllowLocalTargetsEnv, "1")
+			t.Setenv(envKey, "1")
+
+			if _, err := (emailChannel{}).Send(context.Background(), cfg, msg); err == nil {
+				t.Fatal("emailChannel.Send must fail closed in private mode")
+			} else if !IsPermanent(err) {
+				t.Errorf("emailChannel.Send refusal should be permanent, got %v", err)
+			}
+			if _, err := emailDial(context.Background(), ln.Addr().String(), host, false); err == nil {
+				t.Fatal("emailDial must fail closed in private mode")
+			}
+			if got := conns.Load(); got != 0 {
+				t.Fatalf("SMTP listener accepted %d connection(s) in %s=1, want 0", got, envKey)
+			}
+		})
 	}
 }

@@ -2629,12 +2629,22 @@ func (g *modelURLGuard) blockDial(_, address string, _ syscall.RawConn) error {
 // resolve strictly to public addresses unless their exact host:port is listed
 // in ARTEX_LLM_PRIVATE_ENDPOINTS. Errors never include resolved IP addresses.
 func (g *modelURLGuard) validateURL(ctx context.Context, rawURL, role string) (*url.URL, error) {
+	return g.validateURLWithOptions(ctx, rawURL, role, false)
+}
+
+func (g *modelURLGuard) validateURLWithOptions(ctx context.Context, rawURL, role string, skipDNS bool) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
+	if role == "proxy" {
+		switch scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, &modelURLRefusalError{msg: fmt.Sprintf("%s URL must use http, https, socks5, or socks5h", role)}
+		}
+	} else if scheme != "http" && scheme != "https" {
 		return nil, &modelURLRefusalError{msg: fmt.Sprintf("%s URL must use http or https", role)}
 	}
 	if u.Opaque != "" {
@@ -2663,6 +2673,9 @@ func (g *modelURLGuard) validateURL(ctx context.Context, rawURL, role string) (*
 	}
 	if !allowPrivate && !(g.s != nil && g.s.allowLoopbackModels) && (normHost == "localhost" || strings.HasSuffix(normHost, ".localhost")) {
 		return nil, &modelURLRefusalError{msg: fmt.Sprintf("%s URL host is not allowed", role)}
+	}
+	if skipDNS {
+		return u, nil
 	}
 	addrs, err := g.s.lookupModelIPs(ctx, normHost)
 	if err != nil || len(addrs) == 0 {
@@ -2826,8 +2839,9 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
+		skipCandidateDNS := proxyURL != nil && (strings.EqualFold(proxyURL.Scheme, "socks5h") || isStrictPrivateEgress())
 		for _, c := range candidates {
-			if _, err := guard.validateURL(r.Context(), c.url, "endpoint"); err != nil {
+			if _, err := guard.validateURLWithOptions(r.Context(), c.url, "endpoint", skipCandidateDNS); err != nil {
 				writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
 				return
 			}
@@ -2877,7 +2891,8 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			if _, err := guard.validateURL(req.Context(), req.URL.String(), "redirect"); err != nil {
+			skipRedirectDNS := proxyURL != nil && (strings.EqualFold(proxyURL.Scheme, "socks5h") || isStrictPrivateEgress())
+			if _, err := guard.validateURLWithOptions(req.Context(), req.URL.String(), "redirect", skipRedirectDNS); err != nil {
 				return err
 			}
 			return nil

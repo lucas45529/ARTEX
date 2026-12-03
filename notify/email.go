@@ -71,6 +71,9 @@ func (emailChannel) Validate(cfg map[string]any) error {
 }
 
 func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (int, error) {
+	if privateModeNotifyBlocked() {
+		return 0, Permanent(errors.New("outbound notifications disabled in private mode (set ARTEX_PRIVATE_ALLOW_NOTIFY=1 to allow)"))
+	}
 	if err := c.Validate(cfg); err != nil {
 		return 0, Permanent(err)
 	}
@@ -166,6 +169,9 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 // can also be used to probe ports. The dial phase is the final enforcement
 // point and also covers DNS rebinding.
 func emailDial(ctx context.Context, addr, host string, implicitTLS bool) (*smtp.Client, error) {
+	if privateModeNotifyBlocked() {
+		return nil, errors.New("outbound notifications disabled in private mode (set ARTEX_PRIVATE_ALLOW_NOTIFY=1 to allow)")
+	}
 	d := &net.Dialer{Timeout: emailDialTimeout, Control: blockInternalDial}
 	var conn net.Conn
 	var err error

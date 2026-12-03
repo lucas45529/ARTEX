@@ -678,6 +678,22 @@ func (s *socks5Server) dialTarget(host string, port int, targetAddr string) (net
 		dialCalled = true
 		dialCtx, dialCancel := context.WithTimeout(stopCtx, s.cfg.DialTimeout)
 		defer dialCancel()
+		if s.t != nil {
+			if u := s.t.upstream.Load(); u != nil {
+				switch u.Scheme {
+				case "socks5", "socks5h":
+					return dialSOCKS5(dialCtx, u, "tcp", targetAddr)
+				default:
+					if strictPrivateEgress() {
+						return nil, fmt.Errorf("traffic/socks5: upstream scheme %q unsupported for raw SOCKS5 in private mode", u.Scheme)
+					}
+				}
+			} else if strictPrivateEgress() {
+				return nil, errors.New("traffic/socks5: upstream proxy required in private mode")
+			}
+		} else if strictPrivateEgress() {
+			return nil, errors.New("traffic/socks5: upstream proxy required in private mode")
+		}
 		return s.cfg.DialContext(dialCtx, "tcp", targetAddr)
 	})
 	if err != nil {

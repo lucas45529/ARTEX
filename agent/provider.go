@@ -17,6 +17,7 @@ import (
 	"io"
 	"iter"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -564,22 +565,49 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
+func isLoopbackDialAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
-		transport.Proxy = nil // empty = direct; no fallback to the HTTP_PROXY/HTTPS_PROXY env vars
+		// Empty = direct (over Mullvad VPN in ARTEX_PRIVATE_MODE=1 without strict Tor);
+		// no fallback to HTTP_PROXY/HTTPS_PROXY env vars. Under ARTEX_TOR_STRICT=1,
+		// non-loopback direct dials fail closed.
+		transport.Proxy = nil
+		if envBool("ARTEX_TOR_STRICT") {
+			baseDial := (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+			if transport.DialContext != nil {
+				baseDial = transport.DialContext
+			}
+			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if envBool("ARTEX_TOR_STRICT") && !isLoopbackDialAddr(addr) {
+					return nil, fmt.Errorf("llm: proxy required in strict Tor mode (refusing direct dial to %s)", addr)
+				}
+				return baseDial(ctx, network, addr)
+			}
+		}
 	} else {
 		proxyURL, err := url.Parse(proxy)
 		if err != nil {
 			return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
 		}
-		switch proxyURL.Scheme {
-		case "http", "https", "socks5":
+		switch strings.ToLower(proxyURL.Scheme) {
+		case "http", "https", "socks5", "socks5h":
 		case "":
-			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
+			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https://, socks5:// or socks5h://)", proxy)
 		default:
-			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
+			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https, socks5 or socks5h)", proxyURL.Scheme)
+		}
+		if proxyURL.Host == "" {
+			return nil, fmt.Errorf("llm: proxy %q missing host", proxy)
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}

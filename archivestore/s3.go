@@ -40,6 +40,24 @@ type Store struct {
 	kmsKeyID       string
 }
 
+func envBool(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on")
+}
+
+func strictPrivateEgress() bool {
+	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
+}
+
+func hasEnvProxy() bool {
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // FromEnv returns nil for the default local backend. A configured but invalid
 // backend is an error, never a silent fallback to the machine's local disk.
 func FromEnv() (*Store, error) {
@@ -72,6 +90,9 @@ func New(c Config) (*Store, error) {
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") ||
 		(u.Scheme != "https" && !(u.Scheme == "http" && loopback)) {
 		return nil, errors.New("archive S3 endpoint must be an HTTPS origin (HTTP allowed only on loopback)")
+	}
+	if strictPrivateEgress() && !loopback && !hasEnvProxy() {
+		return nil, errors.New("archive S3 requires an HTTP(S)/ALL_PROXY or loopback endpoint in private mode")
 	}
 	c.Prefix = strings.Trim(c.Prefix, "/")
 	if c.Prefix == "" {

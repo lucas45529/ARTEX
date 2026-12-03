@@ -407,6 +407,9 @@ func (s *socks5Server) acceptClientUDPSource(from *net.UDPAddr, expectedIP net.I
 }
 
 func (s *socks5Server) resolveAndPaceUDP4(assocCtx context.Context, targetAddr string) (*net.UDPAddr, error) {
+	if strictPrivateEgress() {
+		return nil, errors.New("traffic/socks5-udp: UDP relay disabled in private mode")
+	}
 	// 1. Target gate + fresh DNS resolution (IPv4).
 	resCtx, resCancel := context.WithTimeout(assocCtx, s.cfg.DialTimeout)
 	defer resCancel()

@@ -76,3 +76,26 @@ func TestVersionLess(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateCheckDisabledInPrivateMode(t *testing.T) {
+	for _, envKey := range []string{"ARTEX_PRIVATE_MODE", "ARTEX_TOR_STRICT"} {
+		t.Run(envKey, func(t *testing.T) {
+			t.Setenv("ARTEX_PRIVATE_MODE", "")
+			t.Setenv("ARTEX_TOR_STRICT", "")
+			t.Setenv("ARTEX_UPDATE_CHECK", "1")
+			t.Setenv(envKey, "1")
+
+			if updateCheckEnabled() {
+				t.Fatalf("updateCheckEnabled() = true in %s=1, want false", envKey)
+			}
+			calls := 0
+			u := &updateCheck{enabled: true, fetch: countingFetch("v9.9.9", nil, &calls)}
+			if got := u.newerVersion(context.Background(), time.Now(), "2.2.0"); got != "" || calls != 0 {
+				t.Fatalf("newerVersion in %s=1 = %q (calls=%d), want empty with 0 fetches", envKey, got, calls)
+			}
+			if _, err := fetchLatestRelease(context.Background()); err == nil {
+				t.Fatalf("fetchLatestRelease in %s=1 succeeded, want error", envKey)
+			}
+		})
+	}
+}

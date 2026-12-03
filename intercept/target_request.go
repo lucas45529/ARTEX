@@ -41,6 +41,7 @@ type TargetRequest struct {
 	Reason      string        // no_pin | new_ip | revoked
 	Pin         *db.TargetPin // the active pin an approval would extend (new_ip); nil otherwise
 	ExemptVoid  bool          // a stored exemption names the target and was void for this call
+	NameOnly    bool          // egress goes through an upstream/tool proxy; local DNS was skipped
 	// RedirectFrom is the origin (host:port) of the redirect that leads to the
 	// target; empty when the call names the target itself.
 	RedirectFrom string
@@ -110,9 +111,10 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 		return TargetResult{Code: TargetGateUnavailable, Reason: err.Error()}
 	}
 	// An approval pins the addresses the request displays, so a request without
-	// any is never opened: approving it would pin nothing.
+	// any is never opened: approving it would pin nothing (unless egress is
+	// proxied/name-only and local DNS was intentionally skipped).
 	for _, t := range targets {
-		if len(t.ResolvedIPs) == 0 {
+		if len(t.ResolvedIPs) == 0 && !t.NameOnly {
 			return TargetResult{Code: TargetResolveFailed, Host: t.Host, Port: t.Port,
 				Reason: "no address was resolved for " + targetName(t) + ", and an approval never pins an empty address list"}
 		}
@@ -238,7 +240,7 @@ func (i *Interceptor) openTargetRequest(ctx context.Context, ref db.TargetScopeR
 	i.mu.RUnlock()
 	// Behind the upstream proxy the proxy chooses the address: the approval is
 	// for the name, and the pin created from this row says so.
-	nameOnly := proxied != nil && proxied()
+	nameOnly := (proxied != nil && proxied()) || t.NameOnly
 
 	dec := Decision{Action: "ask"}
 	if ask != nil {
@@ -375,6 +377,16 @@ func targetReason(scope TargetScope, t TargetRequest, ask *Decision, nameOnly bo
 		name += " (port not declared: every port)"
 	}
 	ips := strings.Join(t.ResolvedIPs, ", ")
+	if len(t.ResolvedIPs) == 0 && nameOnly {
+		if t.Pin != nil {
+			fmt.Fprintf(&b, "Target %s is pinned for %s (pin v%d: %s).",
+				name, bound, t.Pin.Version, strings.Join(t.Pin.PinnedIPs, ", "))
+		} else {
+			fmt.Fprintf(&b, "Target %s is not approved for %s.", name, bound)
+		}
+		b.WriteString(" Egress goes through the upstream proxy, which resolves and connects to the host; local DNS was skipped. This approval is name-only. The platform does not bind the connection to resolved addresses.")
+		return b.String()
+	}
 	if t.Pin != nil {
 		fmt.Fprintf(&b, "Target %s is pinned for %s (pin v%d: %s) and now resolves to %s (resolver: %s).",
 			name, bound, t.Pin.Version, strings.Join(t.Pin.PinnedIPs, ", "), ips, t.Resolver)

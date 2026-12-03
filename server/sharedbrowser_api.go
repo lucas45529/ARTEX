@@ -70,6 +70,10 @@ func (s *Server) browserStart(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if proxy == "" && s.m != nil {
+		proxy = proxyWithoutCredentials(s.m.ProxyAddr())
+		caCertPath = s.m.ProxyCACert()
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if err := s.browser.Ensure(ctx, scope, proxy, caCertPath, ""); err != nil {

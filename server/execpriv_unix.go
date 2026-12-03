@@ -1090,6 +1090,17 @@ func runDropShim(args []string) {
 		}
 		target = resolved
 	}
+	if os.Getuid() != uid || os.Getgid() != gid {
+		for _, kv := range strings.Split(os.Getenv(envExecShellEnv), "\n") {
+			name, value, ok := strings.Cut(kv, "=")
+			if !ok || !shellEnvDefaultNames[name] || os.Getenv(name) != "" {
+				continue
+			}
+			if err := os.Setenv(name, value); err != nil {
+				shimFail(err)
+			}
+		}
+	}
 	if err := enterExecutor(uid, gid); err != nil {
 		shimFail(err)
 	}

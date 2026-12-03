@@ -1,0 +1,74 @@
+package agent
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestQuotaAwareHTTPClientProxyAndStrictTor(t *testing.T) {
+	// socks5h:// must be accepted alongside http/https/socks5.
+	c, err := quotaAwareHTTPClient("socks5h://artex:anonym@127.0.0.1:9050", "", "")
+	if err != nil {
+		t.Fatalf("socks5h proxy rejected: %v", err)
+	}
+	qt, ok := c.Transport.(quotaAwareTransport)
+	if !ok {
+		t.Fatalf("unexpected transport type %T", c.Transport)
+	}
+	tr, ok := qt.base.(*http.Transport)
+	if !ok || tr.Proxy == nil {
+		t.Fatalf("expected *http.Transport with Proxy set, got %T", qt.base)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://api.example.com/v1/messages", nil)
+	pu, err := tr.Proxy(req)
+	if err != nil || pu == nil || pu.Scheme != "socks5h" || pu.Host != "127.0.0.1:9050" {
+		t.Fatalf("Proxy(req) = %v, %v; want socks5h://127.0.0.1:9050", pu, err)
+	}
+
+	// ARTEX_PRIVATE_MODE=1 without ARTEX_TOR_STRICT keeps empty proxy allowed (Mullvad VPN path).
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Setenv("ARTEX_PRIVATE_MODE", "1")
+	t.Setenv("ARTEX_TOR_STRICT", "")
+	cPriv, err := quotaAwareHTTPClient("", "", "")
+	if err != nil {
+		t.Fatalf("empty proxy in private mode without tor-strict: %v", err)
+	}
+	resp, err := cPriv.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("empty proxy request in private mode without tor-strict failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1", hits.Load())
+	}
+
+	// ARTEX_TOR_STRICT=1 with empty proxy refuses non-loopback direct dials while allowing loopback.
+	t.Setenv("ARTEX_TOR_STRICT", "1")
+	cTor, err := quotaAwareHTTPClient("", "", "")
+	if err != nil {
+		t.Fatalf("quotaAwareHTTPClient tor strict: %v", err)
+	}
+	resp2, err := cTor.Get(srv.URL) // 127.0.0.1 loopback still allowed
+	if err != nil {
+		t.Fatalf("loopback in tor strict failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+
+	resp3, err := cTor.Get("http://203.0.113.10:443/v1/messages")
+	if err == nil {
+		_ = resp3.Body.Close()
+		t.Fatal("expected non-loopback direct dial to fail closed in ARTEX_TOR_STRICT=1")
+	}
+	if !strings.Contains(err.Error(), "strict Tor mode") {
+		t.Fatalf("unexpected error for non-loopback dial in ARTEX_TOR_STRICT=1: %v", err)
+	}
+}

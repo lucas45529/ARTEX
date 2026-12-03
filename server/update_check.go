@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,12 +17,15 @@ import (
 const updateCheckURL = "https://api.github.com/repos/BaaRai/ARTEX/releases/latest"
 const updateCheckInterval = 24 * time.Hour
 
+func isStrictPrivateEgress() bool {
+	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
+}
+
 func updateCheckEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_UPDATE_CHECK"))) {
-	case "1", "true", "on", "yes":
-		return true
+	if isStrictPrivateEgress() {
+		return false
 	}
-	return false
+	return envBool("ARTEX_UPDATE_CHECK")
 }
 
 // updateCheck caches the last check (time + latest tag) in memory. A failed
@@ -41,7 +43,7 @@ var updates = &updateCheck{enabled: updateCheckEnabled(), fetch: fetchLatestRele
 // newerVersion returns the latest release tag when it is newer than current,
 // fetching it at most once per updateCheckInterval; "" otherwise.
 func (u *updateCheck) newerVersion(ctx context.Context, now time.Time, current string) string {
-	if !u.enabled {
+	if !u.enabled || isStrictPrivateEgress() {
 		return ""
 	}
 	u.mu.Lock()
@@ -62,6 +64,9 @@ func (u *updateCheck) newerVersion(ctx context.Context, now time.Time, current s
 // fetchLatestRelease sends only a generic User-Agent: no cookies, no host or
 // user identifiers.
 func fetchLatestRelease(ctx context.Context) (string, error) {
+	if isStrictPrivateEgress() {
+		return "", errors.New("update check disabled in private mode")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, updateCheckURL, nil)
 	if err != nil {
 		return "", err

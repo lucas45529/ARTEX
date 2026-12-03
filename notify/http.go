@@ -51,7 +51,7 @@ func envBool(key string) bool {
 }
 
 func privateModeNotifyBlocked() bool {
-	return envBool("ARTEX_PRIVATE_MODE") && !envBool("ARTEX_PRIVATE_ALLOW_NOTIFY")
+	return (envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")) && !envBool("ARTEX_PRIVATE_ALLOW_NOTIFY")
 }
 
 // isBlockedDialIP reports whether the target IP belongs to the ranges "not

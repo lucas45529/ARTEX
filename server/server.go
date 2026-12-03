@@ -4451,6 +4451,20 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	if isMaskedSecret(proxy) {
 		proxy = storedProxy
 	}
+	if isStrictPrivateEgress() {
+		if proxy == "" && s.m != nil {
+			proxy = strings.TrimSpace(s.m.GlobalProxy())
+		}
+		if _, err := traffic.ValidateProxyURL(proxy); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "web search requires a valid egress proxy in private mode", "backend": backend})
+			return
+		}
+	} else if proxy != "" {
+		if _, err := traffic.ValidateProxyURL(proxy); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "invalid web search proxy URL", "backend": backend})
+			return
+		}
+	}
 	// API keys are secrets the form omits when already saved, so fall back to stored.
 	braveKey := storedBraveKey
 	if strings.TrimSpace(req.BraveKey) != "" {

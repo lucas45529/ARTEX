@@ -72,9 +72,13 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-func isPrivateMode() bool {
-	v := strings.TrimSpace(os.Getenv("ARTEX_PRIVATE_MODE"))
+func envBool(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
 	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on")
+}
+
+func isPrivateMode() bool {
+	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
 }
 
 func isLoopbackDialAddr(addr string) bool {

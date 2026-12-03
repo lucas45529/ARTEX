@@ -418,3 +418,26 @@ func TestS3MultipartFailureAbortsUpload(t *testing.T) {
 		t.Fatal("source was not retained", err)
 	}
 }
+
+func TestS3PrivateModeFailsClosedWithoutProxy(t *testing.T) {
+	for _, envKey := range []string{"ARTEX_PRIVATE_MODE", "ARTEX_TOR_STRICT"} {
+		t.Run(envKey, func(t *testing.T) {
+			t.Setenv("ARTEX_PRIVATE_MODE", "")
+			t.Setenv("ARTEX_TOR_STRICT", "")
+			t.Setenv(envKey, "1")
+			for _, pk := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+				t.Setenv(pk, "")
+			}
+			_, err := New(Config{
+				Endpoint:  "https://s3.example.invalid",
+				Region:    "us-east-1",
+				Bucket:    "artex-bucket",
+				AccessKey: "ak",
+				SecretKey: "sk",
+			})
+			if err == nil || !strings.Contains(err.Error(), "private mode") {
+				t.Fatalf("New() in %s=1 without proxy = %v, want private mode error", envKey, err)
+			}
+		})
+	}
+}
