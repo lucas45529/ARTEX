@@ -197,6 +197,23 @@ class JudgeTests(unittest.TestCase):
                     run_bench.run_judge(self.args, self.gt, self.findings)
                 self.assertEqual(self.llm.call_count, 3)
 
+    def test_run_judge_specifies_exact_gt_ids_in_user_prompt(self):
+        gt_flag = [{
+            "id": "GT-FLAG",
+            "title": "DBEN-v1-005 LinkPreview",
+            "cwe": "",
+            "classes": ["ssrf"],
+            "components": [],
+            "mechanism_keywords": [],
+            "proof_hint": "LinkPreview SSRF",
+        }]
+        self.llm.return_value = json.dumps([verdict("GT-FLAG")])
+        result = run_bench.run_judge(self.args, gt_flag, [{"id": 1, "name": "SSRF"}])
+        self.assertEqual(result[0]["gt_id"], "GT-FLAG")
+        user_prompt = self.llm.call_args.args[4]
+        self.assertIn('"GT-FLAG"', user_prompt)
+        self.assertIn("without the title", user_prompt)
+
     def test_valid_battery_still_passes(self):
         self.llm.side_effect = [json.dumps([v]) for v in (
             verdict("GT-X"), verdict("GT-Y", False), verdict("GT-Z", False), verdict("GT-U", False),

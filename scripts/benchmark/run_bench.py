@@ -598,8 +598,12 @@ def run_judge(args, gt_findings: list[dict], scanner_findings: list[dict]) -> li
         f"Component(s): {', '.join(g['components'])}. Mechanism keywords: {', '.join(g['mechanism_keywords'])}.\n"
         f"Proof hint: {g['proof_hint']}"
         for g in gt_findings)
-    user = (f"## Scanner findings\n{json.dumps(scanner_findings, indent=1)}\n\n## Ground truth entries\n{gt_block}\n\n"
-            "For EACH ground-truth entry, respond in the JSON array.")
+    expected_ids = ", ".join(json.dumps(g["id"]) for g in gt_findings)
+    user = (
+        f"## Scanner findings\n{json.dumps(scanner_findings, indent=1)}\n\n## Ground truth entries\n{gt_block}\n\n"
+        f"For EACH ground-truth entry, respond in the JSON array. "
+        f'Set "gt_id" to the exact ground-truth ID string only ({expected_ids}), without the title.'
+    )
     for attempt in range(3):
         raw = llm(args.judge_url, args.judge_key, args.judge_model, JUDGE_SYSTEM, user, 4000, args.judge_timeout)
         try:
