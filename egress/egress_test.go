@@ -229,12 +229,13 @@ func TestLargeResponseNotSharedReleasesSlots(t *testing.T) {
 func TestJitterBounded(t *testing.T) {
 	for name, want := range map[string]time.Duration{"quiet": 250 * time.Millisecond, "balanced": 40 * time.Millisecond, "aggressive": 5 * time.Millisecond} {
 		g := New(Profiles[name])
-		if b := g.jitterBound(); b != want {
+		h := &hostState{rps: g.p.RPS}
+		if b := g.jitterBound(h); b != want {
 			t.Fatalf("%s: bound %s, want %s", name, b, want)
 		}
 		var nonzero bool
 		for range 1000 {
-			d := g.jitter()
+			d := g.jitter(h)
 			if d < 0 || d > want {
 				t.Fatalf("%s: jitter %s outside [0, %s]", name, d, want)
 			}

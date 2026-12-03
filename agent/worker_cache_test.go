@@ -462,6 +462,19 @@ func TestWorkerDefaultTmplToolEfficiencyGuidance(t *testing.T) {
 		"ffuf",
 		"knowledge_lookup",
 		"WSTG/CWE",
+		"red_kb_search",
+		"red_kb_read",
+		"red_pipeline",
+		"red_program",
+		"red_authz_diff",
+		"red_browser_discovery",
+		"red_oob",
+		"red_delta_watch",
+		"red_fuzz_seeds",
+		"red_race",
+		"katana",
+		"feroxbuster",
+		"SARIF",
 	} {
 		if !strings.Contains(workerDefaultTmpl, marker) {
 			t.Errorf("workerDefaultTmpl missing tool-efficiency marker %q", marker)

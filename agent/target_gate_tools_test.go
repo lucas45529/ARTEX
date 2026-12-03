@@ -22,6 +22,12 @@ func TestDomainToolsDeclareNoTarget(t *testing.T) {
 		t.Fatal("control: the input names targets, and an unknown tool is scanned")
 	}
 	for _, seed := range seeds {
+		if seed.Key == "red_race" {
+			if targets := intercept.ExtractTargets(seed.Key, input); len(targets) == 0 {
+				t.Errorf("red_race: the gate must read the network target")
+			}
+			continue
+		}
 		if targets := intercept.ExtractTargets(seed.Key, input); len(targets) != 0 {
 			t.Errorf("%s: the gate reads targets %+v from a domain tool", seed.Key, targets)
 		}

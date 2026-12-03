@@ -125,6 +125,16 @@ func TestPlannerDefaultTemplateContracts(t *testing.T) {
 		"never pass intent, goal, or hint IDs",
 		"surface/scope",
 		"knowledge_lookup",
+		"red_kb_search",
+		"red_kb_read",
+		"red_pipeline",
+		"red_program",
+		"red_authz_diff",
+		"red_browser_discovery",
+		"red_oob",
+		"red_delta_watch",
+		"red_fuzz_seeds",
+		"red_race",
 	} {
 		if !strings.Contains(plannerDefaultTmpl, required) {
 			t.Fatalf("plannerDefaultTmpl missing required guidance %q", required)
