@@ -51,11 +51,14 @@ type Server struct {
 	engine *Engine
 	ctx    context.Context
 
-	skillDir    string       // root directory for skill subdirectories
-	jwtKey      []byte       // HS256 signing key loaded from / generated into keyDir/jwt.key (or RAM in private/ephemeral mode)
-	privateMode bool         // ARTEX_PRIVATE_MODE=1: ephemeral RAM JWT key + session_id binding
-	sessionID   string       // ARTEX_SESSION_ID (or random 16-byte hex in private mode)
-	sessionGen  atomic.Int64 // incremented on POST /api/auth/logout to invalidate issued tokens server-side
+	skillDir     string       // root directory for skill subdirectories
+	jwtMu        sync.RWMutex // guards jwtKey and sessionID (especially wipe on private exit)
+	jwtKey       []byte       // HS256 signing key loaded from / generated into keyDir/jwt.key (or RAM in private/ephemeral mode)
+	privateMode  bool         // ARTEX_PRIVATE_MODE=1: ephemeral RAM JWT key + session_id binding
+	privateWiped atomic.Bool  // set on private exit: fail-closed even against concurrent token checks
+	sessionID    string       // ARTEX_SESSION_ID (or random 16-byte hex in private mode)
+	sessionMu    sync.RWMutex // serializes sessionGen increments (logout) vs token issuance/cookie refresh
+	sessionGen   atomic.Int64 // incremented on POST /api/auth/logout to invalidate issued tokens server-side
 
 	scrubSecrets bool // drop ARTEX_PG_DSN and the API keys from the environment once read (binary only)
 
@@ -121,8 +124,12 @@ type Server struct {
 	// immediately, so a page reload / proxy timeout can't abort a live run. This
 	// map serializes turns per task — one main-agent run at a time per task, so
 	// concurrent messages don't corrupt the shared exp<id>-main transcript.
-	chatMu   sync.Mutex
-	chatBusy map[string]bool
+	chatMu       sync.Mutex
+	chatBusy     map[string]bool
+	chatDeleting map[string]bool
+	convInflight map[int64]int
+	convTurnDone map[string]chan struct{}
+	privateConvs map[int64]struct{}
 	// scopeReapKick asks the scope reaper for a sweep (execreap.go).
 	scopeReapKick chan struct{}
 	// chatCancel holds the cancel func for each in-flight conversation run (keyed by
@@ -211,6 +218,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, privateMode: privateMode, sessionID: sessionID, chatBusy: map[string]bool{},
+		chatDeleting: map[string]bool{}, convInflight: map[int64]int{}, convTurnDone: map[string]chan struct{}{}, privateConvs: map[int64]struct{}{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -223,6 +231,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	s.initSetupToken()
 	s.loadPasswordVersion()
+	s.loadSessionGen()
 	s.initSideQuestions()
 	// Circuit-breaker thresholds/cooldowns are hot parameters on the failure path; push the global retry policy to the Registry once at startup,
 	// and again on every policy save (saveLLMRetryPolicy).
@@ -1171,6 +1180,9 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
+	s.jwtMu.RLock()
+	sid := s.sessionID
+	s.jwtMu.RUnlock()
 	out := map[string]any{
 		"ok":           true,
 		"service":      "artex",
@@ -1178,8 +1190,8 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		"build":        currentBuildInfo(BuildVersion, BuildCommit),
 		"private_mode": s.privateMode,
 	}
-	if s.privateMode || s.sessionID != "" {
-		out["session_id"] = s.sessionID
+	if s.privateMode || sid != "" {
+		out["session_id"] = sid
 	}
 	// The web UI shows a banner on every page for a degraded isolation (isolation.go).
 	if s.isolation.Mode != "" {
@@ -1939,7 +1951,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
+	if s.privateMode || isPrivateMode() {
+		log.Printf("[task] created task #%s", t.ID)
+	} else {
+		log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
+	}
 	// Task credentials (#3): rows land after the task row commits; a bad entry
 	// fails the whole request so the UI never shows a half-configured task.
 	if len(req.Credentials) > 0 {
@@ -3510,7 +3526,7 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 // GET /api/logs/history?before=<db_id>&limit=200
 // Returns {items:[LogLine], has_more: bool}.
 func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
-	if s.m.pg == nil {
+	if s.privateMode || isPrivateMode() || s.m == nil || s.m.pg == nil {
 		writeJSON(w, 200, map[string]any{"items": []any{}, "has_more": false})
 		return
 	}
@@ -4185,6 +4201,16 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if s.privateMode || isPrivateMode() {
+		if req.LLMRecord != nil && *req.LLMRecord {
+			writeErr(w, http.StatusForbidden, "llm_record cannot be enabled in private mode")
+			return
+		}
+		if req.NoaCompaction != nil && *req.NoaCompaction {
+			writeErr(w, http.StatusForbidden, "noa_compaction cannot be enabled in private mode")
+			return
+		}
+	}
 	// Validated before any other field is written, so a bad value changes nothing.
 	var noise egress.Profile
 	if req.NoiseProfile != nil {
@@ -4837,9 +4863,15 @@ func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"entries": t.Guard.Audit(), "attributions": t.Guard.Attributions()})
 }
 
-// gc is a no-op stub (GC not yet implemented in the new asset store).
+// gc removes unreferenced/stale staging draft directories and orphaned
+// conversation artifacts whose database rows no longer exist.
 func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"removed": 0})
+	maxAge := staleDraftAge
+	if s.privateMode || isPrivateMode() {
+		maxAge = 0
+	}
+	removed := s.cleanupOrphanDrafts(maxAge) + s.cleanupOrphanConversationArtifacts()
+	writeJSON(w, 200, map[string]any{"removed": removed})
 }
 
 // --- utils ---

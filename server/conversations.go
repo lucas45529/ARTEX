@@ -127,6 +127,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.trackPrivateConversation(c.ID)
 	writeJSON(w, 200, c)
 }
 
@@ -218,17 +219,138 @@ func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, updated)
 }
 
+func (s *Server) trackPrivateConversation(id int64) {
+	if s == nil || (!s.privateMode && !isPrivateMode()) || id <= 0 {
+		return
+	}
+	s.chatMu.Lock()
+	if s.privateConvs == nil {
+		s.privateConvs = map[int64]struct{}{}
+	}
+	s.privateConvs[id] = struct{}{}
+	s.chatMu.Unlock()
+}
+
+func (s *Server) untrackPrivateConversation(id int64) {
+	if s == nil || id <= 0 {
+		return
+	}
+	s.chatMu.Lock()
+	delete(s.privateConvs, id)
+	s.chatMu.Unlock()
+}
+
+func (s *Server) beginConversationDelete(ids ...int64) bool {
+	s.chatMu.Lock()
+	defer s.chatMu.Unlock()
+	if s.chatDeleting == nil {
+		s.chatDeleting = map[string]bool{}
+	}
+	for _, id := range ids {
+		if s.chatDeleting[s.convBusyKey(id)] {
+			return false
+		}
+	}
+	for _, id := range ids {
+		s.chatDeleting[s.convBusyKey(id)] = true
+	}
+	return true
+}
+
+func (s *Server) endConversationDelete(ids ...int64) {
+	s.chatMu.Lock()
+	for _, id := range ids {
+		delete(s.chatDeleting, s.convBusyKey(id))
+	}
+	s.chatMu.Unlock()
+}
+
+func (s *Server) beginConversationOperation(id int64) bool {
+	busyKey := s.convBusyKey(id)
+	s.chatMu.Lock()
+	defer s.chatMu.Unlock()
+	if s.chatDeleting[busyKey] {
+		return false
+	}
+	if s.convInflight == nil {
+		s.convInflight = map[int64]int{}
+	}
+	s.convInflight[id]++
+	return true
+}
+
+func (s *Server) endConversationOperation(id int64) {
+	s.chatMu.Lock()
+	if s.convInflight != nil {
+		if n := s.convInflight[id] - 1; n <= 0 {
+			delete(s.convInflight, id)
+		} else {
+			s.convInflight[id] = n
+		}
+	}
+	s.chatMu.Unlock()
+}
+
+func (s *Server) waitConversationQuiescent(ctx context.Context, id int64, sideDone []<-chan struct{}) error {
+	for _, ch := range sideDone {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	busyKey := s.convBusyKey(id)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		s.chatMu.Lock()
+		turnBusy := s.chatBusy[busyKey]
+		doneCh := s.convTurnDone[busyKey]
+		inflight := s.convInflight[id]
+		s.chatMu.Unlock()
+		if !turnBusy && inflight == 0 {
+			return nil
+		}
+		if turnBusy && doneCh != nil {
+			select {
+			case <-doneCh:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func (s *Server) pgDeleteConversation(w http.ResponseWriter, r *http.Request) {
 	pg, c, ok := s.convByID(w, r)
 	if !ok {
 		return
 	}
+	if !s.beginConversationDelete(c.ID) {
+		writeErr(w, http.StatusConflict, "conversation is being deleted")
+		return
+	}
+	defer s.endConversationDelete(c.ID)
+
 	s.cancelConversation(c.ID)
-	s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.ConversationID == c.ID })
+	sideDone := s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.ConversationID == c.ID })
+	drainCtx, cancelDrain := context.WithTimeout(r.Context(), taskDeleteDrainTimeout)
+	defer cancelDrain()
+	if err := s.waitConversationQuiescent(drainCtx, c.ID, sideDone); err != nil {
+		writeErr(w, http.StatusConflict, "conversation still has running agents; deletion cancelled")
+		return
+	}
 	if err := pg.DeleteConversation(c.ID); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.untrackPrivateConversation(c.ID)
 	s.removeConversationFiles(c.ID)
 	s.kickScopeReaper() // a deleted chat keeps no process running
 	writeJSON(w, 200, map[string]any{"deleted": c.ID})
@@ -245,7 +367,7 @@ func (s *Server) removeConversationSpill(id int64) {
 
 // removeConversationFiles removes all on-disk files owned by a deleted
 // conversation: its spill directory, session working directory (including
-// uploads), transcripts, and noa compression archives.
+// uploads), transcripts, noa compression archives, and shared browser profile.
 func (s *Server) removeConversationFiles(id int64) {
 	if s.m == nil || s.m.dir == "" {
 		return
@@ -257,6 +379,7 @@ func (s *Server) removeConversationFiles(id int64) {
 		filepath.Join(s.m.dir, "transcripts", key+".jsonl"),
 		filepath.Join(s.m.dir, "transcripts", key),
 		filepath.Join(s.m.dir, "noa", "chat-"+key),
+		filepath.Join(s.m.dir, sharedBrowserProfileDir, "session-"+key),
 	} {
 		if err := os.RemoveAll(target); err != nil {
 			log.Printf("[conv %d] remove %s: %v", id, target, err)
@@ -313,9 +436,24 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("ids must contain 1-%d entries", maxConversationDeleteBatch))
 		return
 	}
+	if !s.beginConversationDelete(ids...) {
+		writeErr(w, http.StatusConflict, "one or more conversations are being deleted")
+		return
+	}
+	defer s.endConversationDelete(ids...)
+
+	sideDoneByID := make(map[int64][]<-chan struct{}, len(ids))
 	for _, id := range ids {
 		s.cancelConversation(id)
-		s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.ConversationID == id })
+		sideDoneByID[id] = s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.ConversationID == id })
+	}
+	drainCtx, cancelDrain := context.WithTimeout(r.Context(), taskDeleteDrainTimeout)
+	defer cancelDrain()
+	for _, id := range ids {
+		if err := s.waitConversationQuiescent(drainCtx, id, sideDoneByID[id]); err != nil {
+			writeErr(w, http.StatusConflict, "conversation still has running agents; deletion cancelled")
+			return
+		}
 	}
 	deleted, err := pg.DeleteConversations(ids)
 	if err != nil {
@@ -325,6 +463,7 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 	deletedSet := make(map[int64]struct{}, len(deleted))
 	for _, id := range deleted {
 		deletedSet[id] = struct{}{}
+		s.untrackPrivateConversation(id)
 		s.removeConversationFiles(id)
 	}
 	s.kickScopeReaper()
@@ -490,13 +629,39 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 
 	busyKey := s.convBusyKey(c.ID)
 	s.chatMu.Lock()
+	if s.chatDeleting[busyKey] {
+		s.chatMu.Unlock()
+		writeErr(w, http.StatusConflict, "Conversation is being deleted")
+		return
+	}
 	if s.chatBusy[busyKey] {
 		s.chatMu.Unlock()
 		writeErr(w, 409, "This conversation is still processing the previous message; please wait")
 		return
 	}
+	if s.chatBusy == nil {
+		s.chatBusy = map[string]bool{}
+	}
+	if s.convInflight == nil {
+		s.convInflight = map[int64]int{}
+	}
+	runCtx, cancel := s.conversationRunContextLocked(c.ID, busyKey)
 	s.chatBusy[busyKey] = true
+	s.convInflight[c.ID]++
 	s.chatMu.Unlock()
+	defer s.endConversationOperation(c.ID)
+
+	// Re-check conversation existence inside the delete barrier: if a delete
+	// committed just before we took the barrier, abort cleanly before writing.
+	if latest, getErr := pg.GetConversation(c.ID); getErr != nil || latest == nil {
+		s.abortUnstartedConversationTurn(cancel, busyKey)
+		if getErr != nil {
+			writeErr(w, 500, getErr.Error())
+		} else {
+			writeErr(w, 404, "conversation not found")
+		}
+		return
+	}
 
 	// persist + float the human turn; auto-title the thread from the first message.
 	// Worker is the agent key (not "user") so the transcript stays a single lane
@@ -528,7 +693,7 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	baseDir := filepath.Join(s.m.dir, "sessions", busyKey)
 	// Work of a task started from this conversation may be waiting for the
 	// operator: put the open questions in front of the agent with this message.
-	s.runConversation(c, composeAgentMessage(agentMessage, req.Attachments, baseDir)+s.pendingOperatorNote(c.ID), busyKey, msg)
+	s.runConversationWithContext(runCtx, cancel, c, composeAgentMessage(agentMessage, req.Attachments, baseDir)+s.pendingOperatorNote(c.ID), busyKey, msg)
 	writeJSON(w, 202, map[string]any{"status": "accepted"})
 }
 
@@ -538,6 +703,10 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 // busyKey clears when the run ends (best-effort in-flight marker).
 func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMessage ...string) {
 	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
+	s.runConversationWithContext(ctx, cancel, c, msg, busyKey, userMessage...)
+}
+
+func (s *Server) runConversationWithContext(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string, userMessage ...string) {
 	// Only the human-message handler supplies this field, before adding the
 	// attachment manifest. Scheduler/retest prompts must not be labelled as users.
 	if len(userMessage) == 1 {
@@ -562,13 +731,42 @@ func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) {
 // Register cancellation before returning 202, so an immediate stop/delete cannot
 // miss a background goroutine which has not started yet.
 func (s *Server) conversationRunContext(id int64, busyKey string) (context.Context, context.CancelCauseFunc) {
+	s.chatMu.Lock()
+	defer s.chatMu.Unlock()
+	return s.conversationRunContextLocked(id, busyKey)
+}
+
+func (s *Server) conversationRunContextLocked(id int64, busyKey string) (context.Context, context.CancelCauseFunc) {
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	// Per-run cancellable context so a manual stop (pgStopConversation) can abort
 	// just this session. Registered under chatMu so the stop handler can find it.
-	ctx, cancel := context.WithCancelCause(intercept.WithConvID(s.ctx, id))
-	s.chatMu.Lock()
+	ctx, cancel := context.WithCancelCause(intercept.WithConvID(baseCtx, id))
+	if s.chatCancel == nil {
+		s.chatCancel = map[string]context.CancelCauseFunc{}
+	}
+	if s.convTurnDone == nil {
+		s.convTurnDone = map[string]chan struct{}{}
+	}
 	s.chatCancel[busyKey] = cancel
-	s.chatMu.Unlock()
+	if s.convTurnDone[busyKey] == nil {
+		s.convTurnDone[busyKey] = make(chan struct{})
+	}
 	return ctx, cancel
+}
+
+func (s *Server) abortUnstartedConversationTurn(cancel context.CancelCauseFunc, busyKey string) {
+	cancel(agent.AbortChatStoppedByUser)
+	s.chatMu.Lock()
+	delete(s.chatBusy, busyKey)
+	delete(s.chatCancel, busyKey)
+	if ch := s.convTurnDone[busyKey]; ch != nil {
+		close(ch)
+		delete(s.convTurnDone, busyKey)
+	}
+	s.chatMu.Unlock()
 }
 
 func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) {
@@ -577,6 +775,10 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		s.chatMu.Lock()
 		delete(s.chatBusy, busyKey)
 		delete(s.chatCancel, busyKey)
+		if ch := s.convTurnDone[busyKey]; ch != nil {
+			close(ch)
+			delete(s.convTurnDone, busyKey)
+		}
 		s.chatMu.Unlock()
 	}()
 	// Only the first turn executes a historical retest. Follow-up conversation
@@ -917,12 +1119,16 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
 		return
 	}
+	s.trackPrivateConversation(c.ID)
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
 	if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
 		log.Printf("[trigger] append msg failed: %v", err)
 	}
 	busyKey := s.convBusyKey(c.ID)
 	s.chatMu.Lock()
+	if s.chatBusy == nil {
+		s.chatBusy = map[string]bool{}
+	}
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
 	s.runConversationSync(c, msg, busyKey)

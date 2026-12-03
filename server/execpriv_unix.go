@@ -431,7 +431,7 @@ func defaultKeyFileOps() keyFileOps {
 // root. Private/ephemeral-JWT modes do not persist jwt.key, so only secret.key is
 // checked there.
 func execPrivilegeKeyNames() []string {
-	if os.Getenv("ARTEX_EPHEMERAL_JWT") == "1" || os.Getenv("ARTEX_PRIVATE_MODE") == "1" {
+	if isEphemeralJWT() {
 		return []string{"secret.key"}
 	}
 	return []string{"jwt.key", "secret.key"}

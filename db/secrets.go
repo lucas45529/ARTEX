@@ -127,6 +127,27 @@ func secretSetting(key string) (secretColumn, bool) {
 type secretBox struct{ aead cipher.AEAD }
 
 var activeSecretBox atomic.Pointer[secretBox]
+var ephemeralSecret atomic.Bool
+
+func privateModeEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_PRIVATE_MODE"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
+// WipeEphemeralSecret drops the in-memory secret box and traffic trace sub-key
+// when running with an ephemeral RAM secret key in private mode.
+func WipeEphemeralSecret() {
+	if !ephemeralSecret.Load() && !privateModeEnabled() {
+		return
+	}
+	activeSecretBox.Store(nil)
+	if old := trafficTraceKey.Swap(nil); old != nil {
+		clear(*old)
+	}
+}
 
 // trafficTraceDomain separates the rewrite-trace fingerprint key from the
 // secret key it is derived from.
@@ -348,6 +369,11 @@ func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, 
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
+	}
+	if privateModeEnabled() {
+		ephemeralSecret.Store(true)
+		slog.Info("[secrets] ephemeral private-mode secret key initialized in RAM")
+		return key, nil
 	}
 	if err := os.MkdirAll(keyDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create secret key dir: %w", err)

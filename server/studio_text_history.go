@@ -36,6 +36,11 @@ func (s *Server) pgStudioTextHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
+		if !s.beginConversationOperation(id) {
+			writeErr(w, http.StatusConflict, "Conversation is being deleted")
+			return
+		}
+		defer s.endConversationOperation(id)
 		var in studioHistoryInput
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, studioHistoryBodyLimit))
 		dec.DisallowUnknownFields()

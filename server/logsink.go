@@ -55,7 +55,7 @@ func StartLogCapture() { log.SetOutput(logSink) }
 //     shows history immediately after restart.
 //  2. Starts an async goroutine that persists every subsequent log line to DB.
 func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
-	if pg == nil {
+	if pg == nil || isPrivateMode() {
 		return
 	}
 	s.dbOnce.Do(func() {
@@ -190,6 +190,14 @@ func (s *logSinkT) recent(since int64, limit int) (lines []LogLine, cursor int64
 		lines = lines[len(lines)-limit:]
 	}
 	return lines, cursor
+}
+
+// Clear removes all buffered log entries from the in-memory ring.
+func (s *logSinkT) Clear() {
+	s.mu.Lock()
+	clear(s.ring)
+	s.ring = nil
+	s.mu.Unlock()
 }
 
 func (s *logSinkT) subscribe() (<-chan LogLine, func()) {

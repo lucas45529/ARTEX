@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -22,12 +23,14 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/db"
 )
 
 const (
 	jwtKeyFilename    = "jwt.key"
 	authPassKey       = "auth.password_hash"
 	authPwdVersionKey = "auth.password_version"
+	authSessionGenKey = "auth.session_gen"
 	jwtTTL            = 7 * 24 * time.Hour
 	keyChars          = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
@@ -263,7 +266,17 @@ func signJWTSession(key []byte, version int64, sid string, gen int64) (string, e
 }
 
 func (s *Server) signSessionToken(version int64) (string, error) {
-	return signJWTSession(s.jwtKey, version, s.sessionID, s.sessionGen.Load())
+	if s.privateWiped.Load() {
+		return "", fmt.Errorf("private session wiped")
+	}
+	s.jwtMu.RLock()
+	key := bytes.Clone(s.jwtKey)
+	sid := s.sessionID
+	s.jwtMu.RUnlock()
+	if s.privateWiped.Load() || len(key) == 0 || (s.privateMode && sid == "") {
+		return "", fmt.Errorf("signing key unavailable")
+	}
+	return signJWTSession(key, version, sid, s.sessionGen.Load())
 }
 
 // verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
@@ -273,20 +286,32 @@ func verifyJWT(tokenStr string, key []byte, version int64) bool {
 	return verifyJWTSession(tokenStr, key, version, "", 0)
 }
 
-// verifyJWTSession validates signature, expiry, password version, optional
-// session ID binding, and server-side session generation.
+// verifyJWTSession validates HS256 signature, expiry, subject, issued-at, password
+// version, optional session ID binding, and server-side session generation.
 func verifyJWTSession(tokenStr string, key []byte, version int64, expectedSID string, expectedGen int64) bool {
+	if len(key) == 0 {
+		return false
+	}
 	claims := &sessionClaims{}
-	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
-		}
-		return key, nil
-	})
+	t, err := jwt.ParseWithClaims(
+		tokenStr,
+		claims,
+		func(t *jwt.Token) (any, error) {
+			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok || t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
+				return nil, fmt.Errorf("unexpected signing method")
+			}
+			return key, nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
+	)
 	if err != nil || !t.Valid {
 		return false
 	}
-	if version > 0 && claims.Pwd != version {
+	if claims.Subject != "ARTEX" || claims.IssuedAt == nil || claims.IssuedAt.Time.IsZero() {
+		return false
+	}
+	if claims.Pwd != version {
 		return false
 	}
 	if expectedSID != "" && subtle.ConstantTimeCompare([]byte(claims.SID), []byte(expectedSID)) != 1 {
@@ -300,12 +325,22 @@ func verifyJWTSession(tokenStr string, key []byte, version int64, expectedSID st
 
 // sessionOK reports whether token is still a session for the password version,
 // session ID, and logout generation this process currently holds. A failed version
-// read rejects every token until login reads the counter again.
+// read or wiped private state rejects every token.
 func (s *Server) sessionOK(token string) bool {
-	if s.pwdState.Load() == pwdUnreadable {
+	if s == nil || s.privateWiped.Load() || s.pwdState.Load() == pwdUnreadable {
 		return false
 	}
-	return verifyJWTSession(token, s.jwtKey, s.pwdVersion.Load(), s.sessionID, s.sessionGen.Load())
+	s.jwtMu.RLock()
+	key := bytes.Clone(s.jwtKey)
+	sid := s.sessionID
+	s.jwtMu.RUnlock()
+	if s.privateWiped.Load() || len(key) == 0 {
+		return false
+	}
+	if s.privateMode && sid == "" {
+		return false
+	}
+	return verifyJWTSession(token, key, s.pwdVersion.Load(), sid, s.sessionGen.Load())
 }
 
 func (s *Server) passwordHashKey() string {
@@ -331,13 +366,22 @@ func (s *Server) applyPasswordVersion(n int64) {
 // jwtSubject returns the subject of tokenStr when it is a valid, non-expired
 // HS256 token, and "" otherwise.
 func jwtSubject(tokenStr string, key []byte) string {
+	if len(key) == 0 {
+		return ""
+	}
 	var claims jwt.RegisteredClaims
-	t, err := jwt.ParseWithClaims(tokenStr, &claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
-		}
-		return key, nil
-	})
+	t, err := jwt.ParseWithClaims(
+		tokenStr,
+		&claims,
+		func(t *jwt.Token) (any, error) {
+			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok || t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
+				return nil, fmt.Errorf("unexpected signing method")
+			}
+			return key, nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
+	)
 	if err != nil || !t.Valid {
 		return ""
 	}
@@ -351,7 +395,10 @@ func (s *Server) approver(r *http.Request) string {
 	if !s.sessionOK(tok) {
 		return ""
 	}
-	return jwtSubject(tok, s.jwtKey)
+	s.jwtMu.RLock()
+	key := bytes.Clone(s.jwtKey)
+	s.jwtMu.RUnlock()
+	return jwtSubject(tok, key)
 }
 
 // sessionCookieName is the cookie that carries the session token next to the
@@ -377,11 +424,16 @@ func extractToken(r *http.Request) string {
 // port. SameSite=Strict keeps it off requests that start on another site; the
 // lifetime is the token's; Secure follows the request's transport (see isHTTPS).
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	maxAge := int(jwtTTL / time.Second)
+	if s.privateMode {
+		// Browser-session cookie in private mode: never persisted across restarts.
+		maxAge = 0
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    token,
 		Path:     "/",
-		MaxAge:   int(jwtTTL / time.Second),
+		MaxAge:   maxAge,
 		HttpOnly: true,
 		Secure:   s.isHTTPS(r),
 		SameSite: http.SameSiteStrictMode,
@@ -422,8 +474,13 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	if s.refuseCrossSite(w, r) {
 		return
 	}
-	s.sessionGen.Add(1)
+	s.sessionMu.Lock()
+	gen := s.sessionGen.Add(1)
 	s.clearSessionCookie(w, r)
+	if !s.privateMode && s.m != nil && s.m.pg != nil {
+		_ = s.m.pg.SetSetting(authSessionGenKey, strconv.FormatInt(gen, 10))
+	}
+	s.sessionMu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -439,6 +496,8 @@ func (s *Server) authSession(w http.ResponseWriter, r *http.Request) {
 	}
 	h := r.Header.Get("Authorization")
 	tok := strings.TrimPrefix(h, "Bearer ")
+	s.sessionMu.RLock()
+	defer s.sessionMu.RUnlock()
 	if !strings.HasPrefix(h, "Bearer ") || !s.sessionOK(tok) {
 		writeErr(w, 401, "token is invalid or expired")
 		return
@@ -610,12 +669,15 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
+	s.jwtMu.RLock()
+	sid := s.sessionID
+	s.jwtMu.RUnlock()
 	out := map[string]any{
 		"initialized":  hash != "",
 		"private_mode": s.privateMode,
 	}
-	if s.privateMode || s.sessionID != "" {
-		out["session_id"] = s.sessionID
+	if s.privateMode || sid != "" {
+		out["session_id"] = sid
 	}
 	writeJSON(w, 200, out)
 }
@@ -767,12 +829,15 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	s.setupToken = ""
 	s.setupMu.Unlock()
 	s.applyPasswordVersion(version)
+	s.sessionMu.RLock()
 	tok, err := s.signSessionToken(version)
 	if err != nil {
+		s.sessionMu.RUnlock()
 		writeErr(w, 500, "token generation failed")
 		return
 	}
 	s.setSessionCookie(w, r, tok)
+	s.sessionMu.RUnlock()
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
@@ -922,11 +987,84 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
+	s.sessionMu.RLock()
 	tok, err := s.signSessionToken(s.pwdVersion.Load())
 	if err != nil {
+		s.sessionMu.RUnlock()
 		writeErr(w, 500, "token generation failed")
 		return
 	}
 	s.setSessionCookie(w, r, tok)
+	s.sessionMu.RUnlock()
 	writeJSON(w, 200, map[string]any{"token": tok})
+}
+
+func (s *Server) loadSessionGen() {
+	if s.privateMode || s.m == nil || s.m.pg == nil {
+		return
+	}
+	raw, ok, err := s.m.pg.GetSetting(authSessionGenKey)
+	if err != nil || !ok || raw == "" {
+		return
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || n <= 0 {
+		return
+	}
+	for {
+		cur := s.sessionGen.Load()
+		if n <= cur || s.sessionGen.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+
+// WipePrivateSession scrubs ephemeral signing material, invalidates active
+// sessions, clears the in-memory log ring, and removes private session data/files
+// on exit.
+func (s *Server) WipePrivateSession() {
+	if s == nil {
+		return
+	}
+	priv := s.privateMode || isPrivateMode()
+	ephem := priv || isEphemeralJWT()
+	if !ephem {
+		return
+	}
+	s.privateWiped.Store(true)
+	s.sessionMu.Lock()
+	s.sessionGen.Add(1)
+	s.sessionMu.Unlock()
+
+	s.jwtMu.Lock()
+	clear(s.jwtKey)
+	s.jwtKey = nil
+	s.sessionID = ""
+	s.jwtMu.Unlock()
+
+	db.WipeEphemeralSecret()
+	if !priv {
+		return
+	}
+	logSink.Clear()
+
+	s.chatMu.Lock()
+	convIDs := make([]int64, 0, len(s.privateConvs))
+	for id := range s.privateConvs {
+		convIDs = append(convIDs, id)
+	}
+	clear(s.privateConvs)
+	s.chatMu.Unlock()
+
+	for _, id := range convIDs {
+		if s.m != nil && s.m.pg != nil {
+			_ = s.m.pg.DeleteConversation(id)
+		}
+		s.removeConversationFiles(id)
+	}
+	if s.m != nil && s.m.dir != "" {
+		for _, sub := range []string{"drafts", "sessions", "transcripts", "noa", sharedBrowserProfileDir, filepath.Join("spill", "sessions")} {
+			_ = os.RemoveAll(filepath.Join(s.m.dir, sub))
+		}
+	}
 }
