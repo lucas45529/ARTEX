@@ -11,7 +11,7 @@ so the first experiment cannot quietly become an unguarded rewrite loop.
 | loop | object | state |
 |---|---|---|
 | A. within a task | planner, worker, retester, adversarial gate | exists |
-| B. across tasks | evidence-gated lessons from closed tasks | shadow mode, PR #104 |
+| B. across tasks | evidence-gated lessons from closed tasks | shadow/inject modes (PR #104) + owner-only adoption API |
 | C. on the harness | prompts, skills, tool guidance | **not built**; this is its contract |
 
 Loop A produces task gain. Loop B is meant to produce retained gain: a lesson
@@ -76,9 +76,13 @@ A future Loop C PR is acceptable only with:
   Status stays `candidate`.
 - `GET /api/skill-gaps` (PR #106) turns the existing miss ledger into a
   capability backlog.
+- Loop B lesson adoption is gated behind an **owner-only** adoption API:
+  candidates require explicit owner approval to change status, preserving
+  the no-automatic-adoption and no-self-approval invariants.
 
-None of these changes an agent's instructions on its own. Shadow mode exists to
-measure whether retrieval helps before any harness edit is attempted.
+None of these changes an agent's instructions autonomously. Shadow mode exists
+to measure whether retrieval helps, and the Loop C contract above remains
+intact and unbuilt.
 
 ## Credits
 
