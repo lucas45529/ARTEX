@@ -864,7 +864,7 @@ func (m *Manager) syncBrowserMCPProxy() {
 				cfgDir = filepath.Dir(cert)
 			}
 			if cfgDir != "" {
-				if path, err := writeBrowserCapturePinConfig(cfgDir, proxy, spki, proxy != "" || strict); err == nil {
+				if path, err := writeBrowserCapturePinConfig(cfgDir, proxy, spki, proxy != "" || isTorStrict()); err == nil {
 					env[browserMCPConfigEnv] = path
 				}
 			}

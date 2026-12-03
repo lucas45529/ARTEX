@@ -399,7 +399,7 @@ func validateSharedBrowserArgs(args []string, requireProxy bool) error {
 			}
 		}
 		if !hasProxy {
-			return errors.New("shared browser requires --proxy-server in private mode")
+			return errors.New("shared browser requires --proxy-server in strict Tor mode")
 		}
 	}
 	return nil
@@ -500,7 +500,7 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	}
 
 	args := sharedBrowserArgs(profileDir, proxy, caSPKI, runtime.GOOS)
-	if err := validateSharedBrowserArgs(args, isStrictPrivateEgress()); err != nil {
+	if err := validateSharedBrowserArgs(args, isTorStrict()); err != nil {
 		return err
 	}
 	cmd, err := sharedBrowserCommand(exe, args, b.cfg.Priv)

@@ -199,7 +199,7 @@ func pinCaptureCAWithDir(m *db.MCPServer, dataDir string) (*db.MCPServer, error)
 	default:
 		dir = os.TempDir()
 	}
-	path, err := writeBrowserCapturePinConfig(dir, proxy, spki, proxy != "" || strict)
+	path, err := writeBrowserCapturePinConfig(dir, proxy, spki, proxy != "" || isTorStrict())
 	if err != nil {
 		logExecOnce("[browser] capture CA pin config not written (%v): the private browser refuses the capture proxy's certificates", err)
 		return m, err

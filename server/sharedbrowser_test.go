@@ -290,6 +290,21 @@ func TestSharedBrowserStrictTorFailsClosedAndScrubsEnv(t *testing.T) {
 	if err := b.Ensure(context.Background(), "task-1", "http://127.0.0.1:8788", "/nonexistent/ca.pem", "t1/a"); err == nil {
 		t.Fatal("Ensure with unreadable CA in non-Tor private mode succeeded")
 	}
+	noProxyArgs := sharedBrowserArgs("/tmp/p", "", "", "linux")
+	if err := validateSharedBrowserArgs(noProxyArgs, true); err == nil || !strings.Contains(err.Error(), "strict Tor mode") {
+		t.Fatalf("validateSharedBrowserArgs(noProxyArgs, true) = %v, want strict Tor mode error", err)
+	}
+	if err := validateSharedBrowserArgs(noProxyArgs, false); err != nil {
+		t.Fatalf("validateSharedBrowserArgs(noProxyArgs, false) = %v, want nil", err)
+	}
+	b2 := newSharedBrowser(context.Background(), sharedBrowserConfig{
+		ProfileDir: t.TempDir(),
+		Executable: filepath.Join(t.TempDir(), "missing-chromium"),
+	})
+	if err := b2.Ensure(context.Background(), "task-1", "", "", "t1/a"); err == nil ||
+		strings.Contains(err.Error(), "--proxy-server") || strings.Contains(err.Error(), "strict Tor mode") {
+		t.Fatalf("Ensure without proxy in non-Tor private mode = %v, expected launch past validateSharedBrowserArgs", err)
+	}
 
 	scrubbed := scrubBrowserEnv([]string{
 		"PATH=/usr/bin",

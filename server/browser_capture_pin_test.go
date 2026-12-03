@@ -114,8 +114,14 @@ func assertHardenedLaunchArgs(t *testing.T, args []string, wantSPKI, wantProxyHo
 		"--disable-default-apps",
 		"--disable-features=" + browserDisabledFeatures,
 	}
-	if wantProxyHost != "" || isStrictPrivateEgress() {
+	if wantProxyHost != "" || isTorStrict() {
 		required = append(required, "--host-resolver-rules="+browserHostResolverRules(wantProxyHost))
+	} else {
+		for _, a := range args {
+			if strings.HasPrefix(a, "--host-resolver-rules=") {
+				t.Fatalf("unexpected %q without proxy outside strict Tor mode in %v", a, args)
+			}
+		}
 	}
 	if wantSPKI != "" {
 		required = append(required, "--ignore-certificate-errors-spki-list="+wantSPKI)
@@ -349,6 +355,40 @@ func TestBrowserMCPForRunPinsThePrivateBrowser(t *testing.T) {
 			t.Fatalf("args = %q, want %q", gotArgs, wantArgs)
 		}
 		assertHardenedLaunchArgs(t, pinnedArgsOf(t, path), "", "tor")
+	})
+
+	t.Run("non-Tor private mode without proxy emits hardened config without resolver sink", func(t *testing.T) {
+		t.Setenv("ARTEX_PRIVATE_MODE", "1")
+		t.Setenv("ARTEX_TOR_STRICT", "")
+		cfgDir := t.TempDir()
+		row := browserRow([]string{"--headless", "--browser", "chromium"}, map[string]string{})
+		got, err := pinCaptureCAWithDir(row, cfgDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(cfgDir, browserCapturePinFile)
+		wantArgs := []string{"--headless", "--browser", "chromium", "--config", path}
+		if gotArgs := jsonStrSlice(got.Args); !reflect.DeepEqual(gotArgs, wantArgs) {
+			t.Fatalf("args = %q, want %q", gotArgs, wantArgs)
+		}
+		assertHardenedLaunchArgs(t, pinnedArgsOf(t, path), "", "")
+	})
+
+	t.Run("strict Tor private mode without proxy emits resolver sink", func(t *testing.T) {
+		t.Setenv("ARTEX_PRIVATE_MODE", "1")
+		t.Setenv("ARTEX_TOR_STRICT", "1")
+		cfgDir := t.TempDir()
+		row := browserRow([]string{"--headless", "--browser", "chromium"}, map[string]string{})
+		got, err := pinCaptureCAWithDir(row, cfgDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(cfgDir, browserCapturePinFile)
+		wantArgs := []string{"--headless", "--browser", "chromium", "--config", path}
+		if gotArgs := jsonStrSlice(got.Args); !reflect.DeepEqual(gotArgs, wantArgs) {
+			t.Fatalf("args = %q, want %q", gotArgs, wantArgs)
+		}
+		assertHardenedLaunchArgs(t, pinnedArgsOf(t, path), "", "")
 	})
 
 	dial, shared, revoke, err := browserMCPForRun(context.Background(), nil, row, agent.RunInfo{TaskID: 7}, "t7/auto")
