@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/Autumn-27/artex/agent"
@@ -521,13 +522,41 @@ func makeSpillDir(base, dir string, gid int) error {
 	return makeLeafDir(base, dir, gid, spillDirMode)
 }
 
+type spillDirCache struct {
+	mu     sync.Mutex
+	gid    int
+	shared map[string]struct{}
+}
+
+// sharedSpillCache tracks filenames already shared per spill directory so repeated
+// PostToolUse spills only OpenFile+Chown+Chmod newly written files (O(1) per spill)
+// instead of re-chowning every existing file on every spill (O(N^2)).
+var sharedSpillCache sync.Map // clean dir path -> *spillDirCache
+
 // shareSpillFiles lets the group gid, the group of the scope the spill directory dir
 // belongs to, read the spill files in it. Norma writes them 0600 and the agent reads
-// them back with Bash, which runs as the executor: each becomes root:gid 0640. The
+// them back with Read/Bash, which run as the executor: each becomes root:gid 0640. The
 // executor cannot write in dir, so every entry is a file the server wrote; it is
 // still opened without following a symlink.
 func shareSpillFiles(dir string, gid int) error {
-	entries, err := os.ReadDir(dir)
+	return shareSpillFilesMode(dir, gid, false)
+}
+
+func shareSpillFilesMode(dir string, gid int, force bool) error {
+	cleanDir := filepath.Clean(dir)
+	v, _ := sharedSpillCache.LoadOrStore(cleanDir, &spillDirCache{
+		gid:    gid,
+		shared: make(map[string]struct{}),
+	})
+	cache := v.(*spillDirCache)
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if force || cache.gid != gid {
+		cache.shared = make(map[string]struct{})
+		cache.gid = gid
+	}
+
+	entries, err := os.ReadDir(cleanDir)
 	if err != nil {
 		return err
 	}
@@ -535,7 +564,11 @@ func shareSpillFiles(dir string, gid int) error {
 		if !e.Type().IsRegular() {
 			continue
 		}
-		f, err := os.OpenFile(filepath.Join(dir, e.Name()), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		name := e.Name()
+		if _, ok := cache.shared[name]; ok {
+			continue
+		}
+		f, err := os.OpenFile(filepath.Join(cleanDir, name), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 		if err != nil {
 			return err
 		}
@@ -547,6 +580,7 @@ func shareSpillFiles(dir string, gid int) error {
 		if err != nil {
 			return err
 		}
+		cache.shared[name] = struct{}{}
 	}
 	return nil
 }
@@ -572,7 +606,7 @@ func shareSpillDir(dir string, execGID uint32) error {
 	if err := setDirOwner(dir, int(scope), spillDirMode); err != nil {
 		return err
 	}
-	return shareSpillFiles(dir, int(scope))
+	return shareSpillFilesMode(dir, int(scope), true)
 }
 
 // makeLeafDir creates the directory leaf below base with mode and the group gid.

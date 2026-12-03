@@ -345,3 +345,180 @@ func TestConfinedFileToolsKeepSDKContract(t *testing.T) {
 		}
 	}
 }
+
+func TestConfinedFileToolsExtraRootSpillDir(t *testing.T) {
+	f := newConfinedFixture(t)
+	spillDir := TaskSpillDir(f.base, "1")
+	if err := os.MkdirAll(spillDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	spillFile := filepath.Join(spillDir, "output-1-1.txt")
+	if err := os.WriteFile(spillFile, []byte("line1\nline2\nline3\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// Real Capture output into spillDir.
+	captured := actool.Capture(&actool.ToolContext{OutputDir: spillDir, MaxOutputChars: 10}, strings.Repeat("a\n", 20))
+	if !strings.Contains(captured, "<persisted-output>") {
+		t.Fatalf("expected spilled output, got %q", captured)
+	}
+
+	// Without WithReadOnlyExtraRoot (and empty OutputDir), Read must refuse spillDir.
+	if res := f.call(t, "Read", map[string]any{"file_path": spillFile}); !res.IsError || strings.Contains(res.Flatten(), "line1") {
+		t.Fatalf("unconfigured Read on spillDir should fail, got: %s", res.Flatten())
+	}
+
+	// With WithReadOnlyExtraRoot(spillDir), Read succeeds on spillDir (including offset/limit),
+	// while Write/Edit/MultiEdit/LS/Glob/Grep remain confined to runDir.
+	tools := map[string]actool.CoreTool{}
+	for _, tl := range defaultTools(f.base, WithReadOnlyExtraRoot(spillDir)) {
+		tools[tl.Name()] = tl
+	}
+	callWith := func(tool string, in map[string]any) actool.Result {
+		t.Helper()
+		raw, _ := json.Marshal(in)
+		res, err := tools[tool].Call(context.Background(), raw, f.tc)
+		if err != nil {
+			t.Fatalf("%s(%s): %v", tool, raw, err)
+		}
+		return res
+	}
+
+	if res := callWith("Read", map[string]any{"file_path": spillFile, "offset": 2, "limit": 1}); res.IsError || !strings.Contains(res.Flatten(), "     2\tline2") || strings.Contains(res.Flatten(), "line1") {
+		t.Fatalf("Read on spillDir with offset/limit = %q (err=%v)", res.Flatten(), res.IsError)
+	}
+	// Regular file in runDir still reads normally.
+	if res := callWith("Read", map[string]any{"file_path": "in.txt"}); res.IsError || !strings.Contains(res.Flatten(), "hello") {
+		t.Fatalf("Read on runDir = %q (err=%v)", res.Flatten(), res.IsError)
+	}
+
+	// Write/Edit/MultiEdit/LS/Glob/Grep must still refuse spillDir.
+	for _, c := range []struct {
+		tool string
+		in   map[string]any
+	}{
+		{"Write", map[string]any{"file_path": spillFile, "content": "overwritten"}},
+		{"Write", map[string]any{"file_path": filepath.Join(spillDir, "planted.txt"), "content": "new"}},
+		{"Edit", map[string]any{"file_path": spillFile, "old_string": "line1", "new_string": "pwned"}},
+		{"MultiEdit", map[string]any{"file_path": spillFile, "edits": []any{map[string]any{"old_string": "line1", "new_string": "pwned"}}}},
+		{"LS", map[string]any{"path": spillDir}},
+		{"Glob", map[string]any{"pattern": "*", "path": spillDir}},
+		{"Grep", map[string]any{"pattern": "line1", "path": spillDir, "output_mode": "content"}},
+	} {
+		res := callWith(c.tool, c.in)
+		if !res.IsError || strings.Contains(res.Flatten(), "line1") {
+			t.Errorf("%s %v on spillDir was not refused: %s", c.tool, c.in, res.Flatten())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(spillDir, "planted.txt")); err == nil {
+		t.Fatal("Write created planted.txt inside spillDir")
+	}
+	if b, err := os.ReadFile(spillFile); err != nil || string(b) != "line1\nline2\nline3\n" {
+		t.Fatalf("spillFile was modified: %q %v", b, err)
+	}
+
+	// Symlinks, hard links, and traversal inside/out of spillDir must all be refused.
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(f.secret, filepath.Join(spillDir, "ln-secret")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(spillFile, filepath.Join(spillDir, "ln-internal")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(f.secret, filepath.Join(spillDir, "hl-secret")); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []string{
+			filepath.Join(spillDir, "ln-secret"),
+			filepath.Join(spillDir, "ln-internal"),
+			filepath.Join(spillDir, "hl-secret"),
+		} {
+			if res := callWith("Read", map[string]any{"file_path": p}); !res.IsError || strings.Contains(res.Flatten(), confinedSecret) || strings.Contains(res.Flatten(), "line1") {
+				t.Errorf("Read through %s was not refused: %s", p, res.Flatten())
+			}
+		}
+	}
+
+	sep := string(filepath.Separator)
+	for _, p := range []string{
+		spillDir + sep + ".." + sep + ".." + sep + "keys" + sep + "jwt.key",
+		filepath.Join("..", "..", "spill", "tasks", "1", "output-1-1.txt"),
+		f.secret,
+	} {
+		if res := callWith("Read", map[string]any{"file_path": p}); !res.IsError || strings.Contains(res.Flatten(), confinedSecret) || strings.Contains(res.Flatten(), "line1") {
+			t.Errorf("Read traversal %s was not refused: %s", p, res.Flatten())
+		}
+	}
+	f.secretUnchanged(t)
+}
+
+func TestConfinedFileToolsExtraRootRejectsSymlinkDirAndMissingDir(t *testing.T) {
+	f := newConfinedFixture(t)
+	// A missing spillDir does not break Read inside runDir.
+	missing := filepath.Join(f.base, "spill", "tasks", "999")
+	symDir := filepath.Join(f.base, "spill-link")
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Dir(f.secret), symDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tools := map[string]actool.CoreTool{}
+	for _, tl := range defaultTools(f.base, WithReadOnlyExtraRoot(missing), WithReadOnlyExtraRoot(symDir), WithReadOnlyExtraRoot(f.base)) {
+		tools[tl.Name()] = tl
+	}
+	rawIn, _ := json.Marshal(map[string]any{"file_path": "in.txt"})
+	if res, err := tools["Read"].Call(context.Background(), rawIn, f.tc); err != nil || res.IsError || !strings.Contains(res.Flatten(), "hello") {
+		t.Fatalf("Read on runDir with missing/bad extra roots = %q (err=%v, callErr=%v)", res.Flatten(), res.IsError, err)
+	}
+	// Neither base nor symlinked dir can be read through.
+	for _, p := range []string{f.secret, filepath.Join(symDir, "jwt.key")} {
+		raw, _ := json.Marshal(map[string]any{"file_path": p})
+		res, err := tools["Read"].Call(context.Background(), raw, f.tc)
+		if err != nil || !res.IsError || strings.Contains(res.Flatten(), confinedSecret) {
+			t.Errorf("Read on %s leaked or succeeded: err=%v res=%s", p, err, res.Flatten())
+		}
+	}
+}
+
+func TestConfinedFileToolsExtraRootExternalAndToolContextOutputDir(t *testing.T) {
+	f := newConfinedFixture(t)
+	extSpill := t.TempDir()
+	extFile := filepath.Join(extSpill, "output-ext.txt")
+	if err := os.WriteFile(extFile, []byte("external spill data\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// External directory configured via WithReadOnlyExtraRoot works for Read only.
+	extTools := map[string]actool.CoreTool{}
+	for _, tl := range defaultTools(f.base, WithReadOnlyExtraRoot(extSpill)) {
+		extTools[tl.Name()] = tl
+	}
+	rawRead, _ := json.Marshal(map[string]any{"file_path": extFile})
+	if res, err := extTools["Read"].Call(context.Background(), rawRead, f.tc); err != nil || res.IsError || !strings.Contains(res.Flatten(), "external spill data") {
+		t.Fatalf("Read external extra root = %q (err=%v, callErr=%v)", res.Flatten(), res.IsError, err)
+	}
+	rawWrite, _ := json.Marshal(map[string]any{"file_path": extFile, "content": "nope"})
+	if res, err := extTools["Write"].Call(context.Background(), rawWrite, f.tc); err != nil || !res.IsError {
+		t.Fatalf("Write to external extra root was not refused: err=%v res=%s", err, res.Flatten())
+	}
+
+	// ToolContext.OutputDir under base works for Read without explicit option, while
+	// ToolContext.OutputDir outside base is refused.
+	baseSpill := TaskSpillDir(f.base, "42")
+	if err := os.MkdirAll(baseSpill, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	baseSpillFile := filepath.Join(baseSpill, "output-42.txt")
+	if err := os.WriteFile(baseSpillFile, []byte("scoped spill data\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	rawBaseRead, _ := json.Marshal(map[string]any{"file_path": baseSpillFile})
+	tcScoped := &actool.ToolContext{WorkingDir: f.work, OutputDir: baseSpill}
+	if res, err := f.tools["Read"].Call(context.Background(), rawBaseRead, tcScoped); err != nil || res.IsError || !strings.Contains(res.Flatten(), "scoped spill data") {
+		t.Fatalf("Read via tc.OutputDir under base = %q (err=%v, callErr=%v)", res.Flatten(), res.IsError, err)
+	}
+	tcOutside := &actool.ToolContext{WorkingDir: f.work, OutputDir: extSpill}
+	if res, err := f.tools["Read"].Call(context.Background(), rawRead, tcOutside); err != nil || !res.IsError {
+		t.Fatalf("Read via tc.OutputDir outside base was not refused: err=%v res=%s", err, res.Flatten())
+	}
+}

@@ -143,3 +143,52 @@ func TestToolOutputDir(t *testing.T) {
 		t.Errorf("forwarded calls: pre %d post %d stop %d, want 2 each", inner.pre, inner.post, inner.stop)
 	}
 }
+
+func TestSpillHooksRequiresExactTag(t *testing.T) {
+	var shared []string
+	SetSpillDirMaker(func(base, dir string) error { return nil }, func(dir string) error {
+		shared = append(shared, dir)
+		return nil
+	})
+	t.Cleanup(func() { SetSpillDirMaker(nil, nil) })
+
+	inner := &countHooks{}
+	spillDir := filepath.Join(t.TempDir(), "spill", "tasks", "1")
+	hooks := SpillHooks(inner, spillDir)
+	ctx := context.Background()
+
+	bareJSON, _ := json.Marshal("the output mentioned persisted-output in prose")
+	escapedLiteralJSON, _ := json.Marshal(`literal \u003cpersisted-output\u003e text`)
+	for _, tc := range []struct {
+		name   string
+		result []byte
+	}{
+		{"bare raw substring", []byte("persisted-output")},
+		{"bare json substring", bareJSON},
+		{"escaped literal json", escapedLiteralJSON},
+	} {
+		shared = nil
+		hooks.PostToolUse(ctx, "Bash", nil, tc.result, false)
+		if len(shared) != 0 {
+			t.Errorf("%s triggered sharer unexpectedly: %v", tc.name, shared)
+		}
+	}
+
+	exactJSON, _ := json.Marshal("head\n\n... <persisted-output>[Output too large: saved to /tmp/x.txt </persisted-output>")
+	for _, tc := range []struct {
+		name   string
+		result []byte
+	}{
+		{"raw exact tag", []byte("... <persisted-output>saved</persisted-output>")},
+		{"json marshaled exact tag", exactJSON},
+	} {
+		shared = nil
+		hooks.PostToolUse(ctx, "Bash", nil, tc.result, false)
+		if len(shared) != 1 || shared[0] != spillDir {
+			t.Errorf("%s sharer calls = %v, want [%s]", tc.name, shared, spillDir)
+		}
+	}
+	if inner.post != 5 {
+		t.Errorf("forwarded PostToolUse calls = %d, want 5", inner.post)
+	}
+}

@@ -41,15 +41,48 @@ var confinedFileToolNames = map[string]func(*workRoot, json.RawMessage, *actool.
 	"Grep":      runConfinedGrep,
 }
 
+// FileToolOption configures confined file tools created by defaultTools.
+type FileToolOption func(*fileToolConfig)
+
+type fileToolConfig struct {
+	extraReadRoots []string
+}
+
+// WithReadOnlyExtraRoot grants Read (and only Read) confined read-only access
+// to dir via os.Root in addition to the run's working directory. Write, Edit,
+// MultiEdit, LS, Glob, and Grep remain confined solely to the working directory.
+func WithReadOnlyExtraRoot(dir string) FileToolOption {
+	return func(c *fileToolConfig) {
+		if strings.TrimSpace(dir) != "" {
+			c.extraReadRoots = append(c.extraReadRoots, dir)
+		}
+	}
+}
+
 // defaultTools is actool.DefaultTools() with the file tools confined to the run's
 // working directory under base (the data directory the agent's run directories
 // live in). Every agent kind builds its tool set from it.
-func defaultTools(base string) []actool.CoreTool {
+func defaultTools(base string, opts ...FileToolOption) []actool.CoreTool {
+	var cfg fileToolConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	all := actool.DefaultTools()
 	out := make([]actool.CoreTool, 0, len(all))
 	for _, t := range all {
 		if run, ok := confinedFileToolNames[t.Name()]; ok {
-			t = &confinedFileTool{CoreTool: t, base: base, run: run}
+			var extra []string
+			if t.Name() == "Read" && len(cfg.extraReadRoots) > 0 {
+				extra = append([]string(nil), cfg.extraReadRoots...)
+			}
+			t = &confinedFileTool{
+				CoreTool:       t,
+				base:           base,
+				extraReadRoots: extra,
+				run:            run,
+			}
 		}
 		out = append(out, t)
 	}
@@ -60,8 +93,9 @@ func defaultTools(base string) []actool.CoreTool {
 // replaces only Call.
 type confinedFileTool struct {
 	actool.CoreTool
-	base string
-	run  func(*workRoot, json.RawMessage, *actool.ToolContext) (actool.Result, error)
+	base           string
+	extraReadRoots []string
+	run            func(*workRoot, json.RawMessage, *actool.ToolContext) (actool.Result, error)
 }
 
 func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
@@ -84,6 +118,10 @@ func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actoo
 			return
 		}
 		defer w.Close()
+		if t.Name() == "Read" {
+			w.openExtraReadRoots(t.base, t.extraReadRoots, tc)
+			defer w.closeExtraReadRoots()
+		}
 		res, err = t.run(w, in, tc)
 		capture = w.captured
 	})
@@ -102,7 +140,8 @@ func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actoo
 // model knows it by: absolute paths inside it are accepted and outputs use it.
 type workRoot struct {
 	*os.Root
-	dir string
+	dir            string
+	extraReadRoots []*workRoot
 	// captured is set by capture: the result text still has to go through
 	// actool.Capture once the call has left the file tool identity.
 	captured bool
@@ -128,6 +167,13 @@ var (
 func openWorkRoot(base, dir string) (*workRoot, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("no working directory for this run")
+	}
+	return openDirRootUnderBase(base, dir)
+}
+
+func openDirRootUnderBase(base, dir string) (*workRoot, error) {
+	if strings.TrimSpace(base) == "" || strings.TrimSpace(dir) == "" {
+		return nil, errors.New("missing base or target directory")
 	}
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -166,6 +212,78 @@ func openWorkRoot(base, dir string) (*workRoot, error) {
 		r = next
 	}
 	return &workRoot{Root: r, dir: absDir}, nil
+}
+
+// openExtraRoot opens a configured read-only extra root (e.g., spillDir) as an
+// os.Root. Paths inside base reuse openDirRootUnderBase; paths outside base are
+// verified via Lstat not to be symlinks before opening via os.OpenRoot.
+func openExtraRoot(base, dir string) (*workRoot, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("empty extra root")
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(base) != "" {
+		absBase, err := filepath.Abs(base)
+		if err != nil {
+			return nil, err
+		}
+		if rel, err := filepath.Rel(absBase, absDir); err == nil {
+			if rel == "." {
+				return nil, errors.New("extra root cannot be the data directory itself")
+			}
+			if filepath.IsLocal(rel) {
+				return openDirRootUnderBase(base, absDir)
+			}
+		}
+	}
+	fi, err := os.Lstat(absDir)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() {
+		return nil, errors.New("extra root is not a real directory")
+	}
+	realDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return nil, err
+	}
+	r, err := os.OpenRoot(realDir)
+	if err != nil {
+		return nil, err
+	}
+	return &workRoot{Root: r, dir: absDir}, nil
+}
+
+func (w *workRoot) openExtraReadRoots(base string, configured []string, tc *actool.ToolContext) {
+	seen := map[string]bool{w.dir: true}
+	for _, d := range configured {
+		abs, err := filepath.Abs(d)
+		if err != nil || seen[abs] {
+			continue
+		}
+		seen[abs] = true
+		if er, err := openExtraRoot(base, d); err == nil {
+			w.extraReadRoots = append(w.extraReadRoots, er)
+		}
+	}
+	if tc != nil && strings.TrimSpace(tc.OutputDir) != "" {
+		if abs, err := filepath.Abs(tc.OutputDir); err == nil && !seen[abs] {
+			seen[abs] = true
+			if er, err := openDirRootUnderBase(base, tc.OutputDir); err == nil {
+				w.extraReadRoots = append(w.extraReadRoots, er)
+			}
+		}
+	}
+}
+
+func (w *workRoot) closeExtraReadRoots() {
+	for _, er := range w.extraReadRoots {
+		_ = er.Close()
+	}
+	w.extraReadRoots = nil
 }
 
 // rel maps a model-supplied path to a path relative to the root. Empty means the
@@ -272,33 +390,68 @@ func runConfinedRead(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 	if err := json.Unmarshal(input, &in); err != nil {
 		return actool.Result{}, err
 	}
-	rel, err := w.rel(in.FilePath)
-	if err != nil {
-		return w.refuse(in.FilePath), nil
+	if rel, err := w.rel(in.FilePath); err == nil {
+		return readFromRoot(w, in.FilePath, rel, in.Offset, in.Limit, tc, false)
 	}
-	info, err := w.Stat(rel)
+	if filepath.IsAbs(in.FilePath) {
+		for _, er := range w.extraReadRoots {
+			if rel, err := er.rel(in.FilePath); err == nil {
+				return readFromRoot(er, in.FilePath, rel, in.Offset, in.Limit, tc, true)
+			}
+		}
+	}
+	return w.refuse(in.FilePath), nil
+}
+
+func hasSymlinkComponent(r *workRoot, rel string) bool {
+	if rel == "." || rel == "" {
+		return false
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	cur := ""
+	for _, part := range parts {
+		if cur == "" {
+			cur = part
+		} else {
+			cur = filepath.Join(cur, part)
+		}
+		fi, err := r.Lstat(cur)
+		if err != nil {
+			return false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func readFromRoot(r *workRoot, filePath, rel string, offset, limit int, tc *actool.ToolContext, refuseSymlinks bool) (actool.Result, error) {
+	if refuseSymlinks && hasSymlinkComponent(r, rel) {
+		return r.refuse(filePath), nil
+	}
+	info, err := r.Stat(rel)
 	if err != nil {
-		return actool.Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+		return actool.Errorf(fmt.Sprintf("Error reading %s: %v", filePath, err)), nil
 	}
 	if info.IsDir() {
-		return actool.Errorf(fmt.Sprintf("Error: %s is a directory, not a file. Use LS or Glob to list its contents.", in.FilePath)), nil
+		return actool.Errorf(fmt.Sprintf("Error: %s is a directory, not a file. Use LS or Glob to list its contents.", filePath)), nil
 	}
-	data, err := w.readFile(rel)
+	data, err := r.readFile(rel)
 	if err != nil {
-		return actool.Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+		return actool.Errorf(fmt.Sprintf("Error reading %s: %v", filePath, err)), nil
 	}
 	if isBinaryData(data) {
-		return actool.Text(fmt.Sprintf("[binary file %s not shown — %d bytes]", in.FilePath, len(data))), nil
+		return actool.Text(fmt.Sprintf("[binary file %s not shown — %d bytes]", filePath, len(data))), nil
 	}
 	lines := strings.Split(string(data), "\n")
 	start := 0
-	if in.Offset > 0 {
-		start = in.Offset - 1
+	if offset > 0 {
+		start = offset - 1
 	}
 	if start > len(lines) {
 		start = len(lines)
 	}
-	limit := in.Limit
 	if limit <= 0 {
 		limit = 2000
 	}
