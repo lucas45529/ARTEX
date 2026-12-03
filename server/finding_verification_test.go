@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -12,6 +14,8 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 const verificationBody = "HTTP/1.1 200 OK\nuser   admin:\tx7\nend of dump"
@@ -174,5 +178,177 @@ func TestVerificationColumnsExistWithHonestDefaults(t *testing.T) {
 	status, poe, note, _ := storedVerification(t, s, f.FindingID)
 	if status != db.VerificationUnverified || poe != 0 || note != "" {
 		t.Fatalf("new row: status=%s poe=%d note=%q", status, poe, note)
+	}
+}
+
+func brotliBody(t *testing.T, data []byte) []byte {
+	t.Helper()
+	return compressBody(t, func(w io.Writer) io.WriteCloser { return brotli.NewWriter(w) }, data)
+}
+
+func zstdBody(t *testing.T, data []byte) []byte {
+	t.Helper()
+	return compressBody(t, func(w io.Writer) io.WriteCloser {
+		zw, err := zstd.NewWriter(w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return zw
+	}, data)
+}
+
+func proofBinding(role string, snap db.TrafficEvidenceSnapshot) []db.FindingTrafficBinding {
+	return []db.FindingTrafficBinding{{Role: role, Snapshot: snap}}
+}
+
+func TestVerificationDecodeBrotli(t *testing.T) {
+	const head = "HTTP/1.1 200 OK\nContent-Type: text/html\nContent-Encoding: br\n"
+	plain := []byte(strings.Repeat(decodeHTML, 50))
+	raw := brotliBody(t, plain)
+	if len(raw) >= len(plain)/2 {
+		t.Fatalf("fixture is not compressed: %d in, %d out", len(plain), len(raw))
+	}
+
+	// Direct decode and uppercase header handling.
+	for _, h := range []string{head, "HTTP/1.1 200 OK\r\nCONTENT-ENCODING: BR\r\n"} {
+		out, truncated, err := decodeEvidenceBody(h, raw, verificationReadCap)
+		if err != nil || truncated || !bytes.Equal(out, plain) {
+			t.Fatalf("head %q: len=%d truncated=%v err=%v", h, len(out), truncated, err)
+		}
+	}
+
+	// Empty body with br header stays empty without error.
+	out, truncated, err := decodeEvidenceBody(head, nil, verificationReadCap)
+	if err != nil || truncated || len(out) != 0 {
+		t.Fatalf("empty br: out=%q truncated=%v err=%v", out, truncated, err)
+	}
+
+	// Limit truncation.
+	const limit = 256
+	out, truncated, err = decodeEvidenceBody(head, raw, limit)
+	if err != nil || !truncated || len(out) != limit || !bytes.Equal(out, plain[:limit]) {
+		t.Fatalf("limit br: len=%d truncated=%v err=%v", len(out), truncated, err)
+	}
+
+	// Truncated / non-brotli payload fails closed and returns no bytes.
+	for _, bad := range [][]byte{raw[:len(raw)/2], raw[:len(raw)-1], []byte(decodeHTML)} {
+		if out, _, err := decodeEvidenceBody(head, bad, verificationReadCap); err == nil || out != nil {
+			t.Fatalf("invalid br: out=%d bytes err=%v, want error", len(out), err)
+		}
+	}
+
+	// Stacked compression remains unsupported.
+	if out, _, err := decodeEvidenceBody("HTTP/1.1 200 OK\nContent-Encoding: gzip, br\n", raw, verificationReadCap); err == nil || !strings.Contains(err.Error(), "unsupported content-encoding") || out != nil {
+		t.Fatalf("stacked gzip, br: out=%d err=%v", len(out), err)
+	}
+
+	// End-to-end POE verification against a Brotli-encoded response body.
+	store, snap := decodeSnapshot(t, head, raw)
+	status, note := assessTrafficVerification(store, proofBinding("proof", snap), 3, []string{decodeQuote})
+	if status != db.VerificationVerified || note != "" {
+		t.Fatalf("br verify: status=%s note=%q", status, note)
+	}
+}
+
+func TestVerificationDecodeZstd(t *testing.T) {
+	const head = "HTTP/1.1 200 OK\nContent-Type: text/html\nContent-Encoding: zstd\n"
+	plain := []byte(strings.Repeat(decodeHTML, 50))
+	raw := zstdBody(t, plain)
+	if len(raw) >= len(plain)/2 {
+		t.Fatalf("fixture is not compressed: %d in, %d out", len(plain), len(raw))
+	}
+
+	// Direct decode and uppercase header handling.
+	for _, h := range []string{head, "HTTP/1.1 200 OK\r\nCONTENT-ENCODING: ZSTD\r\n"} {
+		out, truncated, err := decodeEvidenceBody(h, raw, verificationReadCap)
+		if err != nil || truncated || !bytes.Equal(out, plain) {
+			t.Fatalf("head %q: len=%d truncated=%v err=%v", h, len(out), truncated, err)
+		}
+	}
+
+	// Empty body with zstd header stays empty without error.
+	out, truncated, err := decodeEvidenceBody(head, nil, verificationReadCap)
+	if err != nil || truncated || len(out) != 0 {
+		t.Fatalf("empty zstd: out=%q truncated=%v err=%v", out, truncated, err)
+	}
+
+	// Limit truncation.
+	const limit = 256
+	out, truncated, err = decodeEvidenceBody(head, raw, limit)
+	if err != nil || !truncated || len(out) != limit || !bytes.Equal(out, plain[:limit]) {
+		t.Fatalf("limit zstd: len=%d truncated=%v err=%v", len(out), truncated, err)
+	}
+
+	// Truncated / non-zstd payload fails closed and returns no bytes.
+	for _, bad := range [][]byte{raw[:5], raw[:len(raw)/2], raw[:len(raw)-1], []byte(decodeHTML)} {
+		if out, _, err := decodeEvidenceBody(head, bad, verificationReadCap); err == nil || out != nil {
+			t.Fatalf("invalid zstd: out=%d bytes err=%v, want error", len(out), err)
+		}
+	}
+
+	// Stacked compression remains unsupported.
+	if out, _, err := decodeEvidenceBody("HTTP/1.1 200 OK\nContent-Encoding: br, zstd\n", raw, verificationReadCap); err == nil || !strings.Contains(err.Error(), "unsupported content-encoding") || out != nil {
+		t.Fatalf("stacked br, zstd: out=%d err=%v", len(out), err)
+	}
+
+	// End-to-end POE verification against a Zstd-encoded response body.
+	store, snap := decodeSnapshot(t, head, raw)
+	status, note := assessTrafficVerification(store, proofBinding("verification", snap), 4, []string{decodeQuote})
+	if status != db.VerificationVerified || note != "" {
+		t.Fatalf("zstd verify: status=%s note=%q", status, note)
+	}
+}
+
+func TestVerificationHeaderOnlyPOE(t *testing.T) {
+	redirectHead := strings.Join([]string{
+		"HTTP/1.1 302 Found",
+		"Location:   https://attacker.example/oauth?code=leak-991",
+		"Set-Cookie:\tsid=top-secret-session; Path=/; HttpOnly",
+		"Access-Control-Allow-Origin: https://evil.example",
+		"X-Debug-Backend: 10.0.4.19:8080",
+	}, "\r\n")
+
+	// Empty body (typical for 302 redirects / CORS preflights): header quotes verify cleanly.
+	store, emptySnap := decodeSnapshot(t, redirectHead, nil)
+	headerQuotes := []string{
+		"HTTP/1.1 302 Found",
+		"Location: https://attacker.example/oauth?code=leak-991",
+		"Set-Cookie: sid=top-secret-session; Path=/; HttpOnly",
+		"Access-Control-Allow-Origin: https://evil.example",
+		"X-Debug-Backend: 10.0.4.19:8080",
+		"HTTP/1.1 302 Found\nLocation: https://attacker.example/oauth?code=leak-991",
+	}
+	for _, q := range headerQuotes {
+		status, note := assessTrafficVerification(store, proofBinding("proof", emptySnap), 3, []string{q})
+		if status != db.VerificationVerified || note != "" {
+			t.Fatalf("quote %q: status=%s note=%q, want verified", q, status, note)
+		}
+	}
+
+	// Quote absent from both RespHead and empty body must fail verification.
+	status, note := assessTrafficVerification(store, proofBinding("proof", emptySnap), 3, []string{"Location: https://other.example"})
+	if status != db.VerificationUnverified || !strings.HasPrefix(note, "quote not found in bound evidence:") {
+		t.Fatalf("missing header quote: status=%s note=%q", status, note)
+	}
+
+	// Binary (non-text) body: header quote still verifies, while missing quote stays not_assessed.
+	binaryStore, binarySnap := decodeSnapshot(t, redirectHead, []byte{0x00, 0xff, 0xfe, 0x01})
+	status, note = assessTrafficVerification(binaryStore, proofBinding("proof", binarySnap), 3, []string{"X-Debug-Backend: 10.0.4.19:8080"})
+	if status != db.VerificationVerified || note != "" {
+		t.Fatalf("binary body with header quote: status=%s note=%q, want verified", status, note)
+	}
+	status, note = assessTrafficVerification(binaryStore, proofBinding("proof", binarySnap), 3, []string{"missing-quote-value"})
+	if status != db.VerificationNotAssessed || note != "non-text evidence" {
+		t.Fatalf("binary body with missing quote: status=%s note=%q, want not_assessed", status, note)
+	}
+
+	// Combined header quote + decoded body quote in the same verification call.
+	brStore, brSnap := decodeSnapshot(t, "HTTP/1.1 200 OK\nContent-Encoding: br\nAccess-Control-Allow-Origin: https://evil.example\n", brotliBody(t, []byte(decodeHTML)))
+	status, note = assessTrafficVerification(brStore, proofBinding("proof", brSnap), 3, []string{
+		"Access-Control-Allow-Origin: https://evil.example",
+		decodeQuote,
+	})
+	if status != db.VerificationVerified || note != "" {
+		t.Fatalf("combined header+body quotes: status=%s note=%q", status, note)
 	}
 }
