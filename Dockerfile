@@ -29,20 +29,8 @@ RUN npm run build:static
 FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
+COPY third_party ./third_party
 RUN go mod download
-# Local patch until the fix lands in the Norma fork: the ddgs backend answered
-# HTTP 202 (DuckDuckGo's "you look automated") to the container from the start,
-# because it sent neither Accept nor Accept-Language and an old Firefox UA. With
-# both headers and a current Chrome UA the same POST answers 200 with results.
-# Patching the module cache after `go mod download` keeps go.mod untouched; the
-# grep fails the build loudly if upstream changes the block.
-RUN set -eux; \
-    f="$(go env GOMODCACHE)/github.com/!baa!rai/!norma@v0.4.12/tool/websearch.go"; \
-    test -f "$f"; \
-    sed -i 's#req.Header.Set("Referer", "https://html.duckduckgo.com/")#&\n\treq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")\n\treq.Header.Set("Accept-Language", "de-DE,de;q=0.9,en;q=0.8")#' "$f"; \
-    sed -i 's#Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0#Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36#' "$f"; \
-    grep -q 'Accept-Language' "$f"; \
-    grep -q 'Chrome/140' "$f"
 COPY . .
 # Reuse the frontend built above; build.sh skips its own frontend step.
 COPY --from=web /src/web/out ./server/webui/dist
