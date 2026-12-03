@@ -63,15 +63,34 @@ func wireAgentAugmentWithDataDir(pg *db.DB, skillDir, dataDir string, hostTools 
 					nameSet[n] = true
 				}
 				if allReg, err := loadSkillsConfined(skillDir, privateTempRoot(dataDir)); err == nil && allReg != nil {
-					reg = skill.NewRegistry()
+					var matched []skill.Skill
+					var infos []agent.SkillInfo
+					byDir := map[string]skill.Skill{}
 					for _, s := range allReg.List() {
 						// match by directory name (Base of Dir), not by skill display Name
 						if s.Dir != "" && nameSet[filepath.Base(s.Dir)] {
-							reg.Add(s)
+							dirBase := filepath.Base(s.Dir)
+							matched = append(matched, s)
+							byDir[dirBase] = s
+							infos = append(infos, agent.SkillInfo{
+								Name:        s.Name,
+								Description: s.Description,
+								WhenToUse:   s.WhenToUse,
+								Dir:         dirBase,
+							})
 						}
 					}
-					if len(reg.List()) == 0 {
-						reg = nil
+					if len(matched) > 0 {
+						ranked := agent.RankSkillsForQuery(infos, agent.ToolQueryFrom(ctx), agent.SkillListingMaxBytes)
+						reg = skill.NewRegistry()
+						for _, info := range ranked {
+							if s, ok := byDir[info.Dir]; ok {
+								reg.Add(s)
+							}
+						}
+						if len(reg.List()) == 0 {
+							reg = nil
+						}
 					}
 				}
 			}
@@ -158,7 +177,7 @@ func wireAgentAugmentWithDataDir(pg *db.DB, skillDir, dataDir string, hostTools 
 			if reg == nil {
 				return
 			}
-			if s, ok := reg.Get(skillName); ok {
+			if s, ok := resolveRegistrySkill(reg, skillName); ok {
 				for _, srv := range s.MCPs {
 					unlock.Add(serverTools[srv]...)
 				}
@@ -229,7 +248,7 @@ func wireAgentAugmentWithDataDir(pg *db.DB, skillDir, dataDir string, hostTools 
 			GlobalNames: globalNames,
 			Unlock:      unlock,
 			UnlockSkill: unlockSkill,
-			SkillIndex:  agent.SkillIndexBlock(skillNames),
+			SkillIndex:  agent.SkillIndexBlockRanked(skillNames),
 		}
 		return extra, def, cleanup
 	})
