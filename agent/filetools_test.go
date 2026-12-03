@@ -522,3 +522,49 @@ func TestConfinedFileToolsExtraRootExternalAndToolContextOutputDir(t *testing.T)
 		t.Fatalf("Read via tc.OutputDir outside base was not refused: err=%v res=%s", err, res.Flatten())
 	}
 }
+
+func TestConfinedReadCaptureStrictLimitAndNoDoubleSpill(t *testing.T) {
+	f := newConfinedFixture(t)
+	spillDir := TaskSpillDir(f.base, "read-cap")
+	if err := os.MkdirAll(spillDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Write lines so raw numbered Read output is just inside the old +1000 bonus
+	// zone and also much larger than MaxOutputChars.
+	var sb strings.Builder
+	for i := 0; i < 60; i++ {
+		sb.WriteString(strings.Repeat("a", 50) + "\n")
+	}
+	if err := os.WriteFile(filepath.Join(f.work, "big.txt"), []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, maxChars := range []int{500, 1200, 2800} {
+		tc := &actool.ToolContext{WorkingDir: f.work, OutputDir: spillDir, MaxOutputChars: maxChars}
+		rawIn, _ := json.Marshal(map[string]any{"file_path": "big.txt"})
+		res, err := f.tools["Read"].Call(context.Background(), rawIn, tc)
+		if err != nil || res.IsError {
+			t.Fatalf("max=%d: Read failed: err=%v res=%s", maxChars, err, res.Flatten())
+		}
+		out := res.Flatten()
+		if len(out) > maxChars {
+			t.Fatalf("max=%d: Read output exceeded MaxOutputChars: len=%d", maxChars, len(out))
+		}
+		if !strings.Contains(out, "[Read truncated to fit the output limit") {
+			t.Fatalf("max=%d: expected Read truncation notice, got %q", maxChars, out)
+		}
+		if strings.Contains(out, "Grep") {
+			t.Fatalf("max=%d: worker Read hint must not suggest Grep: %q", maxChars, out)
+		}
+		if !strings.Contains(out, "sed -n") {
+			t.Fatalf("max=%d: worker Read hint should suggest sed -n: %q", maxChars, out)
+		}
+		// CaptureOnce must return Read's output unchanged and never double-spill.
+		if got := actool.CaptureOnce(tc, out); got != out {
+			t.Fatalf("max=%d: CaptureOnce modified Read output", maxChars)
+		}
+		if entries, err := os.ReadDir(spillDir); err != nil || len(entries) != 0 {
+			t.Fatalf("max=%d: CaptureOnce double-spilled Read output (%d files, err=%v)", maxChars, len(entries), err)
+		}
+	}
+}

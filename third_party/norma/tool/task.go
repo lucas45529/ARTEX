@@ -482,9 +482,17 @@ func (m *Manager) Forget(id string) {
 // keeps running and the caller decides whether to background or kill it. A
 // cancelled ctx kills the task and returns ctx.Err().
 func (m *Manager) RunForeground(ctx context.Context, spec SpawnSpec, timeout time.Duration) (t *Task, finished bool, output string, err error) {
+	t, finished, err = m.runForegroundWait(ctx, spec, timeout)
+	if !finished || err != nil {
+		return t, finished, "", err
+	}
+	return t, true, captureFile(nil, t.OutputPath), nil
+}
+
+func (m *Manager) runForegroundWait(ctx context.Context, spec SpawnSpec, timeout time.Duration) (t *Task, finished bool, err error) {
 	t, err = m.Spawn(spec)
 	if err != nil {
-		return nil, false, "", err
+		return nil, false, err
 	}
 	if timeout <= 0 {
 		timeout = 120 * time.Second
@@ -493,14 +501,13 @@ func (m *Manager) RunForeground(ctx context.Context, spec SpawnSpec, timeout tim
 	defer timer.Stop()
 	select {
 	case <-t.done:
-		out, _ := m.Output(t.ID, 0)
-		return t, true, out, nil
+		return t, true, nil
 	case <-timer.C:
-		return t, false, "", nil
+		return t, false, nil
 	case <-ctx.Done():
 		m.Kill(t.ID)
 		<-t.done
-		return t, false, "", ctx.Err()
+		return t, false, ctx.Err()
 	}
 }
 

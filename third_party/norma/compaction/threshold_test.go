@@ -72,12 +72,40 @@ func TestBufferTierBoundaries(t *testing.T) {
 }
 
 func TestAutoAndMicroThresholds(t *testing.T) {
+	// Ensure ambient env doesn't affect default assertion.
+	t.Setenv("ARTEX_MICROCOMPACT_TOKENS", "")
+
+	// Small window where 60% of effectiveWindow (< 40000) governs.
+	small := raw(50000, 5000) // eff=45000, 60%=27000
+	if got, want := small.microThreshold(), 27000; got != want {
+		t.Errorf("small microThreshold=%d, want %d", got, want)
+	}
+
+	// Large window capped at 40000 by default (192000*6/10 = 115200 -> 40000).
 	c := raw(200000, 8000) // eff=192000, buffer=13000
 	if got, want := c.autoThreshold(), 179000; got != want {
 		t.Errorf("autoThreshold=%d, want %d", got, want)
 	}
-	if got, want := c.microThreshold(), 115200; got != want { // 192000*6/10
+	if got, want := c.microThreshold(), 40000; got != want {
 		t.Errorf("microThreshold=%d, want %d", got, want)
+	}
+
+	// Positive integer ARTEX_MICROCOMPACT_TOKENS overrides the cap.
+	t.Setenv("ARTEX_MICROCOMPACT_TOKENS", "75000")
+	if got, want := c.microThreshold(), 75000; got != want {
+		t.Errorf("override microThreshold=%d, want %d", got, want)
+	}
+	// Override cannot exceed effectiveWindow*6/10.
+	t.Setenv("ARTEX_MICROCOMPACT_TOKENS", "150000")
+	if got, want := c.microThreshold(), 115200; got != want {
+		t.Errorf("clamped override microThreshold=%d, want %d", got, want)
+	}
+	// Invalid / non-positive values fall back to default 40000.
+	for _, bad := range []string{"0", "-100", "notanint"} {
+		t.Setenv("ARTEX_MICROCOMPACT_TOKENS", bad)
+		if got, want := c.microThreshold(), 40000; got != want {
+			t.Errorf("invalid env %q: microThreshold=%d, want %d", bad, got, want)
+		}
 	}
 }
 

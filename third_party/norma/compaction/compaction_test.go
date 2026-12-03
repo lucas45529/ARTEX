@@ -3,6 +3,7 @@ package compaction
 import (
 	"context"
 	"errors"
+	"iter"
 	"strconv"
 	"strings"
 	"testing"
@@ -231,20 +232,37 @@ func TestIsOverflow(t *testing.T) {
 
 func TestMicroCompactARTEXTools(t *testing.T) {
 	artexTools := []string{
+		"web_search",
+		"TaskOutput",
+		"shell_read",
+		"shell_send",
 		"traffic_get",
 		"traffic_blob",
+		"traffic_search",
+		"traffic_messages",
 		"get_worker_trace",
 		"node_detail",
 		"list_assets",
 		"ExecuteExtraTool",
 		"list_facts",
+		"list_findings",
+		"task_brief",
+		"graph_overview",
+		"red_kb_read",
+		"red_pipeline",
+		"red_program",
+		"red_authz_diff",
+		"red_browser_discovery",
+	}
+	if compactableTools["WebSearch"] {
+		t.Fatal("legacy WebSearch should be replaced by web_search in compactableTools")
 	}
 	c := New(Config{ContextWindow: 16000, MaxOutputTokens: 1000}, nil)
 	var msgs []llm.Message
 	for i, name := range artexTools {
 		msgs = append(msgs, toolPair(name, "ax"+strconv.Itoa(i), strings.Repeat("y", 500))...)
 	}
-	// Push all 7 ARTEX tool results behind microKeepRecent (5).
+	// Push all ARTEX tool results behind microKeepRecent (5).
 	for i := 0; i < microKeepRecent; i++ {
 		msgs = append(msgs, toolPair("Read", "tail"+strconv.Itoa(i), strings.Repeat("y", 500))...)
 	}
@@ -331,5 +349,118 @@ func TestPreMicroCompactHysteresisKVStability(t *testing.T) {
 	atAuto := c.Pre(context.Background(), stable, c.autoThreshold())
 	if got := countClearedResults(atAuto); got != 1+microBatchMin+1 {
 		t.Fatalf("at autoThreshold, stale result should clear immediately regardless of batch size, got %d", got)
+	}
+}
+
+func TestPrePreservesOverheadAfterMicroCompact(t *testing.T) {
+	t.Setenv("ARTEX_MICROCOMPACT_TOKENS", "")
+	// eff=192000, auto=179000, micro=40000.
+	// Suppose system+tools overhead is 30000 tokens and messages estimate ~155000,
+	// so lastInputTokens=185000 (>= autoThreshold 179000). Clearing one small
+	// stale tool result (~1000 tokens) drops msg tokens to ~154000, which without
+	// preserving overhead would look < 179000 and skip AutoCompact.
+	summarized := false
+	c := New(Config{ContextWindow: 200000, MaxOutputTokens: 8000, KeepRecent: 2}, func(_ context.Context, _ []llm.Message) (string, error) {
+		summarized = true
+		return "DIGEST", nil
+	})
+	var msgs []llm.Message
+	// 1 stale compactable tool result (~3000 chars = ~1000 tokens) + 5 recent large ones.
+	msgs = append(msgs, toolPair("Read", "stale", strings.Repeat("a", 3000))...)
+	for i := 0; i < microKeepRecent; i++ {
+		msgs = append(msgs, toolPair("Read", "recent"+strconv.Itoa(i), strings.Repeat("b", 92000))...)
+	}
+	origMsgTok := c.count(msgs, 0)
+	if origMsgTok >= c.autoThreshold() {
+		t.Fatalf("precondition: origMsgTok=%d must be below autoThreshold=%d", origMsgTok, c.autoThreshold())
+	}
+	inTok := origMsgTok + 30000 // system/tool overhead pushes total past autoThreshold (179000)
+	if inTok < c.autoThreshold() {
+		t.Fatalf("precondition: inTok=%d must be >= autoThreshold=%d", inTok, c.autoThreshold())
+	}
+
+	out := c.Pre(context.Background(), msgs, inTok)
+	if !summarized {
+		t.Fatal("expected AutoCompact to run after MicroCompact because preserved overhead keeps tok >= autoThreshold")
+	}
+	if llm.LastBoundaryIndex(out) < 0 {
+		t.Fatal("expected AutoCompact boundary marker")
+	}
+
+	// Negative-delta clamp check: when lastInputTokens < origMsgTokens, overhead clamps to 0.
+	summarizedNeg := false
+	cNeg := New(Config{ContextWindow: 200000, MaxOutputTokens: 8000, KeepRecent: 2}, func(_ context.Context, _ []llm.Message) (string, error) {
+		summarizedNeg = true
+		return "DIGEST", nil
+	})
+	// Build messages with origMsgTok ~ 190000 (> autoThreshold), but lastInputTokens=50000
+	// (below autoThreshold after clearing); clamp ensures overhead doesn't go negative.
+	var msgsNeg []llm.Message
+	msgsNeg = append(msgsNeg, toolPair("Read", "stale", strings.Repeat("a", 3000))...)
+	for i := 0; i < microKeepRecent; i++ {
+		msgsNeg = append(msgsNeg, toolPair("Read", "recent"+strconv.Itoa(i), strings.Repeat("c", 110000))...)
+	}
+	outNeg := cNeg.Pre(context.Background(), msgsNeg, 50000)
+	if !summarizedNeg || llm.LastBoundaryIndex(outNeg) < 0 {
+		t.Fatal("expected AutoCompact when post-micro message estimate exceeds autoThreshold (overhead clamped >= 0)")
+	}
+}
+
+type thinkingFallbackProvider struct {
+	thinkings []string
+	failFirst int
+	calls     int
+}
+
+func (p *thinkingFallbackProvider) Stream(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	p.calls++
+	p.thinkings = append(p.thinkings, req.Thinking)
+	call := p.calls
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if call <= p.failFirst || req.Thinking == "disabled" {
+			yield(llm.StreamEvent{}, errors.New(`anthropic: status 400: {"type":"error","error":{"type":"invalid_request_error","message":"To turn thinking off on this model, send \"thinking\": {\"type\": \"between_tools\"} instead of {\"type\": \"disabled\"}."}}`))
+			return
+		}
+		if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "<summary>FALLBACK_OK</summary>"}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func (p *thinkingFallbackProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	acc := llm.NewAccumulator()
+	for ev, err := range p.Stream(ctx, req) {
+		if err != nil {
+			return llm.Message{}, "", llm.Usage{}, err
+		}
+		acc.Add(ev)
+	}
+	return acc.Message(), acc.StopReason, acc.Usage, nil
+}
+
+func TestProviderSummarizerBetweenToolsFallback(t *testing.T) {
+	for _, nonStreaming := range []bool{false, true} {
+		p := &thinkingFallbackProvider{}
+		s := ProviderSummarizer(p, 8000, nonStreaming)
+		got, err := s(context.Background(), []llm.Message{llm.UserText("hello"), asstText("world")})
+		if err != nil {
+			t.Fatalf("nonStreaming=%v: unexpected error: %v", nonStreaming, err)
+		}
+		if got != "Summary:\nFALLBACK_OK" {
+			t.Fatalf("nonStreaming=%v: got %q, want %q", nonStreaming, got, "Summary:\nFALLBACK_OK")
+		}
+		if len(p.thinkings) != 2 || p.thinkings[0] != "disabled" || p.thinkings[1] != "between_tools" {
+			t.Fatalf("nonStreaming=%v: thinking sequence=%v, want [disabled between_tools]", nonStreaming, p.thinkings)
+		}
+	}
+
+	// Persistent between_tools error even after switching must terminate without infinite loop.
+	pFail := &thinkingFallbackProvider{failFirst: 99}
+	if _, err := ProviderSummarizer(pFail, 8000, false)(context.Background(), []llm.Message{llm.UserText("hi")}); err == nil {
+		t.Fatal("expected persistent error to surface")
+	}
+	if pFail.calls != maxStreamingRetries+1 {
+		t.Fatalf("expected %d attempts (initial + between_tools switch + streaming retry), got %d", maxStreamingRetries+1, pFail.calls)
 	}
 }

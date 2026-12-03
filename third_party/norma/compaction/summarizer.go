@@ -54,6 +54,32 @@ func ProviderSummarizer(p llm.Provider, maxOutputTokens int, nonStreaming bool) 
 	}
 }
 
+// isThinkingBetweenToolsError reports an Anthropic 400 telling the caller that
+// the model rejects thinking.type="disabled" and requires "between_tools" instead
+// (e.g. Claude Sonnet 5.5).
+func isThinkingBetweenToolsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "between_tools") && strings.Contains(msg, "thinking")
+}
+
+func issueSummaryCall(ctx context.Context, p llm.Provider, req llm.CompletionRequest, nonStreaming bool) (string, error) {
+	if nonStreaming {
+		msg, _, _, err := p.Complete(ctx, req)
+		return msg.Text(), err
+	}
+	acc := llm.NewAccumulator()
+	for ev, err := range p.Stream(ctx, req) {
+		if err != nil {
+			return "", err
+		}
+		acc.Add(ev)
+	}
+	return acc.Message().Text(), nil
+}
+
 // streamSummary issues one summary request (head + summary-request message),
 // retrying transient (non-overflow) stream failures. Overflow is returned
 // immediately so the caller can truncate and retry at a coarser granularity.
@@ -72,23 +98,13 @@ func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.M
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		var text string
-		var callErr error
-		if nonStreaming {
-			msg, _, _, err := p.Complete(ctx, req)
-			text, callErr = msg.Text(), err
-		} else {
-			acc := llm.NewAccumulator()
-			for ev, err := range p.Stream(ctx, req) {
-				if err != nil {
-					callErr = err
-					break
-				}
-				acc.Add(ev)
+		text, callErr := issueSummaryCall(ctx, p, req, nonStreaming)
+		if callErr != nil && req.Thinking != "between_tools" && isThinkingBetweenToolsError(callErr) {
+			req.Thinking = "between_tools"
+			if ctx.Err() != nil {
+				return "", ctx.Err()
 			}
-			if callErr == nil {
-				text = acc.Message().Text()
-			}
+			text, callErr = issueSummaryCall(ctx, p, req, nonStreaming)
 		}
 		if callErr == nil {
 			return text, nil

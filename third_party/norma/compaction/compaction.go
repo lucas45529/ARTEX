@@ -22,7 +22,9 @@ package compaction
 
 import (
 	"context"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/norma/llm"
@@ -61,18 +63,23 @@ func (c *Config) defaults() {
 // deliberately excludes LS/MultiEdit/NotebookEdit.
 var compactableTools = map[string]bool{
 	"Read": true, "Bash": true, "Grep": true, "Glob": true,
-	"WebFetch": true, "WebSearch": true, "Edit": true, "Write": true,
-	"traffic_get": true, "traffic_blob": true, "get_worker_trace": true,
-	"node_detail": true, "list_assets": true, "ExecuteExtraTool": true,
-	"list_facts": true,
+	"WebFetch": true, "web_search": true, "Edit": true, "Write": true,
+	"TaskOutput": true, "shell_read": true, "shell_send": true,
+	"traffic_get": true, "traffic_blob": true, "traffic_search": true, "traffic_messages": true,
+	"get_worker_trace": true, "node_detail": true, "list_assets": true,
+	"ExecuteExtraTool": true, "list_facts": true, "list_findings": true,
+	"task_brief": true, "graph_overview": true, "red_kb_read": true,
+	"red_pipeline": true, "red_program": true, "red_authz_diff": true,
+	"red_browser_discovery": true,
 }
 
 const (
-	microClearedMessage   = "[Old tool result content cleared]" // == claude-code TIME_BASED_MC_CLEARED_MESSAGE
-	microKeepRecent       = 5                                   // == claude-code KEEP_RECENT (compactable results kept)
-	microBatchMin         = 6                                   // min newly stale results before clearing (KV-cache hysteresis)
-	toolResultGrowthGuess = 15000                               // == claude-code TOOL_RESULT_GROWTH_ESTIMATE
-	maxAutoCompactFails   = 3                                   // == claude-code MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
+	microClearedMessage      = "[Old tool result content cleared]" // == claude-code TIME_BASED_MC_CLEARED_MESSAGE
+	microKeepRecent          = 5                                   // == claude-code KEEP_RECENT (compactable results kept)
+	microBatchMin            = 6                                   // min newly stale results before clearing (KV-cache hysteresis)
+	defaultMicroThresholdCap = 40000                               // default cap on microThreshold (overridable via ARTEX_MICROCOMPACT_TOKENS)
+	toolResultGrowthGuess    = 15000                               // == claude-code TOOL_RESULT_GROWTH_ESTIMATE
+	maxAutoCompactFails      = 3                                   // == claude-code MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
 )
 
 // Compactor applies the strategy. Construct with New.
@@ -113,8 +120,20 @@ func (c *Compactor) buffer() int {
 		return 13000
 	}
 }
-func (c *Compactor) autoThreshold() int  { return c.effectiveWindow() - c.buffer() }
-func (c *Compactor) microThreshold() int { return c.effectiveWindow() * 6 / 10 }
+func (c *Compactor) autoThreshold() int { return c.effectiveWindow() - c.buffer() }
+
+func microThresholdCap() int {
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_MICROCOMPACT_TOKENS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultMicroThresholdCap
+}
+
+func (c *Compactor) microThreshold() int {
+	return min(c.effectiveWindow()*6/10, microThresholdCap())
+}
 
 // maxTurnGrowth == claude-code estimateMaxTurnGrowth: min(maxOutput,20000)+15000.
 func (c *Compactor) maxTurnGrowth() int { return c.reservedForSummary() + toolResultGrowthGuess }
@@ -189,9 +208,11 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 	// results accumulate (or tok reaches autoThreshold).
 	alreadyCleared, uncleared := c.microClearableCounts(msgs)
 	if uncleared > 0 && (tok >= c.autoThreshold() || alreadyCleared == 0 || uncleared >= microBatchMin) {
+		origMsgTokens := c.count(msgs, 0)
 		if out, changed := c.microCompact(msgs); changed {
+			overhead := max(0, tok-origMsgTokens)
 			msgs = out
-			tok = c.count(msgs, 0)
+			tok = c.count(msgs, 0) + overhead
 		}
 	}
 	// AutoCompact: at the threshold, or predictively if the next turn would overflow.

@@ -1,7 +1,9 @@
 package tool
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,7 +72,9 @@ func Capture(tc *ToolContext, s string) string {
 // the guard fails to re-cap already-large output; it never corrupts. The markers
 // are distinctive enough that this is vanishingly rare.
 func alreadyCaptured(s string) bool {
-	return strings.Contains(s, "<persisted-output>") || strings.Contains(s, "characters truncated]")
+	return strings.Contains(s, "<persisted-output>") ||
+		strings.Contains(s, "characters truncated]") ||
+		strings.Contains(s, "[Read truncated to fit the output limit")
 }
 
 // CaptureOnce is Capture with an idempotency guard: output a tool already ran
@@ -86,6 +90,119 @@ func CaptureOnce(tc *ToolContext, s string) string {
 		return s
 	}
 	return Capture(tc, s)
+}
+
+// captureFile bounds a tool's output stored on disk without loading large files
+// into memory. When the file fits within MaxOutput(tc), it returns the complete
+// content unchanged. Otherwise it reads only half bytes from the head and half
+// bytes from the tail directly from disk; if tc.OutputDir is set, it also
+// streams the full file to a spill file (output-*.txt) there first.
+func captureFile(tc *ToolContext, srcPath string) string {
+	if srcPath == "" {
+		return ""
+	}
+	fi, err := os.Stat(srcPath)
+	if err != nil {
+		return ""
+	}
+	max := maxOut(tc)
+	size := fi.Size()
+	if size <= int64(max) {
+		b, err := os.ReadFile(srcPath)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	half := max / 2
+	var head, tail string
+	if half > 0 {
+		hbuf := make([]byte, half)
+		if n, _ := io.ReadFull(f, hbuf); n > 0 {
+			hbuf = hbuf[:n]
+			head = string(hbuf[:runeSafeLen(hbuf, len(hbuf))])
+		}
+		tailOff := size - int64(half)
+		if tailOff < 0 {
+			tailOff = 0
+		}
+		if _, err := f.Seek(tailOff, io.SeekStart); err == nil {
+			tbuf := make([]byte, half)
+			if n, _ := io.ReadFull(f, tbuf); n > 0 {
+				tbuf = tbuf[:n]
+				tail = string(tbuf[runeSafeStart(tbuf):])
+			}
+		}
+	}
+
+	if tc != nil && tc.OutputDir != "" {
+		if path, copiedSize, lines, err := spillFile(tc.OutputDir, srcPath); err == nil {
+			return head + fmt.Sprintf(
+				"\n\n... <persisted-output>[Output too large: full %d bytes / %d lines. Full output saved to  %s </persisted-output> ...\n\n",
+				copiedSize, lines, path) + tail
+		}
+	}
+	return head + fmt.Sprintf("\n\n... [%d characters truncated] ...\n\n", size-int64(max)) + tail
+}
+
+func spillFile(dir, srcPath string) (string, int64, int, error) {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	defer src.Close()
+
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	// Spilled output can hold secrets (env dumps, tokens in logs): owner-only.
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return "", 0, 0, err
+	}
+	name := fmt.Sprintf("output-%d-%d.txt", time.Now().Unix(), spillSeq.Add(1))
+	dstPath := filepath.Join(abs, name)
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", 0, 0, err
+	}
+
+	buf := make([]byte, 32*1024)
+	var total int64
+	newlines := 0
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			newlines += bytes.Count(chunk, []byte{'\n'})
+			total += int64(n)
+			if _, werr := dst.Write(chunk); werr != nil {
+				_ = dst.Close()
+				_ = os.Remove(dstPath)
+				return "", 0, 0, werr
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			_ = dst.Close()
+			_ = os.Remove(dstPath)
+			return "", 0, 0, rerr
+		}
+	}
+	if err := dst.Close(); err != nil {
+		_ = os.Remove(dstPath)
+		return "", 0, 0, err
+	}
+	return dstPath, total, newlines + 1, nil
 }
 
 func spillOutput(dir, s string) (string, error) {

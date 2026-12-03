@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -378,9 +379,6 @@ func checkOpened(f *os.File) error {
 
 const confinedMaxLineLen = 2000
 
-// confinedReadOutputBonus mirrors the SDK Read tool's extra output budget.
-const confinedReadOutputBonus = 1000
-
 func runConfinedRead(w *workRoot, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	var in struct {
 		FilePath string `json:"file_path"`
@@ -473,20 +471,41 @@ func readFromRoot(r *workRoot, filePath, rel string, offset, limit int, tc *acto
 	return actool.Text(confinedReadCapture(tc, b.String(), start)), nil
 }
 
-// confinedReadCapture bounds Read's output like the SDK tool: it cuts at a line
-// boundary and tells the model the offset to continue from.
+// confinedReadCapture bounds Read's output strictly at <= actool.MaxOutput(tc):
+// it cuts at a line boundary (accounting for notice length) and tells the model
+// the offset to continue from.
 func confinedReadCapture(tc *actool.ToolContext, s string, start int) string {
-	limit := actool.MaxOutput(tc) + confinedReadOutputBonus
+	limit := actool.MaxOutput(tc)
 	if len(s) <= limit {
 		return s
 	}
-	head := s[:limit]
+	noticeFor := func(next int) string {
+		return fmt.Sprintf(
+			"\n... [Read truncated to fit the output limit. Continue reading the file with Read offset=%d (and an optional limit), or narrow with `sed -n`.] ...",
+			next,
+		)
+	}
+	maxNext := start + strings.Count(s[:limit], "\n") + 1
+	headBudget := limit - len(noticeFor(maxNext))
+	if headBudget <= 0 {
+		notice := noticeFor(start + 1)
+		if len(notice) > limit {
+			return notice[:limit]
+		}
+		return notice
+	}
+	head := s[:headBudget]
 	if cut := strings.LastIndexByte(head, '\n'); cut >= 0 {
 		head = s[:cut+1]
+	} else {
+		n := headBudget
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		head = s[:n]
 	}
 	next := start + strings.Count(head, "\n") + 1
-	return head + fmt.Sprintf(
-		"\n... [Read truncated to fit the output limit. Continue reading the file with Read offset=%d (and an optional limit), or narrow with Grep/`sed -n`.] ...", next)
+	return head + noticeFor(next)
 }
 
 // isBinaryData reports a NUL byte in the first chunk, the SDK's heuristic.

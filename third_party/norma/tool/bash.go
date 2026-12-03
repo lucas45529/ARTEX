@@ -125,7 +125,7 @@ func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeou
 			t.ID, t.OutputPath, t.ID)), nil
 	}
 
-	t, finished, output, err := tc.Tasks.RunForeground(ctx, spec, timeout)
+	t, finished, err := tc.Tasks.runForegroundWait(ctx, spec, timeout)
 	if err != nil {
 		if t != nil {
 			tc.Tasks.Forget(t.ID)
@@ -134,17 +134,18 @@ func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeou
 	}
 	if finished {
 		info, _ := tc.Tasks.Get(t.ID)
+		output := captureFile(tc, t.OutputPath)
 		tc.Tasks.Forget(t.ID)
 		if info.Status == TaskFailed {
 			if strings.TrimSpace(output) == "" {
 				output = "(no output)"
 			}
-			return Errorf(fmt.Sprintf("%s\n\n[exit code %d]", Capture(tc, output), info.ExitCode)), nil
+			return Errorf(fmt.Sprintf("%s\n\n[exit code %d]", output, info.ExitCode)), nil
 		}
 		if strings.TrimSpace(output) == "" {
 			output = "(command produced no output)"
 		}
-		return Text(Capture(tc, output)), nil
+		return Text(output), nil
 	}
 
 	// Timed out while still running.

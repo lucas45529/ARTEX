@@ -356,3 +356,111 @@ func countKey(env []string, key string) int {
 	}
 	return n
 }
+
+func TestBashForegroundLargeOutputPreservesHeadTailAndSpillFile(t *testing.T) {
+	m := newTestManager(t)
+	spillDir := t.TempDir()
+	tc := &ToolContext{Tasks: m, OutputDir: spillDir} // default MaxOutput = 30000
+
+	// Generate >35 KB output with distinct head (e.g. HTTP headers/CSRF) and tail markers.
+	res := runTC(t, NewBash(), tc, map[string]any{
+		"command": `printf 'HTTP/1.1 200 OK\nX-CSRF-Token: head-secret-token\n'; python3 -c 'print("M" * 40000)' 2>/dev/null || printf '%040000d\n' 0; printf 'TAIL_END_MARKER\n'`,
+	})
+	if res.IsError {
+		t.Fatalf("unexpected error: %q", res.Flatten())
+	}
+	out := res.Flatten()
+	if !strings.Contains(out, "HTTP/1.1 200 OK") || !strings.Contains(out, "X-CSRF-Token: head-secret-token") {
+		t.Fatalf("foreground Bash lost head content: %q", out[:min(len(out), 300)])
+	}
+	if !strings.Contains(out, "TAIL_END_MARKER") {
+		t.Fatalf("foreground Bash lost tail content: %q", out[max(0, len(out)-300):])
+	}
+	if !strings.Contains(out, "<persisted-output>") {
+		t.Fatalf("expected persisted-output spill notice, got %q", out)
+	}
+	if tasks := m.List(); len(tasks) != 0 {
+		t.Fatalf("foreground task should be forgotten, got %d", len(tasks))
+	}
+
+	// Verify the full >35 KB output was saved to spillDir before Forget deleted t.OutputPath.
+	spillPath := extractPointer(t, out)
+	body, err := os.ReadFile(spillPath)
+	if err != nil {
+		t.Fatalf("read spill file %s: %v", spillPath, err)
+	}
+	if len(body) <= 35000 {
+		t.Fatalf("expected >35KB full output in spill file, got %d bytes", len(body))
+	}
+	if !strings.Contains(string(body), "X-CSRF-Token: head-secret-token") || !strings.Contains(string(body), "TAIL_END_MARKER") {
+		t.Fatalf("spill file missing head or tail")
+	}
+
+	// CaptureOnce in the harness must not double-spill.
+	if again := CaptureOnce(tc, out); again != out {
+		t.Fatalf("CaptureOnce modified already-captured foreground Bash output")
+	}
+	if files, err := os.ReadDir(spillDir); err != nil || len(files) != 1 {
+		t.Fatalf("expected exactly 1 spill file in %s, got %d (err=%v)", spillDir, len(files), err)
+	}
+}
+
+func TestBashForegroundLargeOutputWithoutOutputDirPreservesHeadAndTail(t *testing.T) {
+	m := newTestManager(t)
+	tc := &ToolContext{Tasks: m, MaxOutputChars: 1000}
+	res := runTC(t, NewBash(), tc, map[string]any{
+		"command": `printf 'HEAD_MARKER\n'; printf '%05000d\n' 0; printf 'TAIL_MARKER\n'`,
+	})
+	if res.IsError {
+		t.Fatalf("unexpected error: %q", res.Flatten())
+	}
+	out := res.Flatten()
+	if !strings.Contains(out, "HEAD_MARKER") || !strings.Contains(out, "TAIL_MARKER") {
+		t.Fatalf("expected both HEAD_MARKER and TAIL_MARKER, got %q", out)
+	}
+	if !strings.Contains(out, "characters truncated]") {
+		t.Fatalf("expected truncation notice, got %q", out)
+	}
+	if again := CaptureOnce(tc, out); again != out {
+		t.Fatalf("CaptureOnce re-truncated output")
+	}
+}
+
+func TestBashForegroundWithinLimitReturnsUnchanged(t *testing.T) {
+	m := newTestManager(t)
+	spillDir := t.TempDir()
+	tc := &ToolContext{Tasks: m, OutputDir: spillDir, MaxOutputChars: 1000}
+	res := runTC(t, NewBash(), tc, map[string]any{
+		"command": `printf 'EXACT_SMALL_OUT\n'`,
+	})
+	if res.IsError {
+		t.Fatalf("unexpected error: %q", res.Flatten())
+	}
+	if got := res.Flatten(); got != "EXACT_SMALL_OUT\n" {
+		t.Fatalf("got %q, want %q", got, "EXACT_SMALL_OUT\n")
+	}
+	if files, err := os.ReadDir(spillDir); err != nil || len(files) != 0 {
+		t.Fatalf("expected 0 spill files, got %d (err=%v)", len(files), err)
+	}
+}
+
+func TestBashForegroundLargeFailedCommandPreservesExitAndSpill(t *testing.T) {
+	m := newTestManager(t)
+	spillDir := t.TempDir()
+	tc := &ToolContext{Tasks: m, OutputDir: spillDir, MaxOutputChars: 1000}
+	res := runTC(t, NewBash(), tc, map[string]any{
+		"command": `printf 'FAIL_HEAD\n'; printf '%05000d\n' 0; printf 'FAIL_TAIL\n'; exit 2`,
+	})
+	if !res.IsError {
+		t.Fatalf("expected error result for exit 2")
+	}
+	out := res.Flatten()
+	if !strings.Contains(out, "FAIL_HEAD") || !strings.Contains(out, "FAIL_TAIL") || !strings.Contains(out, "[exit code 2]") {
+		t.Fatalf("failed foreground Bash lost head/tail/exit: %q", out)
+	}
+	spillPath := extractPointer(t, out)
+	body, err := os.ReadFile(spillPath)
+	if err != nil || !strings.Contains(string(body), "FAIL_HEAD") || !strings.Contains(string(body), "FAIL_TAIL") {
+		t.Fatalf("spill file incomplete (err=%v)", err)
+	}
+}
