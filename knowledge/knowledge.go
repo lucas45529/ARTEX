@@ -161,24 +161,48 @@ func (p *Pack) Lookup(source, id string) (Entry, bool) {
 	return s.entries[i], true
 }
 
-// Search returns up to limit matches for query in one source and the total
-// number of matches before the limit. An exact id wins and returns one entry.
-func (p *Pack) Search(source, query string, limit int) ([]Entry, int, error) {
+// Search returns up to limit matches for query in one source (or "all" / "" for
+// all sources) and the total number of matches before the limit. An exact id
+// wins and returns its match(es).
+func (p *Pack) Search(sourceName, query string, limit int) ([]Entry, int, error) {
 	if p == nil {
 		return nil, 0, fmt.Errorf("knowledge pack is not loaded")
 	}
-	s, ok := p.sources[strings.ToLower(strings.TrimSpace(source))]
-	if !ok {
-		return nil, 0, fmt.Errorf("unknown knowledge source %q (valid: %s)", source, strings.Join(p.names, ", "))
+	srcKey := strings.ToLower(strings.TrimSpace(sourceName))
+	var targetSources []*source
+	if srcKey == "" || srcKey == "all" {
+		targetSources = make([]*source, 0, len(p.names))
+		for _, name := range p.names {
+			if s, ok := p.sources[name]; ok {
+				targetSources = append(targetSources, s)
+			}
+		}
+		if len(targetSources) == 0 {
+			return nil, 0, fmt.Errorf("knowledge pack has no sources")
+		}
+	} else {
+		s, ok := p.sources[srcKey]
+		if !ok {
+			return nil, 0, fmt.Errorf("unknown knowledge source %q (valid: %s, all)", sourceName, strings.Join(p.names, ", "))
+		}
+		targetSources = []*source{s}
 	}
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return nil, 0, fmt.Errorf("query is required")
 	}
-	if i, ok := s.byID[strings.ToUpper(q)]; ok {
-		return []Entry{s.entries[i]}, 1, nil
+	upperQ := strings.ToUpper(q)
+	var exact []Entry
+	for _, s := range targetSources {
+		if i, ok := s.byID[upperQ]; ok {
+			exact = append(exact, s.entries[i])
+		}
 	}
-	tokens := strings.Fields(strings.ToLower(q))
+	if len(exact) > 0 {
+		return exact, len(exact), nil
+	}
+	lowerQuery := strings.ToLower(q)
+	tokens := tokenizeQuery(lowerQuery)
 	if len(tokens) == 0 {
 		return nil, 0, fmt.Errorf("query is required")
 	}
@@ -187,27 +211,14 @@ func (p *Pack) Search(source, query string, limit int) ([]Entry, int, error) {
 		score int
 	}
 	hits := make([]hit, 0, 16)
-	lowerQuery := strings.ToLower(q)
-	for _, e := range s.entries {
-		hay := strings.ToLower(strings.Join([]string{
-			e.ID, e.Name, strings.Join(e.Category, " "), e.Status, e.Description,
-		}, " "))
-		if !containsAll(hay, tokens) {
-			continue
+	for _, s := range targetSources {
+		for _, e := range s.entries {
+			score := scoreEntry(e, lowerQuery, tokens)
+			if score <= 0 {
+				continue
+			}
+			hits = append(hits, hit{entry: e, score: score})
 		}
-		score := 1
-		name := strings.ToLower(e.Name)
-		id := strings.ToLower(e.ID)
-		switch {
-		case strings.HasPrefix(name, lowerQuery):
-			score += 4
-		case strings.Contains(name, lowerQuery):
-			score += 3
-		}
-		if strings.HasPrefix(id, lowerQuery) {
-			score += 2
-		}
-		hits = append(hits, hit{entry: e, score: score})
 	}
 	sort.SliceStable(hits, func(i, j int) bool {
 		if hits[i].score != hits[j].score {
@@ -232,11 +243,80 @@ func (p *Pack) Search(source, query string, limit int) ([]Entry, int, error) {
 	return out, total, nil
 }
 
-func containsAll(hay string, tokens []string) bool {
-	for _, token := range tokens {
-		if !strings.Contains(hay, token) {
-			return false
+func tokenizeQuery(lowerQuery string) []string {
+	rawTokens := strings.Fields(lowerQuery)
+	tokens := make([]string, 0, len(rawTokens))
+	seen := make(map[string]struct{}, len(rawTokens))
+	for _, raw := range rawTokens {
+		tok := strings.Trim(raw, `,;:!?()[]{}"'`)
+		if tok == "" {
+			continue
+		}
+		if _, ok := seen[tok]; ok {
+			continue
+		}
+		seen[tok] = struct{}{}
+		tokens = append(tokens, tok)
+	}
+	return tokens
+}
+
+func scoreEntry(e Entry, lowerQuery string, tokens []string) int {
+	id := strings.ToLower(e.ID)
+	name := strings.ToLower(e.Name)
+	meta := strings.ToLower(strings.Join(e.Category, " ") + " " + e.Status)
+	desc := strings.ToLower(e.Description)
+
+	matchedTokens := 0
+	fieldScore := 0
+	for _, tok := range tokens {
+		inID := strings.Contains(id, tok)
+		inName := strings.Contains(name, tok)
+		inMeta := strings.Contains(meta, tok)
+		inDesc := strings.Contains(desc, tok)
+		if !inID && !inName && !inMeta && !inDesc {
+			continue
+		}
+		matchedTokens++
+		if inID {
+			fieldScore += 20
+		}
+		if inName {
+			fieldScore += 15
+		}
+		if inMeta {
+			fieldScore += 5
+		}
+		if inDesc {
+			fieldScore += 2
 		}
 	}
-	return true
+	if matchedTokens == 0 {
+		return 0
+	}
+
+	score := matchedTokens*100 + fieldScore
+	if matchedTokens == len(tokens) {
+		if len(tokens) > 1 {
+			score += 500
+		}
+		if strings.HasPrefix(id, lowerQuery) {
+			score += 30
+		}
+		switch {
+		case name == lowerQuery:
+			score += 40
+		case strings.HasPrefix(name, lowerQuery):
+			score += 30
+		case strings.Contains(name, lowerQuery):
+			score += 20
+		}
+		if strings.Contains(meta, lowerQuery) {
+			score += 10
+		}
+		if strings.Contains(desc, lowerQuery) {
+			score += 5
+		}
+	}
+	return score
 }
