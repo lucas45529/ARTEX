@@ -16,12 +16,15 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 // S1 receipt check. A finding is verified only when a proof/verification
-// traffic body is bound, the agent declared POE L3 or higher, and every quote
-// appears verbatim (after whitespace normalization) in one of those response
-// bodies. Anything else is unverified, blocked or not_assessed, with a note.
+// traffic snapshot is bound, the agent declared POE L3 or higher, and every
+// quote appears verbatim (after whitespace normalization) in one of those
+// response heads (status line / headers) or decoded response bodies. Anything
+// else is unverified, blocked or not_assessed, with a note.
 
 const (
 	verificationMinPOE        = 3
@@ -30,10 +33,11 @@ const (
 	verificationNoteQuoteLen  = 60
 )
 
-// boundBody is one bound response body, read through the evidence store and
-// normalized for the substring check.
+// boundBody is one bound response (head + decoded body), read through the
+// evidence store and normalized for the substring check.
 type boundBody struct {
-	text      string // whitespace-normalized text (only when !nonText)
+	text      string // whitespace-normalized body text (only when !nonText)
+	head      string // whitespace-normalized status line and response headers
 	truncated bool   // body was longer than verificationReadCap
 	nonText   bool   // binary or non-UTF-8 content: never claimed as a match
 }
@@ -45,10 +49,10 @@ func normalizeEvidenceText(s string) string {
 }
 
 // decodeEvidenceBody undoes the HTTP Content-Encoding declared in respHead on a
-// captured response body, returning at most limit decoded bytes. Only identity
-// and one layer of gzip or deflate are handled. Any other coding, a stacked
-// coding or a stream that does not decode is an error: the raw bytes are never
-// returned in place of a failed decode.
+// captured response body, returning at most limit decoded bytes. Identity and
+// one layer of gzip, deflate, br, or zstd are handled. Any other coding, a
+// stacked coding or a stream that does not decode is an error: the raw bytes
+// are never returned in place of a failed decode.
 func decodeEvidenceBody(respHead string, raw []byte, limit int) (out []byte, truncated bool, err error) {
 	coding := ""
 	for _, line := range strings.Split(respHead, "\n") {
@@ -59,7 +63,7 @@ func decodeEvidenceBody(respHead string, raw []byte, limit int) (out []byte, tru
 		for _, v := range strings.Split(value, ",") {
 			switch v = strings.ToLower(strings.TrimSpace(v)); v {
 			case "", "identity":
-			case "gzip", "deflate":
+			case "gzip", "deflate", "br", "zstd":
 				if coding != "" {
 					return nil, false, fmt.Errorf("unsupported content-encoding: more than one compressed layer")
 				}
@@ -75,13 +79,34 @@ func decodeEvidenceBody(respHead string, raw []byte, limit int) (out []byte, tru
 	var zr io.Reader
 	switch {
 	case coding == "gzip":
-		zr, err = gzip.NewReader(bytes.NewReader(raw))
+		var gr *gzip.Reader
+		gr, err = gzip.NewReader(bytes.NewReader(raw))
+		if err == nil {
+			defer gr.Close()
+			zr = gr
+		}
+	case coding == "br":
+		zr = brotli.NewReader(bytes.NewReader(raw))
+	case coding == "zstd":
+		var dec *zstd.Decoder
+		dec, err = zstd.NewReader(bytes.NewReader(raw), zstd.WithDecoderConcurrency(1))
+		if err == nil {
+			defer dec.Close()
+			zr = dec
+		}
 	case len(raw) >= 2 && raw[0]&0x0f == 8 && raw[0]>>4 <= 7 && (uint(raw[0])<<8|uint(raw[1]))%31 == 0:
 		// HTTP "deflate" is the zlib format (RFC 9110); some servers send a bare
 		// deflate stream instead, told apart by the zlib header.
-		zr, err = zlib.NewReader(bytes.NewReader(raw))
+		var zlr io.ReadCloser
+		zlr, err = zlib.NewReader(bytes.NewReader(raw))
+		if err == nil {
+			defer zlr.Close()
+			zr = zlr
+		}
 	default:
-		zr = flate.NewReader(bytes.NewReader(raw))
+		fr := flate.NewReader(bytes.NewReader(raw))
+		defer fr.Close()
+		zr = fr
 	}
 	if err == nil {
 		out, err = io.ReadAll(io.LimitReader(zr, int64(limit)+1))
@@ -108,7 +133,9 @@ func readBoundResponse(store *evidence.Store, snap db.TrafficEvidenceSnapshot) (
 	if err != nil {
 		return boundBody{}, err
 	}
-	var bb boundBody
+	bb := boundBody{
+		head: normalizeEvidenceText(snap.RespHead),
+	}
 	if len(raw) > verificationReadCap {
 		bb.truncated = true
 		raw = raw[:verificationReadCap]
@@ -142,8 +169,12 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	if err != nil {
 		return db.VerificationNotAssessed, "binding read error: " + err.Error()
 	}
+	return assessTrafficVerification(s.evidenceStore(), tr.Bindings, poe, quotes)
+}
+
+func assessTrafficVerification(store *evidence.Store, bindings []db.FindingTrafficBinding, poe int, quotes []string) (status, note string) {
 	var proofs []db.FindingTrafficBinding
-	for _, b := range tr.Bindings {
+	for _, b := range bindings {
 		if b.Role == "proof" || b.Role == "verification" {
 			proofs = append(proofs, b)
 		}
@@ -166,7 +197,6 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	if len(checked) == 0 {
 		return db.VerificationUnverified, "evidence quote too short"
 	}
-	store := s.evidenceStore()
 	bodies := make([]boundBody, 0, len(proofs))
 	for _, b := range proofs {
 		bb, err := readBoundResponse(store, b.Snapshot)
@@ -178,7 +208,7 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	}
 	for _, q := range checked {
 		nq := normalizeEvidenceText(q)
-		if nq != "" && quoteInBodies(nq, bodies) {
+		if nq != "" && quoteInEvidence(nq, bodies) {
 			continue
 		}
 		for _, bb := range bodies {
@@ -203,6 +233,19 @@ func quoteInBodies(nq string, bodies []boundBody) bool {
 		}
 	}
 	return false
+}
+
+func quoteInHeads(nq string, bodies []boundBody) bool {
+	for _, bb := range bodies {
+		if strings.Contains(bb.head, nq) {
+			return true
+		}
+	}
+	return false
+}
+
+func quoteInEvidence(nq string, bodies []boundBody) bool {
+	return quoteInBodies(nq, bodies) || quoteInHeads(nq, bodies)
 }
 
 // shortQuote returns the first verificationNoteQuoteLen runes of the trimmed
