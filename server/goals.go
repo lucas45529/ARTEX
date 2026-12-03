@@ -44,11 +44,24 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	}
 }
 
+var fingerprintLaunchWait = 2500 * time.Millisecond
+
 func (s *Server) startTaskEngine(t *Task) {
 	ctx := s.engine.execContextFor(s.ctx, t.ID)
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
+	// Run target fingerprinting concurrently with goal decomposition (or join the
+	// in-flight run started in launchTask) and wait up to 2.5s before starting
+	// the engine so Round 1 of the planner consistently sees target_fingerprint.
+	fpDone := s.fingerprintTaskAsync(t, "")
+	defer func() {
+		select {
+		case <-fpDone:
+			s.clearFingerprintTask(t)
+		default:
+		}
+	}()
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: "round 0 goal decomposition"})
 	emit := func(r db.Activity) { s.engine.emitActivity(t, r) }
@@ -99,6 +112,10 @@ func (s *Server) startTaskEngine(t *Task) {
 		}
 		s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "text", Summary: summary})
 	}
+	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
+		return
+	}
+	waitFingerprintDone(ctx, fpDone, fingerprintLaunchWait)
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
