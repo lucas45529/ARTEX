@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -13,6 +14,13 @@ import (
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+)
+
+const (
+	sweepWrapUpTimeout         = 90 * time.Second
+	sweepWrapUpMaxToolUses     = 8
+	sweepWrapUpMaxProbingCalls = 1
+	sweepWrapUpPrompt          = "[STEERING WARNING: Value sweep loop detected] Repeated probes to the same route returned identical HTTP responses across different inputs. STOP brute-forcing and DO NOT run any further probes, Bash, or WebFetch requests on that route. Immediately persist all discovered partial facts, assets, and verified findings now using record_fact, insert_assets, and report_finding, then provide a brief final summary."
 )
 
 // captureRun drives one agent turn-to-completion over Session.Prompt and emits a
@@ -86,111 +94,208 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 
 	var finalText string
 	var rerr error
-	for ev, err := range s.Prompt(ctx, input) {
-		if err != nil {
-			flush()
-			if ctx.Err() != nil { // engine/user cancellation, not a provider failure
-				sum, detail := terminalText(ctx, &harness.Terminal{Reason: reason, Err: ctx.Err()}, lastTool)
-				rec(activityWithUsage(db.Activity{Kind: "result", IsError: false, Summary: firstLine(sum, 400), Detail: detail}, lastUsage))
-				return finalText, reason, ctx.Err()
-			}
-			rec(activityWithUsage(db.Activity{Kind: "result", IsError: true, Summary: "execution error: " + err.Error(), Detail: err.Error()}, lastUsage))
-			return finalText, reason, err
+
+	runPhase := func(phaseInput string, inWrapUp bool) (enterWrapUp bool, finished bool) {
+		phaseParent := ctx
+		var stopTimeout context.CancelFunc
+		if inWrapUp {
+			phaseParent, stopTimeout = context.WithTimeout(ctx, sweepWrapUpTimeout)
+			defer stopTimeout()
 		}
-		switch ev.Kind {
-		case harness.KindToolUse:
-			if ev.ToolUse == nil {
-				continue
+		phaseCtx, cancelPhase := context.WithCancelCause(phaseParent)
+		defer cancelPhase(nil)
+
+		var sweepSteered bool
+		var wrapHardFail bool
+		var pollTriggered bool
+		var wrapToolUses int
+		var wrapProbingCalls int
+
+		for ev, err := range s.Prompt(phaseCtx, phaseInput) {
+			if err != nil {
+				flush()
+				if ctx.Err() != nil { // engine/user cancellation, not a provider failure
+					sum, detail := terminalText(ctx, &harness.Terminal{Reason: reason, Err: ctx.Err()}, lastTool)
+					rec(activityWithUsage(db.Activity{Kind: "result", IsError: false, Summary: firstLine(sum, 400), Detail: detail}, lastUsage))
+					rerr = ctx.Err()
+					return false, true
+				}
+				if sweepSteered && !inWrapUp {
+					return true, false
+				}
+				if pollTriggered {
+					rerr = ErrPollLoopDetected
+					return false, true
+				}
+				if inWrapUp && (wrapHardFail || errors.Is(context.Cause(phaseCtx), ErrSweepLoopDetected) || errors.Is(err, context.DeadlineExceeded)) {
+					rec(activityWithUsage(db.Activity{
+						Kind:    "result",
+						IsError: true,
+						Summary: firstLine(ErrSweepLoopDetected.Error(), 400),
+						Detail:  ErrSweepLoopDetected.Error(),
+					}, lastUsage))
+					rerr = ErrSweepLoopDetected
+					return false, true
+				}
+				rec(activityWithUsage(db.Activity{Kind: "result", IsError: true, Summary: "execution error: " + err.Error(), Detail: err.Error()}, lastUsage))
+				rerr = err
+				return false, true
 			}
-			intercept.TouchStatefulHeartbeat(ctx)
-			flush()
-			toolNames[ev.ToolUse.ID] = ev.ToolUse.Name
-			in := string(ev.ToolUse.Input)
-			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
-			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
-			pollDet.onToolUse(ev.ToolUse.ID, ev.ToolUse.Name, in)
-			gateDet.onToolUse(ev.ToolUse.ID, ev.ToolUse.Name, in)
-			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,
-				Summary: ev.ToolUse.Name + " " + firstLine(in, 200), Detail: in})
-		case harness.KindToolResult:
-			if ev.ToolResult == nil {
-				continue
-			}
-			intercept.TouchStatefulHeartbeat(ctx)
-			flush()
-			out := blocksText(ev.ToolResult.Content)
-			lastTool.done(ev.ToolResult.ToolUseID)
-			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
-			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
-				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
-			if gRecs, sweepDetected := gateDet.onToolResultMulti(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError); len(gRecs) > 0 || sweepDetected {
-				if gateHooks.RecordGateConstant != nil {
-					for _, gRec := range gRecs {
-						if fid, rerr := gateHooks.RecordGateConstant(gRec); rerr == nil && fid > 0 {
+			switch ev.Kind {
+			case harness.KindToolUse:
+				if ev.ToolUse == nil {
+					continue
+				}
+				intercept.TouchStatefulHeartbeat(ctx)
+				flush()
+				toolNames[ev.ToolUse.ID] = ev.ToolUse.Name
+				in := string(ev.ToolUse.Input)
+				lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
+				auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
+				pollDet.onToolUse(ev.ToolUse.ID, ev.ToolUse.Name, in)
+				gateDet.onToolUse(ev.ToolUse.ID, ev.ToolUse.Name, in)
+				if inWrapUp {
+					wrapToolUses++
+					if ev.ToolUse.Name == "Bash" || ev.ToolUse.Name == "WebFetch" {
+						wrapProbingCalls++
+					}
+				}
+				rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,
+					Summary: ev.ToolUse.Name + " " + firstLine(in, 200), Detail: in})
+			case harness.KindToolResult:
+				if ev.ToolResult == nil {
+					continue
+				}
+				intercept.TouchStatefulHeartbeat(ctx)
+				flush()
+				out := blocksText(ev.ToolResult.Content)
+				lastTool.done(ev.ToolResult.ToolUseID)
+				auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
+				rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
+					IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
+				if gRecs, sweepDetected := gateDet.onToolResultMulti(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError); len(gRecs) > 0 || sweepDetected {
+					if gateHooks.RecordGateConstant != nil {
+						for _, gRec := range gRecs {
+							if fid, recErr := gateHooks.RecordGateConstant(gRec); recErr == nil && fid > 0 {
+								rec(db.Activity{
+									Kind:    "text",
+									Summary: fmt.Sprintf("Recorded gate_constant fact #%d on %s%s (HTTP %d across %d probes)", fid, gRec.Host, gRec.Path, gRec.Status, gRec.SampleCount),
+								})
+							}
+						}
+					}
+					if sweepDetected {
+						if !inWrapUp && !sweepSteered {
+							// First breach: steer into graceful wrap-up/settlement write-back
+							// instead of hard-cancelling mid-flight and losing unsaved evidence.
+							sweepSteered = true
 							rec(db.Activity{
 								Kind:    "text",
-								Summary: fmt.Sprintf("Recorded gate_constant fact #%d on %s%s (HTTP %d across %d probes)", fid, gRec.Host, gRec.Path, gRec.Status, gRec.SampleCount),
+								Summary: "Value sweep loop detected; steering session to wrap up and persist partial evidence",
 							})
+							cancelPhase(ErrSweepLoopDetected)
+							continue
+						}
+						if inWrapUp && !wrapHardFail {
+							wrapHardFail = true
+							cancelPoll(ErrSweepLoopDetected)
+							cancelPhase(ErrSweepLoopDetected)
+							continue
 						}
 					}
 				}
-				if sweepDetected {
+				if inWrapUp && !wrapHardFail && (wrapProbingCalls > sweepWrapUpMaxProbingCalls || wrapToolUses >= sweepWrapUpMaxToolUses) {
+					wrapHardFail = true
 					cancelPoll(ErrSweepLoopDetected)
-					return finalText, reason, ErrSweepLoopDetected
+					cancelPhase(ErrSweepLoopDetected)
+					continue
 				}
-			}
-			if pollDet.onToolResult(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError) {
-				cancelPoll(ErrPollLoopDetected)
-				return finalText, reason, ErrPollLoopDetected
-			}
-		case harness.KindText:
-			addDelta("text", ev.Text)
-		case harness.KindThinking:
-			addDelta("thinking", ev.Text)
-		case harness.KindUsage:
-			// live cumulative token usage (per model turn). Emitted as a non-rendered
-			// "usage" activity carrying only the token fields; the UI uses the latest
-			// one for a running session's live token count. Don't flush() here — the
-			// buffered final-answer text must stay for the KindResult de-dup.
-			if ev.Usage != nil {
-				u := *ev.Usage
-				lastUsage = &u
-				rec(db.Activity{Kind: "usage",
-					InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
-					CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
-			}
-		case harness.KindResult:
-			if ev.Terminal != nil {
-				if ev.Terminal.Reason != harness.ReasonAbortedStreaming {
-					sidequestion.Finish(ctx, ev.Terminal.Messages)
+				if pollDet.onToolResult(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError) {
+					pollTriggered = true
+					cancelPoll(ErrPollLoopDetected)
+					rerr = ErrPollLoopDetected
+					return false, true
 				}
-				finalText = ev.Terminal.Text
-				reason = ev.Terminal.Reason
-				// the buffered tail text usually equals Terminal.Text (final answer);
-				// drop it to avoid a duplicate record, the result row carries it.
-				if tkind == "text" && strings.TrimSpace(tbuf.String()) == strings.TrimSpace(ev.Terminal.Text) {
-					tbuf.Reset()
-					tkind = ""
+			case harness.KindText:
+				addDelta("text", ev.Text)
+			case harness.KindThinking:
+				addDelta("thinking", ev.Text)
+			case harness.KindUsage:
+				// live cumulative token usage (per model turn). Emitted as a non-rendered
+				// "usage" activity carrying only the token fields; the UI uses the latest
+				// one for a running session's live token count. Don't flush() here — the
+				// buffered final-answer text must stay for the KindResult de-dup.
+				if ev.Usage != nil {
+					u := *ev.Usage
+					lastUsage = &u
+					rec(db.Activity{Kind: "usage",
+						InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
+						CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
 				}
-				flush() // flush any trailing thinking / non-final text
-				sum, detail := ev.Terminal.Text, ev.Terminal.Text
-				if sum == "" || ev.Terminal.Reason == harness.ReasonAbortedTools || ev.Terminal.Reason == harness.ReasonAbortedStreaming {
-					sum, detail = terminalText(ctx, ev.Terminal, lastTool)
-				}
-				u := ev.Terminal.Usage // cumulative token usage for this session
-				code, _, _, hasAbort := AbortReason(ctx)
-				isErr := ev.Terminal.Err != nil && !(hasAbort && code == "operator_handoff")
-				rec(db.Activity{Kind: "result", IsError: isErr,
-					Summary: firstLine(sum, 400), Detail: detail,
-					InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
-					CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
-				if ev.Terminal.Err != nil {
-					rerr = ev.Terminal.Err
+			case harness.KindResult:
+				if ev.Terminal != nil {
+					if sweepSteered && !inWrapUp && ctx.Err() == nil {
+						u := ev.Terminal.Usage
+						lastUsage = &u
+						if ev.Terminal.Text != "" {
+							finalText = ev.Terminal.Text
+						}
+						tbuf.Reset()
+						tkind = ""
+						return true, false
+					}
+					if ev.Terminal.Reason != harness.ReasonAbortedStreaming {
+						sidequestion.Finish(ctx, ev.Terminal.Messages)
+					}
+					if ev.Terminal.Text != "" || !inWrapUp {
+						finalText = ev.Terminal.Text
+					}
+					reason = ev.Terminal.Reason
+					// the buffered tail text usually equals Terminal.Text (final answer);
+					// drop it to avoid a duplicate record, the result row carries it.
+					if tkind == "text" && strings.TrimSpace(tbuf.String()) == strings.TrimSpace(ev.Terminal.Text) {
+						tbuf.Reset()
+						tkind = ""
+					}
+					flush() // flush any trailing thinking / non-final text
+					sum, detail := ev.Terminal.Text, ev.Terminal.Text
+					if sum == "" || ev.Terminal.Reason == harness.ReasonAbortedTools || ev.Terminal.Reason == harness.ReasonAbortedStreaming {
+						sum, detail = terminalText(ctx, ev.Terminal, lastTool)
+					}
+					u := ev.Terminal.Usage // cumulative token usage for this session
+					code, _, _, hasAbort := AbortReason(ctx)
+					isErr := ev.Terminal.Err != nil && !(hasAbort && code == "operator_handoff")
+					if inWrapUp && wrapHardFail {
+						isErr = true
+						sum = firstLine(ErrSweepLoopDetected.Error(), 400)
+						detail = ErrSweepLoopDetected.Error()
+					}
+					rec(db.Activity{Kind: "result", IsError: isErr,
+						Summary: firstLine(sum, 400), Detail: detail,
+						InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
+						CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
+					if inWrapUp {
+						if wrapHardFail || ev.Terminal.Err != nil {
+							rerr = ErrSweepLoopDetected
+						} else {
+							reason = harness.ReasonMaxTurns
+						}
+					} else if ev.Terminal.Err != nil {
+						rerr = ev.Terminal.Err
+					}
 				}
 			}
 		}
+		flush() // safety: any unflushed text if the stream ended without KindResult
+		if sweepSteered && !inWrapUp && ctx.Err() == nil {
+			return true, false
+		}
+		return false, true
 	}
-	flush() // safety: any unflushed text if the stream ended without KindResult
+
+	if enterWrapUp, finished := runPhase(input, false); !finished && enterWrapUp && ctx.Err() == nil {
+		runPhase(sweepWrapUpPrompt, true)
+	}
 	return finalText, reason, rerr
 }
 

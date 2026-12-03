@@ -1,11 +1,21 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"iter"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/permission"
+	"github.com/Autumn-27/norma/tool"
 )
 
 func TestGateConstantDetectionAndIntentGuard(t *testing.T) {
@@ -190,10 +200,25 @@ func TestGateConstantCTFGoalAutoEnablesStrictWithoutEnv(t *testing.T) {
 	if !ctfTS.isGateConstantStrict() {
 		t.Fatalf("expected CTF goal task to auto-enable strict gate_constant mode")
 	}
-	// Sweep without hypothesis_id rejected; non-sweep allowed.
+	// Initial exploratory sweep intent before any gate_constant exists on the host/route is allowed;
+	// after a gate_constant is recorded on the host, sweep without hypothesis_id is rejected.
 	res, err := ctfTS.addIntent().Call(t.Context(), json.RawMessage(`{"summary":"Sweep X-Estate-Peer values on https://edge.lab.local/api/v1/upload"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("expected initial exploratory sweep allowed before gate_constant, got err=%v res=%s", err, res.Flatten())
+	}
+	if _, recErr := RecordGateConstantFact(ctfStore, 0, GateConstantRecord{
+		Host:        "edge.lab.local",
+		Path:        "/api/v1/upload",
+		Status:      403,
+		Length:      31,
+		BodyHash:    "h1",
+		SampleCount: 5,
+	}); recErr != nil {
+		t.Fatal(recErr)
+	}
+	res, err = ctfTS.addIntent().Call(t.Context(), json.RawMessage(`{"summary":"Sweep X-Estate-Peer values on https://edge.lab.local/api/v1/other"}`), nil)
 	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "hypothesis_id") {
-		t.Fatalf("expected CTF auto-strict rejection for sweep without hypothesis_id, got err=%v res=%s", err, res.Flatten())
+		t.Fatalf("expected CTF auto-strict rejection for sweep without hypothesis_id after host gate_constant, got err=%v res=%s", err, res.Flatten())
 	}
 	res, err = ctfTS.addIntent().Call(t.Context(), json.RawMessage(`{"summary":"Inspect https://edge.lab.local/docs"}`), nil)
 	if err != nil || res.IsError {
@@ -455,4 +480,531 @@ func TestGateConstantLatencyBucketPreventsTimeBasedBlindMisclassification(t *tes
 			t.Fatalf("expected deferred WebFetch probes via ExecuteExtraTool to record gate_constant, got %+v", emitted)
 		}
 	})
+}
+
+func TestGateConstantMethodPathAndParamKeyIsolation(t *testing.T) {
+	t.Run("different_methods_and_param_sets_on_same_path_do_not_collide", func(t *testing.T) {
+		det := newGateConstantDetector(GateConstantHooks{})
+		cmds := []string{
+			`{"command":"curl -si https://api.lab.local/api/login"}`,
+			`{"command":"curl -si -X POST -d '{\"username\":\"a\",\"password\":\"1\"}' https://api.lab.local/api/login"}`,
+			`{"command":"curl -si --request PUT -d '{\"username\":\"b\",\"password\":\"2\"}' https://api.lab.local/api/login"}`,
+			`{"command":"curl -si -X POST -d '{\"email\":\"c\",\"otp\":\"3\"}' https://api.lab.local/api/login"}`,
+			`{"command":"curl -si -X POST -d 'user=d&token=4' https://api.lab.local/api/login"}`,
+			`{"command":"python3 -c \"import requests; requests.patch('https://api.lab.local/api/login', json={'role':'admin'})\""}`,
+			`{"command":"curl -si https://api.lab.local/api/login?next=/home"}`,
+			`{"command":"curl -si https://api.lab.local/api/login?redirect=/admin"}`,
+		}
+		for i, cmd := range cmds {
+			id := "m" + itoa(int64(i+1))
+			det.onToolUse(id, "Bash", cmd)
+			rec, sweep := det.onToolResult(id, "HTTP/1.1 403 Forbidden\r\n\r\n{\"error\":\"forbidden\"}", false)
+			if rec != nil || sweep {
+				t.Fatalf("different method/param set %d (%s) falsely collided into rec=%+v sweep=%v", i+1, cmd, rec, sweep)
+			}
+		}
+	})
+
+	t.Run("graphql_distinct_param_sets_do_not_collide_while_same_params_still_detect", func(t *testing.T) {
+		det := newGateConstantDetector(GateConstantHooks{})
+		// Alternating query-only vs query+variables+operationName on /graphql must stay isolated.
+		for i := 1; i <= 4; i++ {
+			idA := "gqa" + itoa(int64(i))
+			det.onToolUse(idA, "Bash", `{"command":"curl -si -X POST -d '{\"query\":\"{user(id:`+itoa(int64(i))+`){id}}\"}' https://api.lab.local/graphql"}`)
+			if rec, sweep := det.onToolResult(idA, "HTTP/1.1 403 Forbidden\r\n\r\nlocked", false); rec != nil || sweep {
+				t.Fatalf("unexpected collision on query-only graphql probe %d", i)
+			}
+			idB := "gqb" + itoa(int64(i))
+			det.onToolUse(idB, "Bash", `{"command":"curl -si -X POST -d '{\"query\":\"{node}\",\"variables\":{\"id\":`+itoa(int64(i))+`}}' https://api.lab.local/graphql"}`)
+			if rec, sweep := det.onToolResult(idB, "HTTP/1.1 403 Forbidden\r\n\r\nlocked", false); rec != nil || sweep {
+				t.Fatalf("unexpected collision on query+variables graphql probe %d", i)
+			}
+		}
+		// 5th query-only probe hits threshold=5 for (POST, /graphql, "query")!
+		det.onToolUse("gqa5", "Bash", `{"command":"curl -si -X POST -d '{\"query\":\"{user(id:5){id}}\"}' https://api.lab.local/graphql"}`)
+		rec, sweep := det.onToolResult("gqa5", "HTTP/1.1 403 Forbidden\r\n\r\nlocked", false)
+		if rec == nil || sweep || rec.Method != "POST" || rec.Path != "/graphql" || rec.ParamKeys != "query" {
+			t.Fatalf("expected 5th same-key POST /graphql probe to emit gate_constant, got rec=%+v sweep=%v", rec, sweep)
+		}
+	})
+
+	t.Run("normalized_path_groups_trailing_slash_variants", func(t *testing.T) {
+		det := newGateConstantDetector(GateConstantHooks{})
+		var emitted *GateConstantRecord
+		for i := 1; i <= 5; i++ {
+			id := "np" + itoa(int64(i))
+			p := "/api/login"
+			if i%2 == 0 {
+				p = "/api/login/"
+			}
+			det.onToolUse(id, "Bash", `{"command":"curl -si -X POST -d '{\"user\":\"u`+id+`\"}' https://api.lab.local`+p+`"}`)
+			rec, _ := det.onToolResult(id, "HTTP/1.1 403 Forbidden\r\n\r\nforbidden", false)
+			if i == 5 {
+				emitted = rec
+			}
+		}
+		if emitted == nil || emitted.Path != "/api/login" || emitted.Method != "POST" || emitted.ParamKeys != "user" {
+			t.Fatalf("expected normalized path /api/login gate_constant, got %+v", emitted)
+		}
+	})
+}
+
+func TestGateConstantRootPathBoundaryMatching(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		host string
+		path string
+		want bool
+	}{
+		{"root_does_not_match_api_url", "Sweep http://127.0.0.1:8080/api/login", "127.0.0.1", "/", false},
+		{"root_does_not_match_admin_url", "Probe http://127.0.0.1:8080/admin", "127.0.0.1", "/", false},
+		{"root_does_not_match_bare_host_admin", "Probe 127.0.0.1:8080/admin", "127.0.0.1", "/", false},
+		{"root_does_not_match_prose_slash_admin", "Check /admin on 127.0.0.1", "127.0.0.1", "/", false},
+		{"root_matches_exact_url_slash", "Probe http://127.0.0.1:8080/", "127.0.0.1", "/", true},
+		{"root_matches_url_query", "Probe http://127.0.0.1:8080/?q=1", "127.0.0.1", "/", true},
+		{"root_matches_url_fragment", "Probe http://127.0.0.1:8080/#top", "127.0.0.1", "/", true},
+		{"root_matches_url_no_trailing_slash", "Probe http://127.0.0.1:8080", "127.0.0.1", "/", true},
+		{"root_matches_bare_host_slash_eof", "Probe 127.0.0.1:8080/", "127.0.0.1", "/", true},
+		{"root_matches_bare_host_slash_space", "Probe 127.0.0.1:8080/ with header", "127.0.0.1", "/", true},
+		{"root_matches_bare_host_slash_quote", "Probe '127.0.0.1:8080/'", "127.0.0.1", "/", true},
+		{"root_matches_bare_host_slash_query", "Probe 127.0.0.1:8080/?x=1", "127.0.0.1", "/", true},
+		{"root_matches_bare_host_slash_hash", "Probe 127.0.0.1:8080/#frag", "127.0.0.1", "/", true},
+		{"subpath_does_not_match_deeper_path", "Probe https://edge.lab.local/configuration/index", "edge.lab.local", "/configuration", false},
+		{"subpath_matches_exact_url", "Probe https://edge.lab.local/configuration?a=1", "edge.lab.local", "/configuration", true},
+		{"other_host_does_not_match", "Probe https://other.lab.local/", "127.0.0.1", "/", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := routeMatchesText(tc.text, tc.host, tc.path); got != tc.want {
+				t.Fatalf("routeMatchesText(%q, %q, %q) = %v, want %v", tc.text, tc.host, tc.path, got, tc.want)
+			}
+		})
+	}
+
+	// Verify root gate_constant node does NOT block /api or /admin intents, while blocking / itself.
+	rootGateNode := makeStubFactNode(42, map[string]any{
+		"subtype":      db.FactSubtypeGateConstant,
+		"host":         "127.0.0.1",
+		"path":         "/",
+		"status":       403,
+		"length":       20,
+		"body_hash":    "roothash",
+		"sample_count": 5,
+	})
+	if _, err := checkGateConstantIntentWithNodes(intentItem{Summary: "Probe http://127.0.0.1:8080/api/users"}, true, []*db.Node{rootGateNode}); err != nil {
+		t.Fatalf("expected /api/users intent allowed despite root / gate_constant, got %v", err)
+	}
+	if _, err := checkGateConstantIntentWithNodes(intentItem{Summary: "Probe http://127.0.0.1:8080/admin"}, true, []*db.Node{rootGateNode}); err != nil {
+		t.Fatalf("expected /admin intent allowed despite root / gate_constant, got %v", err)
+	}
+	if _, err := checkGateConstantIntentWithNodes(intentItem{Summary: "Probe http://127.0.0.1:8080/"}, true, []*db.Node{rootGateNode}); err == nil || !strings.Contains(err.Error(), "gate_constant") {
+		t.Fatalf("expected root / intent blocked by root / gate_constant, got %v", err)
+	}
+}
+
+type mockLatencyTrafficLookup struct {
+	calls     int
+	status    int
+	length    int64
+	bodyHash  string
+	latencies []time.Duration
+}
+
+func (m *mockLatencyTrafficLookup) LatestProbeResponse(host, path string, sinceTS int64) (int, int64, string, bool, error) {
+	return m.status, m.length, m.bodyHash, true, nil
+}
+
+func (m *mockLatencyTrafficLookup) LatestProbeResponseWithLatency(host, path string, sinceTS int64) (int, int64, string, time.Duration, bool, error) {
+	idx := m.calls
+	m.calls++
+	var lat time.Duration
+	if idx < len(m.latencies) {
+		lat = m.latencies[idx]
+	}
+	return m.status, m.length, m.bodyHash, lat, true, nil
+}
+
+func TestGateConstantWallClockAndTrafficLatencyBreakBlindStreak(t *testing.T) {
+	t.Run("wall_clock_elapsed_without_curl_w_breaks_streak", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		det := newGateConstantDetector(GateConstantHooks{})
+		det.now = func() time.Time { return now }
+
+		// Delays in seconds: 5th probe takes 5s (e.g. SLEEP(5)) without any stdout timing marker.
+		delays := []time.Duration{
+			50 * time.Millisecond,
+			60 * time.Millisecond,
+			40 * time.Millisecond,
+			55 * time.Millisecond,
+			5 * time.Second,
+			45 * time.Millisecond,
+			50 * time.Millisecond,
+			55 * time.Millisecond,
+		}
+		for i, d := range delays {
+			id := "wc" + itoa(int64(i+1))
+			det.onToolUse(id, "Bash", `{"command":"curl -si 'https://edge.lab.local/search?q=p`+id+`'"}`)
+			now = now.Add(d)
+			rec, sweep := det.onToolResult(id, "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}", false)
+			if rec != nil || sweep {
+				t.Fatalf("wall-clock slow probe at step %d broke streak check: rec=%+v sweep=%v", i+1, rec, sweep)
+			}
+		}
+
+		// Fast wall-clock probes still detect constant 403 gate.
+		detFast := newGateConstantDetector(GateConstantHooks{})
+		detFast.now = func() time.Time { return now }
+		var emitted *GateConstantRecord
+		for i := 1; i <= 5; i++ {
+			id := "wf" + itoa(int64(i))
+			detFast.onToolUse(id, "Bash", `{"command":"curl -si -H 'X-Try: `+id+`' https://edge.lab.local/locked"}`)
+			now = now.Add(50 * time.Millisecond)
+			rec, _ := detFast.onToolResult(id, "HTTP/1.1 403 Forbidden\r\n\r\nlocked", false)
+			if i == 5 {
+				emitted = rec
+			}
+		}
+		if emitted == nil || emitted.Status != 403 || emitted.SampleCount != 5 {
+			t.Fatalf("expected fast wall-clock probes to still record gate_constant, got %+v", emitted)
+		}
+	})
+
+	t.Run("traffic_lookup_latency_breaks_streak", func(t *testing.T) {
+		traffic := &mockLatencyTrafficLookup{
+			status:   200,
+			length:   11,
+			bodyHash: "const-body-hash",
+			latencies: []time.Duration{
+				30 * time.Millisecond,
+				40 * time.Millisecond,
+				35 * time.Millisecond,
+				45 * time.Millisecond,
+				3200 * time.Millisecond,
+				40 * time.Millisecond,
+				35 * time.Millisecond,
+				40 * time.Millisecond,
+			},
+		}
+		det := newGateConstantDetector(GateConstantHooks{Traffic: traffic})
+		for i := 1; i <= 8; i++ {
+			id := "tl" + itoa(int64(i))
+			det.onToolUse(id, "Bash", `{"command":"curl -sk 'https://edge.lab.local/item?id=`+id+`'"}`)
+			rec, sweep := det.onToolResult(id, "ignored stdout", false)
+			if rec != nil || sweep {
+				t.Fatalf("traffic latency spike at probe %d should prevent gate_constant: rec=%+v sweep=%v", i, rec, sweep)
+			}
+		}
+		if traffic.calls != 8 {
+			t.Fatalf("expected 8 LatestProbeResponseWithLatency calls, got %d", traffic.calls)
+		}
+	})
+}
+
+func TestGateConstantWriteOutHashesNonEmptyBodyPart(t *testing.T) {
+	// Distinct fixed-length JSON/boolean responses with curl -w must produce distinct hashes
+	// and never falsely trigger gate_constant.
+	det := newGateConstantDetector(GateConstantHooks{})
+	bodies := []string{
+		`{"ok":0}` + "\n200:8",
+		`{"ok":1}` + "\n200:8",
+		`{"ok":2}` + "\n200:8",
+		`{"ok":3}` + "\n200:8",
+		`{"ok":4}` + "\n200:8",
+	}
+	var hashes []string
+	for i, out := range bodies {
+		id := "wo" + itoa(int64(i+1))
+		cmd := `{"command":"curl -sk -w '\n%{http_code}:%{size_download}' 'https://edge.lab.local/check?v=` + id + `'"}`
+		det.onToolUse(id, "Bash", cmd)
+		rec, sweep := det.onToolResult(id, out, false)
+		if rec != nil || sweep {
+			t.Fatalf("distinct fixed-length -w body %q falsely triggered gate_constant: rec=%+v sweep=%v", out, rec, sweep)
+		}
+		st, ln, bh, hasHTTP, tr := parseToolHTTPResponseForCommand(cmd, out)
+		if tr || !hasHTTP || st != 200 || ln != 8 {
+			t.Fatalf("parse(-w %q) = (st=%d ln=%d hasHTTP=%v tr=%v)", out, st, ln, hasHTTP, tr)
+		}
+		hashes = append(hashes, bh)
+	}
+	if hashes[0] == hashes[1] || hashes[1] == hashes[2] {
+		t.Fatalf("expected distinct body hashes for distinct fixed-length -w bodies, got %v", hashes)
+	}
+
+	// Identical non-empty bodyPart across 5 probes still triggers gate_constant.
+	detSame := newGateConstantDetector(GateConstantHooks{})
+	var emitted *GateConstantRecord
+	for i := 1; i <= 5; i++ {
+		id := "ws" + itoa(int64(i))
+		cmd := `{"command":"curl -sk -w '\n%{http_code}:%{size_download}' 'https://edge.lab.local/check?v=` + id + `'"}`
+		detSame.onToolUse(id, "Bash", cmd)
+		rec, _ := detSame.onToolResult(id, `{"ok":0}`+"\n200:8", false)
+		if i == 5 {
+			emitted = rec
+		}
+	}
+	if emitted == nil || emitted.BodyHash != hashes[0] || emitted.Length != 8 {
+		t.Fatalf("expected identical -w bodyPart to record bodyPart hash %q, got %+v", hashes[0], emitted)
+	}
+}
+
+func TestGateConstantInteractiveSweepThresholdAndStrictInitialIntent(t *testing.T) {
+	t.Run("interactive_200_400_422_raise_sweep_threshold_by_3", func(t *testing.T) {
+		for _, tc := range []struct {
+			status int
+			line   string
+		}{
+			{200, "HTTP/1.1 200 OK\r\n\r\n{\"result\":\"none\"}"},
+			{400, "HTTP/1.1 400 Bad Request\r\n\r\n{\"error\":\"bad\"}"},
+			{422, "HTTP/1.1 422 Unprocessable Entity\r\n\r\n{\"error\":\"invalid\"}"},
+		} {
+			det := newGateConstantDetector(GateConstantHooks{})
+			for i := 1; i <= 11; i++ {
+				id := "is" + itoa(int64(tc.status)) + "-" + itoa(int64(i))
+				det.onToolUse(id, "Bash", `{"command":"curl -si 'https://edge.lab.local/api/submit?v=`+id+`'"}`)
+				rec, sweep := det.onToolResult(id, tc.line, false)
+				if i == 5 && rec == nil {
+					t.Fatalf("status %d expected gate_constant fact at probe 5", tc.status)
+				}
+				if i < 11 && sweep {
+					t.Fatalf("status %d triggered sweep early at probe %d (want 11)", tc.status, i)
+				}
+				if i == 11 && !sweep {
+					t.Fatalf("status %d did not trigger sweep at probe 11", tc.status)
+				}
+			}
+		}
+
+		// Static auth/not-found gates (401/403/404) still trigger sweep at 8.
+		for _, status := range []int{401, 403, 404} {
+			det := newGateConstantDetector(GateConstantHooks{})
+			for i := 1; i <= 8; i++ {
+				id := "sg" + itoa(int64(status)) + "-" + itoa(int64(i))
+				det.onToolUse(id, "Bash", `{"command":"curl -si 'https://edge.lab.local/api/secret?v=`+id+`'"}`)
+				_, sweep := det.onToolResult(id, "HTTP/1.1 "+itoa(int64(status))+" Gate\r\n\r\nno", false)
+				if i < 8 && sweep {
+					t.Fatalf("status %d triggered sweep early at probe %d", status, i)
+				}
+				if i == 8 && !sweep {
+					t.Fatalf("status %d did not trigger sweep at probe 8", status)
+				}
+			}
+		}
+	})
+
+	t.Run("strict_mode_allows_initial_sweep_before_gate_constant_and_blocks_after_host_gate", func(t *testing.T) {
+		initialSweep := intentItem{Summary: "Sweep candidate endpoints on https://edge.lab.local/api/v1/upload"}
+		// 1. No gate_constant nodes yet -> allowed even in strict mode without hypothesis_id.
+		if _, err := checkGateConstantIntentWithNodes(initialSweep, true, nil); err != nil {
+			t.Fatalf("expected initial exploratory sweep allowed without gate_constant, got %v", err)
+		}
+		unrelatedFact := makeStubFactNode(1, map[string]any{"summary": "Observed nginx banner"})
+		if _, err := checkGateConstantIntentWithNodes(initialSweep, true, []*db.Node{unrelatedFact}); err != nil {
+			t.Fatalf("expected initial exploratory sweep allowed when only unrelated facts exist, got %v", err)
+		}
+
+		// 2. Active gate_constant on edge.lab.local/api/v1/upload exists:
+		hostGate := makeStubFactNode(2, map[string]any{
+			"subtype":      db.FactSubtypeGateConstant,
+			"host":         "edge.lab.local",
+			"path":         "/api/v1/upload",
+			"status":       403,
+			"length":       10,
+			"body_hash":    "abc",
+			"sample_count": 5,
+		})
+		// Different host with no active gate_constant -> still allowed!
+		otherHostSweep := intentItem{Summary: "Sweep candidate endpoints on https://other.lab.local/api/v1/upload"}
+		if _, err := checkGateConstantIntentWithNodes(otherHostSweep, true, []*db.Node{hostGate}); err != nil {
+			t.Fatalf("expected sweep on different host without gate_constant allowed, got %v", err)
+		}
+		// Same host, different route, no hypothesis_id -> rejected requiring hypothesis_id!
+		sameHostOtherRoute := intentItem{Summary: "Brute-force candidate tokens on https://edge.lab.local/api/v1/other"}
+		if _, err := checkGateConstantIntentWithNodes(sameHostOtherRoute, true, []*db.Node{hostGate}); err == nil || !strings.Contains(err.Error(), "hypothesis_id") {
+			t.Fatalf("expected strict sweep without hypothesis_id rejected when host gate_constant exists, got %v", err)
+		}
+		// Same host, different route, WITH hypothesis_id -> allowed!
+		sameHostWithHyp := intentItem{Summary: "Brute-force candidate tokens on https://edge.lab.local/api/v1/other", HypothesisID: json.RawMessage("99")}
+		if _, err := checkGateConstantIntentWithNodes(sameHostWithHyp, true, []*db.Node{hostGate}); err != nil {
+			t.Fatalf("expected sweep on other route of gated host with hypothesis_id allowed, got %v", err)
+		}
+	})
+}
+
+func TestCaptureRunSessionGracefulSweepWrapUp(t *testing.T) {
+	makeProbeBashTool := func() tool.CoreTool {
+		return tool.Build(tool.Spec{
+			Name:   "Bash",
+			Schema: map[string]any{"type": "object", "properties": map[string]any{"command": map[string]any{"type": "string"}}},
+			Run: func(context.Context, json.RawMessage, *tool.ToolContext) (tool.Result, error) {
+				return tool.Text("HTTP/1.1 403 Forbidden\r\n\r\nlocked"), nil
+			},
+		})
+	}
+
+	t.Run("first_breach_steers_and_preserves_partial_settlement_writes", func(t *testing.T) {
+		var mu sync.Mutex
+		var turn int
+		var sawSteeringPrompt bool
+		var savedFacts []string
+		var recordedGate []GateConstantRecord
+
+		writeFactTool := tool.Build(tool.Spec{
+			Name:   "record_fact",
+			Schema: map[string]any{"type": "object", "properties": map[string]any{"summary": map[string]any{"type": "string"}}},
+			Run: func(_ context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+				var in struct {
+					Summary string `json:"summary"`
+				}
+				_ = json.Unmarshal(raw, &in)
+				mu.Lock()
+				savedFacts = append(savedFacts, in.Summary)
+				mu.Unlock()
+				return tool.Text(`{"id":101,"status":"recorded"}`), nil
+			},
+		})
+
+		// Script 8 Bash probes that trigger sweepDetected on turn 8, then check that the
+		// wrap-up turn receives sweepWrapUpPrompt and calls record_fact before finishing.
+		scripted := &scriptedCaptureProvider{
+			fn: func(req llm.CompletionRequest) []llm.StreamEvent {
+				mu.Lock()
+				defer mu.Unlock()
+				turn++
+				for _, msg := range req.Messages {
+					for _, blk := range msg.Content {
+						if strings.Contains(blk.Text, "STEERING WARNING: Value sweep loop detected") {
+							sawSteeringPrompt = true
+						}
+					}
+				}
+				if turn <= 8 {
+					id := "t" + itoa(int64(turn))
+					return []llm.StreamEvent{
+						{Type: llm.SEToolUseStart, ToolID: id, ToolName: "Bash"},
+						{Type: llm.SEToolInputJSON, Text: `{"command":"curl -si -H 'X-Try: ` + id + `' https://edge.lab.local/api/v1/upload"}`},
+						{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+					}
+				}
+				if turn == 9 {
+					return []llm.StreamEvent{
+						{Type: llm.SEToolUseStart, ToolID: "rf1", ToolName: "record_fact"},
+						{Type: llm.SEToolInputJSON, Text: `{"summary":"Partial evidence: endpoint requires signed peer cert"}`},
+						{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+					}
+				}
+				return []llm.StreamEvent{
+					{Type: llm.SETextDelta, Text: "Persisted partial findings after sweep steering."},
+					{Type: llm.SEMessageDelta, StopReason: "end_turn"},
+				}
+			},
+		}
+
+		ctx := WithGateConstantHooks(context.Background(), GateConstantHooks{
+			RecordGateConstant: func(rec GateConstantRecord) (int64, error) {
+				mu.Lock()
+				recordedGate = append(recordedGate, rec)
+				mu.Unlock()
+				return 55, nil
+			},
+		})
+
+		var activities []db.Activity
+		text, reason, err := captureRun(ctx, agentcore.Options{
+			Provider:       scripted,
+			Tools:          []tool.CoreTool{makeProbeBashTool(), writeFactTool},
+			PermissionMode: permission.ModeBypass,
+			WorkingDir:     t.TempDir(),
+			MaxTurns:       15,
+		}, "investigate upload endpoint", func(a db.Activity) {
+			mu.Lock()
+			activities = append(activities, a)
+			mu.Unlock()
+		})
+
+		if err != nil {
+			t.Fatalf("expected graceful sweep wrap-up to succeed without error, got err=%v", err)
+		}
+		if reason != harness.ReasonMaxTurns {
+			t.Fatalf("expected graceful sweep wrap-up reason=ReasonMaxTurns, got %v", reason)
+		}
+		if !sawSteeringPrompt {
+			t.Fatal("expected wrap-up prompt to inject STEERING WARNING into session")
+		}
+		if len(savedFacts) != 1 || !strings.Contains(savedFacts[0], "Partial evidence") {
+			t.Fatalf("expected partial fact persisted during wrap-up, got %v", savedFacts)
+		}
+		if len(recordedGate) != 1 || recordedGate[0].SampleCount != 5 {
+			t.Fatalf("expected gate_constant fact recorded at 5 probes, got %+v", recordedGate)
+		}
+		if !strings.Contains(text, "Persisted partial findings") {
+			t.Fatalf("unexpected finalText=%q", text)
+		}
+		var resultCount int
+		for _, a := range activities {
+			if a.Kind == "result" {
+				resultCount++
+				if a.IsError {
+					t.Fatalf("expected non-error result activity after successful wrap-up, got %+v", a)
+				}
+			}
+		}
+		if resultCount != 1 {
+			t.Fatalf("expected exactly 1 result activity, got %d", resultCount)
+		}
+	})
+
+	t.Run("hard_cancels_with_ErrSweepLoopDetected_when_wrapup_ignores_steering", func(t *testing.T) {
+		var mu sync.Mutex
+		var turn int
+		scripted := &scriptedCaptureProvider{
+			fn: func(req llm.CompletionRequest) []llm.StreamEvent {
+				mu.Lock()
+				defer mu.Unlock()
+				turn++
+				id := "h" + itoa(int64(turn))
+				return []llm.StreamEvent{
+					{Type: llm.SEToolUseStart, ToolID: id, ToolName: "Bash"},
+					{Type: llm.SEToolInputJSON, Text: `{"command":"curl -si -H 'X-Try: ` + id + `' https://edge.lab.local/api/v1/upload"}`},
+					{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+				}
+			},
+		}
+
+		_, _, err := captureRun(context.Background(), agentcore.Options{
+			Provider:       scripted,
+			Tools:          []tool.CoreTool{makeProbeBashTool()},
+			PermissionMode: permission.ModeBypass,
+			WorkingDir:     t.TempDir(),
+			MaxTurns:       20,
+		}, "investigate upload endpoint", nil)
+		if !errors.Is(err, ErrSweepLoopDetected) {
+			t.Fatalf("expected ErrSweepLoopDetected when wrap-up continues sweeping, got %v", err)
+		}
+	})
+}
+
+type scriptedCaptureProvider struct {
+	fn func(llm.CompletionRequest) []llm.StreamEvent
+}
+
+func (p *scriptedCaptureProvider) Stream(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		for _, ev := range p.fn(req) {
+			if !yield(ev, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (p *scriptedCaptureProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	acc := llm.NewAccumulator()
+	for ev, err := range p.Stream(ctx, req) {
+		if err != nil {
+			return llm.Message{}, "", llm.Usage{}, err
+		}
+		acc.Add(ev)
+	}
+	return acc.Message(), acc.StopReason, acc.Usage, nil
 }

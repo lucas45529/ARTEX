@@ -161,17 +161,21 @@ func isLikelyNonHostFilename(tok string) bool {
 }
 
 func isValidBareDiscoveryHost(tok string) bool {
-	if isLikelyNonHostFilename(tok) {
+	lower := strings.ToLower(strings.TrimSpace(tok))
+	if isLikelyNonHostFilename(lower) {
 		return false
 	}
-	if net.ParseIP(tok) != nil {
+	if strings.EqualFold(strings.TrimSuffix(lower, "."), "localhost") {
 		return true
 	}
-	dot := strings.LastIndexByte(tok, '.')
-	if dot < 0 || dot == len(tok)-1 {
+	if net.ParseIP(lower) != nil {
+		return true
+	}
+	dot := strings.LastIndexByte(lower, '.')
+	if dot < 0 || dot == len(lower)-1 {
 		return false
 	}
-	return knownDiscoveryTLDs[tok[dot+1:]]
+	return knownDiscoveryTLDs[lower[dot+1:]]
 }
 
 func extractDiscoveryClaimHosts(text string) []string {
