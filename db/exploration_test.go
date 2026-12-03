@@ -3,6 +3,7 @@ package db
 import (
 	"fmt"
 	"testing"
+	"time"
 )
 
 func TestExplorationFlow(t *testing.T) {
@@ -292,5 +293,233 @@ func TestNodesPageQueryMatchesID(t *testing.T) {
 		t.Fatal(err)
 	} else if total != 0 || len(nodes) != 0 {
 		t.Fatalf("non-existent id: total=%d nodes=%+v, want empty", total, nodes)
+	}
+}
+
+func TestExplorationListFactsBySubtype(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	defer d.Close()
+
+	expID, err := d.CreateExploration("test", "list facts by subtype")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	otherExpID, err := d.CreateExploration("test", "other exploration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, otherExpID)
+
+	es := d.Exploration(expID)
+	otherES := d.Exploration(otherExpID)
+
+	h1, err := es.AddNode(KindFact, map[string]any{"subtype": FactSubtypeHypothesis, "summary": "h1"}, 0, "confirmed", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := es.AddNode(KindFact, map[string]any{"subtype": FactSubtypeCapability, "summary": "c1"}, 0, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := es.AddNode(KindFact, map[string]any{"subtype": FactSubtypeHypothesis, "summary": "h2"}, 0, "confirmed", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.AddNode(KindFact, map[string]any{"summary": "plain fact"}, 0, "confirmed", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+	// Non-fact node with matching subtype must be excluded.
+	if _, err := es.AddIntent(map[string]any{"subtype": FactSubtypeHypothesis, "summary": "intent"}, 5, nil, "planner"); err != nil {
+		t.Fatal(err)
+	}
+	// Fact in another exploration must be excluded.
+	if _, err := otherES.AddNode(KindFact, map[string]any{"subtype": FactSubtypeHypothesis, "summary": "other"}, 0, "confirmed", "planner", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []*ExplorationNode
+	got, err = es.ListFactsBySubtype(FactSubtypeHypothesis, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != h2 || got[1].ID != h1 {
+		t.Fatalf("ListFactsBySubtype(hypothesis, 10) = %+v, want [%d, %d]", got, h2, h1)
+	}
+
+	// Respects positive limit (newest first).
+	limited, err := es.ListFactsBySubtype(FactSubtypeHypothesis, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(limited) != 1 || limited[0].ID != h2 {
+		t.Fatalf("ListFactsBySubtype(hypothesis, 1) = %+v, want [%d]", limited, h2)
+	}
+
+	// Non-positive limit falls back to default cap.
+	def, err := es.ListFactsBySubtype(FactSubtypeHypothesis, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(def) != 2 {
+		t.Fatalf("ListFactsBySubtype(hypothesis, 0) len=%d, want 2", len(def))
+	}
+
+	caps, err := es.ListFactsBySubtype(FactSubtypeCapability, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(caps) != 1 || caps[0].ID != c1 {
+		t.Fatalf("ListFactsBySubtype(capability) = %+v, want [%d]", caps, c1)
+	}
+
+	none, err := es.ListFactsBySubtype("nonexistent", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(none) != 0 {
+		t.Fatalf("ListFactsBySubtype(nonexistent) = %+v, want empty", none)
+	}
+}
+
+func TestListUntestedAssetsWithSourcesPriority(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	task, err := d.CreateTask("asset priority test", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupErr(t, "task", d.DeleteTask(task.ID)) })
+
+	domain := fmt.Sprintf("prio-%d.example.test", time.Now().UnixNano())
+	assets := d.Assets()
+	if _, err := assets.AddAgentScope(task.ID, "root_domain", domain, "test", "agent"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert low-signal/static assets FIRST so they have smaller IDs than high-value ones.
+	var createdIDs []int64
+	mustUpsertEndpoint := func(req UpsertEndpointReq) int64 {
+		t.Helper()
+		id, err := assets.UpsertEndpoint(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		createdIDs = append(createdIDs, id)
+		return id
+	}
+	mustUpsertHTTP := func(rawURL string, code int) int64 {
+		t.Helper()
+		id, err := assets.UpsertHTTPService(UpsertHTTPServiceReq{
+			URL:        rawURL,
+			StatusCode: &code,
+			TaskID:     task.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		createdIDs = append(createdIDs, id)
+		return id
+	}
+
+	cssID := mustUpsertEndpoint(UpsertEndpointReq{URL: fmt.Sprintf("https://app.%s/static/app.css?v=1", domain), Method: "GET", TaskID: task.ID})
+	pngID := mustUpsertEndpoint(UpsertEndpointReq{URL: fmt.Sprintf("https://app.%s/img/logo.png", domain), Method: "GET", TaskID: task.ID})
+	svc404ID := mustUpsertHTTP(fmt.Sprintf("https://dead.%s", domain), 404)
+	aboutID := mustUpsertEndpoint(UpsertEndpointReq{URL: fmt.Sprintf("https://app.%s/about", domain), Method: "GET", TaskID: task.ID})
+	svc200ID := mustUpsertHTTP(fmt.Sprintf("https://live.%s", domain), 200)
+	authID := mustUpsertEndpoint(UpsertEndpointReq{URL: fmt.Sprintf("https://app.%s/auth/login", domain), Method: "GET", TaskID: task.ID})
+	postID := mustUpsertEndpoint(UpsertEndpointReq{URL: fmt.Sprintf("https://app.%s/submit", domain), Method: "POST", TaskID: task.ID})
+	apiID := mustUpsertEndpoint(UpsertEndpointReq{URL: fmt.Sprintf("https://app.%s/api/v1/users", domain), Method: "GET", TaskID: task.ID})
+	queryID := mustUpsertEndpoint(UpsertEndpointReq{URL: fmt.Sprintf("https://app.%s/search?q=1", domain), Method: "GET", TaskID: task.ID})
+
+	t.Cleanup(func() {
+		// Clean up all assets under this synthetic root domain (including side-effect root/subdomains).
+		rows, err := d.Query(`SELECT id FROM assets WHERE root_domain=$1 OR domain=$1`, domain)
+		if err == nil {
+			var all []int64
+			for rows.Next() {
+				var id int64
+				if rows.Scan(&id) == nil {
+					all = append(all, id)
+				}
+			}
+			_ = rows.Close()
+			if len(all) > 0 {
+				_, _ = assets.DeleteByIDs(all)
+			}
+		} else if len(createdIDs) > 0 {
+			_, _ = assets.DeleteByIDs(createdIDs)
+		}
+	})
+
+	all, total, err := assets.ListUntestedAssetsWithSources(task.ID, "", 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != len(all) || total < 9 {
+		t.Fatalf("unexpected total=%d len=%d", total, len(all))
+	}
+
+	pos := map[int64]int{}
+	for i, a := range all {
+		pos[a.ID] = i
+	}
+	assertBefore := func(highID, lowID int64, label string) {
+		t.Helper()
+		hi, ok1 := pos[highID]
+		lo, ok2 := pos[lowID]
+		if !ok1 || !ok2 {
+			t.Fatalf("%s: missing id in result (%d=%v, %d=%v)", label, highID, ok1, lowID, ok2)
+		}
+		if hi >= lo {
+			t.Fatalf("%s: expected id %d (pos %d) before id %d (pos %d); got %+v", label, highID, hi, lowID, lo, all)
+		}
+	}
+
+	// High-value endpoints must precede HTTP 200 services, generic endpoints, static files, and 404 services.
+	for _, hv := range []int64{authID, postID, apiID, queryID} {
+		assertBefore(hv, svc200ID, "high-value endpoint before 200 service")
+		assertBefore(hv, aboutID, "high-value endpoint before generic endpoint")
+		assertBefore(hv, cssID, "high-value endpoint before css")
+		assertBefore(hv, pngID, "high-value endpoint before png")
+		assertBefore(hv, svc404ID, "high-value endpoint before 404 service")
+	}
+	// Non-404 HTTP service must precede generic endpoints, static files, and 404 service.
+	assertBefore(svc200ID, aboutID, "200 service before generic endpoint")
+	assertBefore(svc200ID, cssID, "200 service before css")
+	assertBefore(svc200ID, svc404ID, "200 service before 404 service")
+	// Generic non-static endpoint must precede static assets and 404 service.
+	assertBefore(aboutID, cssID, "generic endpoint before css")
+	assertBefore(aboutID, pngID, "generic endpoint before png")
+	assertBefore(aboutID, svc404ID, "generic endpoint before 404 service")
+
+	// Filtered by type='service' still orders 200 before 404.
+	svcs, svcTotal, err := assets.ListUntestedAssetsWithSources(task.ID, "service", 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svcTotal != 2 || len(svcs) != 2 || svcs[0].ID != svc200ID || svcs[1].ID != svc404ID {
+		t.Fatalf("service order=%+v, want [%d, %d]", svcs, svc200ID, svc404ID)
+	}
+
+	// Filtered by type='endpoint' preserves priority across pagination.
+	eps, epTotal, err := assets.ListUntestedAssetsWithSources(task.ID, "endpoint", 4, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if epTotal != 7 || len(eps) != 4 {
+		t.Fatalf("endpoint page: total=%d len=%d", epTotal, len(eps))
+	}
+	for _, ep := range eps {
+		if ep.ID == cssID || ep.ID == pngID || ep.ID == aboutID {
+			t.Fatalf("top-4 endpoints unexpectedly included low-priority asset %+v", ep)
+		}
 	}
 }

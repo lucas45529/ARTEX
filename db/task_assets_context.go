@@ -179,8 +179,23 @@ SELECT count(*) FROM target WHERE target.id NOT IN (SELECT asset_id FROM tested)
 	offsetPosition := strconv.Itoa(len(args) + 2)
 	rows, err := s.db.Query(`WITH `+contextCoverageCTE+`
 SELECT target.id, target.type, target.label FROM target
+JOIN assets a ON a.id = target.id
 WHERE target.id NOT IN (SELECT asset_id FROM tested)`+typeFilter+`
-ORDER BY target.id LIMIT $`+limitPosition+` OFFSET $`+offsetPosition, pageArgs...)
+ORDER BY
+  CASE
+    WHEN split_part(split_part(lower(COALESCE(a.url, '')), '?', 1), '#', 1) ~ '\.(css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|mp4|mp3|webm|pdf)$' THEN 4
+    WHEN a.type = 'service' AND a.service_type = 'http' AND a.status_code = 404 THEN 4
+    WHEN a.type = 'endpoint' AND (
+         lower(COALESCE(a.url, '')) ~ '(/api(/|$|[?#])|/v[0-9]+(/|$|[?#])|/graphql|/gql|/rest(/|$|[?#])|/rpc|/swagger|/openapi|/oauth|/oidc|/saml|/sso|/auth|/login|/signin|/signup|/register|/token|/session|/admin|/manage|/console|/dashboard|/internal|/debug|/actuator|/upload|/import|/export|/webhook|/callback|/checkout|/pay|/billing|/account|/users?|/profile|/password|/reset|\.(php|aspx?|jspx?|cgi|do|action)(\?|$))'
+      OR UPPER(COALESCE(a.method, '')) NOT IN ('', 'GET', 'HEAD', 'OPTIONS')
+      OR COALESCE(array_length(a.params, 1), 0) > 0
+      OR COALESCE(a.url, '') LIKE '%?%=%'
+    ) THEN 0
+    WHEN a.type = 'service' AND a.service_type = 'http' AND a.status_code IS NOT NULL AND a.status_code <> 404 THEN 1
+    WHEN a.type IN ('endpoint', 'service') THEN 2
+    ELSE 3
+  END ASC,
+  target.id ASC LIMIT $`+limitPosition+` OFFSET $`+offsetPosition, pageArgs...)
 	if err != nil {
 		return nil, total, err
 	}
