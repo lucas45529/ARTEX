@@ -105,9 +105,9 @@ func TestToolQueryFrom(t *testing.T) {
 }
 
 func TestRankSkillsForQuery_RelevantAndCoreAtFront(t *testing.T) {
-	pad := strings.Repeat(" padding", 55) // ~440 bytes per skill -> 24 skills > 8000 bytes
-	skills := make([]SkillInfo, 0, 24)
-	for i := 0; i < 20; i++ {
+	pad := strings.Repeat(" padding", 55) // ~440 bytes per skill
+	skills := make([]SkillInfo, 0, 70)
+	for i := 0; i < 65; i++ {
 		skills = append(skills, SkillInfo{
 			Name:        fmt.Sprintf("aaa-filler-%02d", i),
 			Description: "Unrelated generic helper workflow" + pad,
@@ -346,5 +346,115 @@ func TestAssembleSystem_RecommendedSkillsInDynamicTailOnly(t *testing.T) {
 	}
 	if ps1[2] == ps2[2] || !strings.Contains(ps1[2], rec1) || !strings.Contains(ps2[2], rec2) {
 		t.Fatalf("planner dynamic tail should carry query-specific RecommendedSkills")
+	}
+}
+
+func TestMatchSkillsForQuery_ZeroMatchAndAPIReconFiltering(t *testing.T) {
+	skills := []SkillInfo{
+		{Name: "api-recon", Dir: "api-recon", Description: "Discover frontend API endpoints and routes via wordlist and JS harvest"},
+		{Name: "graphql-security", Dir: "graphql-security", Description: "GraphQL introspection, batching, and resolver authorization"},
+		{Name: "php-lfi", Dir: "php-lfi", Description: "Exploit PHP LFI session upload_progress to RCE"},
+		{Name: "sqli-exploit", Dir: "sqli-exploit", Description: "UNION and blind SQL injection exploitation"},
+	}
+
+	// Zero matches and empty/whitespace queries must return empty (never pad api-recon).
+	for _, q := range []string{"", "   ", "completely unrelated xyzzy token"} {
+		if got := MatchSkillsForQuery(skills, q, 3); len(got) != 0 {
+			t.Fatalf("MatchSkillsForQuery(%q) = %+v, want empty", q, got)
+		}
+	}
+
+	// Exploit queries referencing /api/... must NOT recommend api-recon.
+	exploitCases := []struct {
+		query    string
+		wantHead string
+	}{
+		{"Exploit SQLi on /api/v1/users", "sqli-exploit"},
+		{"Test SQL injection in /api/search", "sqli-exploit"},
+		{"GraphQL introspection on /api/graphql", "graphql-security"},
+		{"Exploit PHP LFI upload_progress to RCE on /api/upload", "php-lfi"},
+		{"Test XXE on /api/xml", ""},
+		{"Test SSRF via /api/fetch", ""},
+		{"Test JWT alg:none on /api/auth", ""},
+		{"Test IDOR on /api/orders", ""},
+		{"Test SSTI on /api/template", ""},
+		{"Test command injection in /api/ping", ""},
+		{"Test Java deserialization on /api/session", ""},
+		{"Test NoSQL injection on /api/login", ""},
+		{"Test CSRF on /api/profile", ""},
+		{"Test stored XSS on /api/comments", ""},
+		{"Test prototype pollution on /api/merge", ""},
+		{"Test race condition on /api/coupon", ""},
+		{"Test zip slip on /api/archive", ""},
+	}
+	for _, tc := range exploitCases {
+		got := MatchSkillsForQuery(skills, tc.query, 3)
+		for _, s := range got {
+			if s.Name == "api-recon" {
+				t.Fatalf("MatchSkillsForQuery(%q) unexpectedly included api-recon: %+v", tc.query, got)
+			}
+		}
+		if tc.wantHead != "" && (len(got) == 0 || got[0].Name != tc.wantHead) {
+			t.Fatalf("MatchSkillsForQuery(%q) = %+v, want head %q", tc.query, got, tc.wantHead)
+		}
+	}
+
+	// Explicit api-recon / frontend harvest / endpoint inventory / broad discovery queries DO return api-recon.
+	for _, q := range []string{
+		"Run api-recon on /api and check for SQLi",
+		"Run frontend harvest on target JS bundles even with graphql",
+		"Build API endpoint inventory for target",
+		"Discover frontend API endpoints and routes",
+		"Broad API surface enumeration",
+	} {
+		got := MatchSkillsForQuery(skills, q, 3)
+		if len(got) == 0 || got[0].Name != "api-recon" {
+			t.Fatalf("MatchSkillsForQuery(%q) = %+v, want api-recon first", q, got)
+		}
+	}
+
+	// Normalized dir/name match also caught when Name differs from "api-recon".
+	dirOnly := []SkillInfo{
+		{Name: "API Recon", Dir: "/skills/api_recon", Description: "Discover frontend API endpoints"},
+	}
+	if got := MatchSkillsForQuery(dirOnly, "Test SQLi on /api/users", 3); len(got) != 0 {
+		t.Fatalf("expected dir-normalized api_recon excluded on exploit query, got %+v", got)
+	}
+	if got := MatchSkillsForQuery(dirOnly, "Discover API endpoints", 3); len(got) != 1 {
+		t.Fatalf("expected dir-normalized api_recon allowed on discovery query, got %+v", got)
+	}
+
+	// maxCount capping and deterministic order.
+	many := []SkillInfo{
+		{Name: "s-c", Description: "jwt validation"},
+		{Name: "s-a", Description: "jwt validation"},
+		{Name: "s-b", Description: "jwt validation"},
+	}
+	capped := MatchSkillsForQuery(many, "jwt validation", 2)
+	if len(capped) != 2 || capped[0].Name != "s-a" || capped[1].Name != "s-b" {
+		t.Fatalf("capped = %+v, want [s-a, s-b]", capped)
+	}
+}
+
+func TestDeferSecondaryToolsEnv(t *testing.T) {
+	t.Setenv(DeferSecondaryToolsEnv, "")
+	if !DeferSecondaryToolsEnabled() {
+		t.Fatal("expected DeferSecondaryToolsEnabled() default true")
+	}
+	for _, off := range []string{"0", "false", "FALSE", "off", "no"} {
+		t.Setenv(DeferSecondaryToolsEnv, off)
+		if DeferSecondaryToolsEnabled() {
+			t.Fatalf("expected DeferSecondaryToolsEnabled()=false for %q", off)
+		}
+	}
+	for _, on := range []string{"1", "true", "on"} {
+		t.Setenv(DeferSecondaryToolsEnv, on)
+		if !DeferSecondaryToolsEnabled() {
+			t.Fatalf("expected DeferSecondaryToolsEnabled()=true for %q", on)
+		}
+	}
+	names := SecondaryWorkerToolNames()
+	if len(names) != 17 {
+		t.Fatalf("SecondaryWorkerToolNames len = %d, want 17", len(names))
 	}
 }

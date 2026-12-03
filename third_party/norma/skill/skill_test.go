@@ -122,3 +122,34 @@ func TestLoadDir(t *testing.T) {
 		t.Fatalf("deploy skill: %+v ok=%v", d, ok)
 	}
 }
+
+func TestSkillListingClipsSummaryPreservingBody(t *testing.T) {
+	longSummary := "Multi-line   summary with lots of extra detail " + strings.Repeat("word ", 40)
+	fullBody := "## Phase 1\nRun exact payload check.\n## Phase 2\nVerify response."
+	r := NewRegistry(
+		Skill{Name: "alpha", Description: longSummary, Instructions: fullBody},
+		Skill{Name: "beta", Description: "short summary", Instructions: "beta body"},
+	)
+	prompt := r.Tool().Prompt()
+	for _, line := range strings.Split(prompt, "\n") {
+		if strings.HasPrefix(line, "- alpha: ") {
+			summary := strings.TrimPrefix(line, "- alpha: ")
+			if len(summary) > maxSkillDescChars {
+				t.Fatalf("summary len = %d, want <= %d: %q", len(summary), maxSkillDescChars, summary)
+			}
+			if !strings.HasSuffix(summary, "…") {
+				t.Fatalf("expected clipped summary to end with ellipsis: %q", summary)
+			}
+		}
+	}
+	if !strings.Contains(prompt, "- alpha: ") || !strings.Contains(prompt, "- beta: short summary") {
+		t.Fatalf("unexpected listing prompt: %q", prompt)
+	}
+	if strings.Index(prompt, "- alpha: ") > strings.Index(prompt, "- beta: ") {
+		t.Fatalf("expected registration order preserved: %q", prompt)
+	}
+	res, _ := r.Tool().Call(context.Background(), []byte(`{"name":"alpha"}`), &tool.ToolContext{})
+	if len(res.Extra) != 1 || !strings.Contains(res.Extra[0].Text(), fullBody) {
+		t.Fatalf("expected full skill body untouched on invoke, got %+v", res.Extra)
+	}
+}
