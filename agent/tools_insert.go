@@ -428,8 +428,15 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				}
 			}
 
-			if len(results) > 0 && t.notify != nil {
-				t.notify()
+			if len(results) > 0 {
+				if t.notify != nil {
+					t.notify()
+				}
+				if t.seedNotify != nil {
+					t.seedNotify()
+				} else if t.notify == nil {
+					t.seedWriteNotify(ctx)
+				}
 			}
 			return jsonResult(map[string]any{
 				"results": results,
