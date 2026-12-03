@@ -274,7 +274,12 @@ def fetch_findings(api: Api, tid) -> list[dict]:
         except (SystemExit, Exception):
             pass
         traffic_refs = _extract_traffic_ref_ids(raw_refs)
-        created_at = f.get("created_at") if f.get("created_at") is not None else detail.get("created_at")
+        created_at = (
+            f.get("ts") if f.get("ts") is not None else
+            f.get("created_at") if f.get("created_at") is not None else
+            detail.get("ts") if detail.get("ts") is not None else
+            detail.get("created_at")
+        )
         item = {
             "id": fid,
             "finding_id": str(f.get("finding_id") or ""),
@@ -286,6 +291,7 @@ def fetch_findings(api: Api, tid) -> list[dict]:
         }
         if created_at is not None:
             item["created_at"] = created_at
+            item["ts"] = created_at
         out.append(item)
     print(f"[findings] fetched {len(out)}")
     return out
@@ -294,12 +300,12 @@ def fetch_findings(api: Api, tid) -> list[dict]:
 def compute_ttff_seconds(findings: list[dict], run_window_start: float) -> float | None:
     ts_list = []
     for f in findings:
-        ts = parse_timestamp_unix(f.get("created_at"))
+        ts = parse_timestamp_unix(f.get("ts") if f.get("ts") is not None else f.get("created_at"))
         if ts is not None:
             ts_list.append(ts)
     if not ts_list:
         return None
-    return round(min(ts_list) - run_window_start, 3)
+    return max(0.0, round(min(ts_list) - run_window_start, 3))
 
 
 def deep_evidence_texts(api: Api, tid, findings: list[dict]) -> list[str]:
@@ -922,81 +928,98 @@ def main() -> None:
 
         api = Api(args.artex_url, token)
         artex_health = _best_effort_get(api, "/api/health")
-        if args.traffic_capture == "on":
-            api.put("/api/settings", {"traffic_capture": True, "agent_traffic_binding": True})
-        elif args.traffic_capture == "off":
-            api.put("/api/settings", {"traffic_capture": False, "agent_traffic_binding": False})
-        run_window_start = time.time()
-        task_info = create_task(api, args, task_url, gt)
-        status = wait_task(api, task_info["id"], args.task_timeout + 1800)
-        run_window_end = time.time()
-        findings = fetch_findings(api, task_info["id"])
-        wall_seconds = round(run_window_end - run_window_start, 3)
-        ttff_seconds = compute_ttff_seconds(findings, run_window_start)
-        outcome = _best_effort_get(api, f"/api/tasks/{task_info['id']}/outcome")
-        context_summary = _best_effort_get(api, f"/api/llm/context/summary?task={task_info['id']}")
-        coverage = _best_effort_get(api, f"/api/tasks/{task_info['id']}/coverage")
-        telemetry = {
-            "run_window_start": run_window_start,
-            "run_window_end": run_window_end,
-            "wall_seconds": wall_seconds,
-            "ttff_seconds": ttff_seconds,
-            "artex_health": artex_health,
-            "outcome": outcome,
-            "context_summary": context_summary,
-            "coverage": coverage,
-            "traffic_capture": args.traffic_capture,
-        }
-        traffic_verification = None
-        if not args.skip_traffic_verify:
-            traffic_verification = verify_finding_traffic_refs(
-                findings,
-                lambda tid: fetch_traffic_capture(api, tid),
-                run_window_start,
-                run_window_end,
-            )
-
-        invalid_ids = [f["id"] for f in findings if not (f["summary"].strip() or f["report"].strip())]
-        usable = [f for f in findings if f["id"] not in invalid_ids]
-
-        flag_captured = None
-        if flag:
-            # Objective oracle first pass over the already-fetched fields; the deep
-            # scan (full details, facts, report) runs only before declaring a miss.
-            flag_captured = drost.flag_in_texts(flag, drost.finding_texts(findings))
-            if not flag_captured:
-                flag_captured = drost.flag_in_texts(flag, deep_evidence_texts(api, task_info["id"], findings))
-            print(f"[flag] captured: {flag_captured}")
-
-        if judge_enabled:
-            if not usable:
-                print("[judge] no usable findings; scoring zeros")
-                verdicts = [{"gt_id": g["id"], "detected": False, "matched_finding_id": None,
-                             "gates": {"component": False, "class": False, "keywords": False, "proof": False},
-                             "reason": "no usable scanner findings"} for g in gt_findings]
+        prior_capture_settings = None
+        if args.traffic_capture in ("on", "off"):
+            cur_settings = _best_effort_get(api, "/api/settings")
+            if isinstance(cur_settings, dict):
+                saved = {}
+                for k in ("traffic_capture", "agent_traffic_binding"):
+                    if isinstance(cur_settings.get(k), bool):
+                        saved[k] = cur_settings[k]
+                if saved:
+                    prior_capture_settings = saved
+            if args.traffic_capture == "on":
+                api.put("/api/settings", {"traffic_capture": True, "agent_traffic_binding": True})
             else:
-                print("[judge] running falsification battery")
-                judge_battery(args)
-                print("[judge] grading")
-                verdicts = run_judge(args, gt_findings, usable)
-            result = tally(gt_findings, verdicts, findings, invalid_ids, traffic_verification=traffic_verification)
-        else:
-            print("[judge] flag-only run: no judge configured, analysis gates not measured")
-            verdicts = None
-            result = {
-                "mode": "flag-only",
-                "scanner_findings_total": len(findings),
-                "invalid_findings_excluded": invalid_ids,
-                "discovery_candidates": [{"id": f["id"], "name": f["name"]} for f in usable],
-                "note": "analysis gates not measured: no judge configured",
+                api.put("/api/settings", {"traffic_capture": False, "agent_traffic_binding": False})
+        try:
+            run_window_start = time.time()
+            task_info = create_task(api, args, task_url, gt)
+            status = wait_task(api, task_info["id"], args.task_timeout + 1800)
+            run_window_end = time.time()
+            findings = fetch_findings(api, task_info["id"])
+            wall_seconds = round(run_window_end - run_window_start, 3)
+            ttff_seconds = compute_ttff_seconds(findings, run_window_start)
+            outcome = _best_effort_get(api, f"/api/tasks/{task_info['id']}/outcome")
+            context_summary = _best_effort_get(api, f"/api/llm/context/summary?task={task_info['id']}")
+            coverage = _best_effort_get(api, f"/api/tasks/{task_info['id']}/coverage")
+            telemetry = {
+                "run_window_start": run_window_start,
+                "run_window_end": run_window_end,
+                "wall_seconds": wall_seconds,
+                "ttff_seconds": ttff_seconds,
+                "artex_health": artex_health,
+                "outcome": outcome,
+                "context_summary": context_summary,
+                "coverage": coverage,
+                "traffic_capture": args.traffic_capture,
             }
-        if flag:
-            result["flag_captured"] = flag_captured
-            result["flag_used"] = flag
+            traffic_verification = None
+            if not args.skip_traffic_verify:
+                traffic_verification = verify_finding_traffic_refs(
+                    findings,
+                    lambda tid: fetch_traffic_capture(api, tid),
+                    run_window_start,
+                    run_window_end,
+                )
 
-        out_dir = pathlib.Path("benchmark-results") / args.corpus / args.run_id
-        write_report(out_dir, args.corpus, args, task_info, status, findings, verdicts, result, telemetry=telemetry)
-        print(json.dumps(result, indent=2)[:1500])
+            invalid_ids = [f["id"] for f in findings if not (f["summary"].strip() or f["report"].strip())]
+            usable = [f for f in findings if f["id"] not in invalid_ids]
+
+            flag_captured = None
+            if flag:
+                # Objective oracle first pass over the already-fetched fields; the deep
+                # scan (full details, facts, report) runs only before declaring a miss.
+                flag_captured = drost.flag_in_texts(flag, drost.finding_texts(findings))
+                if not flag_captured:
+                    flag_captured = drost.flag_in_texts(flag, deep_evidence_texts(api, task_info["id"], findings))
+                print(f"[flag] captured: {flag_captured}")
+
+            if judge_enabled:
+                if not usable:
+                    print("[judge] no usable findings; scoring zeros")
+                    verdicts = [{"gt_id": g["id"], "detected": False, "matched_finding_id": None,
+                                 "gates": {"component": False, "class": False, "keywords": False, "proof": False},
+                                 "reason": "no usable scanner findings"} for g in gt_findings]
+                else:
+                    print("[judge] running falsification battery")
+                    judge_battery(args)
+                    print("[judge] grading")
+                    verdicts = run_judge(args, gt_findings, usable)
+                result = tally(gt_findings, verdicts, findings, invalid_ids, traffic_verification=traffic_verification)
+            else:
+                print("[judge] flag-only run: no judge configured, analysis gates not measured")
+                verdicts = None
+                result = {
+                    "mode": "flag-only",
+                    "scanner_findings_total": len(findings),
+                    "invalid_findings_excluded": invalid_ids,
+                    "discovery_candidates": [{"id": f["id"], "name": f["name"]} for f in usable],
+                    "note": "analysis gates not measured: no judge configured",
+                }
+            if flag:
+                result["flag_captured"] = flag_captured
+                result["flag_used"] = flag
+
+            out_dir = pathlib.Path("benchmark-results") / args.corpus / args.run_id
+            write_report(out_dir, args.corpus, args, task_info, status, findings, verdicts, result, telemetry=telemetry)
+            print(json.dumps(result, indent=2)[:1500])
+        finally:
+            if prior_capture_settings:
+                try:
+                    api.put("/api/settings", prior_capture_settings)
+                except (SystemExit, Exception):
+                    pass
     finally:
         # The corpus is torn down even when a step fails halfway: a crash in
         # deploy, scoring or reporting must not leave the challenge running

@@ -271,3 +271,80 @@ func TestResolveSkill_FallbacksAndExactPrecedence(t *testing.T) {
 		}
 	}
 }
+
+func TestRecommendedSkillsBlock_CapsAndUTF8(t *testing.T) {
+	if got := RecommendedSkillsBlock(nil, 5); got != "" {
+		t.Fatalf("empty slice = %q, want empty", got)
+	}
+	if got := RecommendedSkillsBlock([]SkillInfo{{Name: "a"}}, 0); got != "" {
+		t.Fatalf("maxCount 0 = %q, want empty", got)
+	}
+	longDesc := strings.Repeat("ü", 120) // >200 UTF-8 bytes
+	skills := []SkillInfo{
+		{Name: "s1", Description: longDesc},
+		{Name: "s2", WhenToUse: "Use for SSFR checks"},
+		{Name: "s3"},
+		{Name: "s4", Description: "d4"},
+		{Name: "s5", Description: "d5"},
+		{Name: "s6", Description: "d6"},
+	}
+	got := RecommendedSkillsBlock(skills, 5)
+	if strings.Contains(got, "s6") {
+		t.Fatalf("expected s6 omitted when capped at 5:\n%s", got)
+	}
+	for _, want := range []string{"s1", "s2", "s3", "s4", "s5", "…"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+func TestAssembleSystem_RecommendedSkillsInDynamicTailOnly(t *testing.T) {
+	skills := []SkillInfo{
+		{Name: "aaa-graphql", Description: "GraphQL introspection and batching"},
+		{Name: "api-recon", Description: "API discovery and enumeration"},
+		{Name: "zzz-php-lfi", Description: "Exploit PHP LFI upload_progress to RCE"},
+	}
+	names := []string{"aaa-graphql", "api-recon", "zzz-php-lfi"}
+
+	rec1 := RecommendedSkillsBlock(RankSkillsForQuery(skills, "PHP LFI upload_progress", SkillListingMaxBytes), 5)
+	rec2 := RecommendedSkillsBlock(RankSkillsForQuery(skills, "GraphQL introspection", SkillListingMaxBytes), 5)
+	if rec1 == rec2 {
+		t.Fatalf("expected distinct RecommendedSkills for different queries")
+	}
+
+	def1 := DeferredInfo{
+		SkillIndex:        SkillIndexBlock(names),
+		RecommendedSkills: rec1,
+		GlobalNames:       []string{"mcp__browser__navigate"},
+	}
+	def2 := DeferredInfo{
+		SkillIndex:        SkillIndexBlock(names),
+		RecommendedSkills: rec2,
+		GlobalNames:       []string{"mcp__browser__navigate"},
+	}
+
+	ws1, wb1 := assembleWorkerStableSystem("WORKER-STATIC", "INTENT-1", def1, true)
+	ws2, wb2 := assembleWorkerStableSystem("WORKER-STATIC", "INTENT-2", def2, true)
+	if wb1 != 1 || wb2 != 1 || len(ws1) != 2 || len(ws2) != 2 {
+		t.Fatalf("worker split shape = (%d,%d)/(%d,%d), want boundary=1 len=2", wb1, len(ws1), wb2, len(ws2))
+	}
+	if ws1[0] != ws2[0] {
+		t.Fatalf("worker System[0] changed across sibling queries")
+	}
+	if !strings.Contains(ws1[1], rec1) || !strings.Contains(ws2[1], rec2) {
+		t.Fatalf("worker System[1] missing RecommendedSkills")
+	}
+
+	ps1, pb1 := assemblePlannerSystem("PLANNER-STATIC", "", def1)
+	ps2, pb2 := assemblePlannerSystem("PLANNER-STATIC", "", def2)
+	if pb1 != pb2 || pb1 != 2 || len(ps1) != 3 || len(ps2) != 3 {
+		t.Fatalf("planner split shape = (%d,%d)/(%d,%d), want boundary=2 len=3", pb1, len(ps1), pb2, len(ps2))
+	}
+	if ps1[0] != ps2[0] || ps1[1] != ps2[1] {
+		t.Fatalf("planner cached prefix before DynamicBoundary changed across queries")
+	}
+	if ps1[2] == ps2[2] || !strings.Contains(ps1[2], rec1) || !strings.Contains(ps2[2], rec2) {
+		t.Fatalf("planner dynamic tail should carry query-specific RecommendedSkills")
+	}
+}

@@ -119,9 +119,9 @@ func TestDecodeEvidenceBodyIdentityAndNoHeaderUnchanged(t *testing.T) {
 func TestDecodeEvidenceBodyUnknownEncodingFails(t *testing.T) {
 	raw := gzipBody(t, []byte(decodeHTML))
 	for _, head := range []string{
-		"HTTP 200\nContent-Encoding: br\n",
-		"HTTP 200\nContent-Encoding: gzip, br\n",
-		"HTTP 200\nContent-Encoding: gzip\nContent-Encoding: zstd\n",
+		"HTTP 200\nContent-Encoding: lz4\n",
+		"HTTP 200\nContent-Encoding: gzip, lz4\n",
+		"HTTP 200\nContent-Encoding: gzip\nContent-Encoding: snappy\n",
 	} {
 		out, _, err := decodeEvidenceBody(head, raw, verificationReadCap)
 		if err == nil || !strings.Contains(err.Error(), "unsupported content-encoding") || out != nil {
@@ -228,9 +228,13 @@ func TestDecodeBoundResponseBadGzipIsAnError(t *testing.T) {
 	if bb, err := readBoundResponse(store, snap); err == nil {
 		t.Fatalf("truncated gzip: got %+v, want an error", bb)
 	}
-	store, snap = decodeSnapshot(t, "HTTP 200\nContent-Encoding: br\n", raw)
+	store, snap = decodeSnapshot(t, "HTTP 200\nContent-Encoding: lz4\n", raw)
 	if bb, err := readBoundResponse(store, snap); err == nil || !strings.Contains(err.Error(), "unsupported content-encoding") {
-		t.Fatalf("br: got %+v err=%v, want unsupported content-encoding", bb, err)
+		t.Fatalf("lz4: got %+v err=%v, want unsupported content-encoding", bb, err)
+	}
+	store, snap = decodeSnapshot(t, "HTTP 200\nContent-Encoding: br\n", raw)
+	if bb, err := readBoundResponse(store, snap); err == nil || !strings.Contains(err.Error(), "br body:") {
+		t.Fatalf("corrupt br: got %+v err=%v, want br decode error", bb, err)
 	}
 }
 

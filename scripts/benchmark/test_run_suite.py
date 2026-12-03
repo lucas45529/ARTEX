@@ -435,6 +435,73 @@ class RunSubcommandTests(unittest.TestCase):
             self.assertEqual(summary["items"][1]["returncode"], 0)
             self.assertTrue(summary["items"][1]["ok"])
 
+    def test_rerun_unlinks_stale_item_artifacts_and_restores_settings(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(json.dumps([{"type": "drost", "id": "DBEN-v1-002"}]), encoding="utf-8")
+            out_dir = root / "suites"
+            stale_dir = out_dir / "lbl" / "DBEN-v1-002"
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            (stale_dir / "results.json").write_text('{"stale": true}', encoding="utf-8")
+            (stale_dir / "report.md").write_text("# stale report\n", encoding="utf-8")
+
+            http_calls = []
+
+            def fake_http(method, url, token="", body=None, timeout=30):
+                http_calls.append((method, url, body))
+                if method == "GET" and url.endswith("/api/settings"):
+                    return {"traffic_capture": False, "agent_traffic_binding": False}
+                return {"ok": True}
+
+            def fake_subproc(cmd, *, cwd=None, env=None, capture_output=True, text=True, check=False):
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="failed without output")
+
+            with mock.patch("builtins.print"), \
+                 mock.patch.object(run_suite.subprocess, "run", side_effect=fake_subproc), \
+                 mock.patch.dict("os.environ", {"ARTEX_TOKEN": "tok-test"}, clear=False), \
+                 mock.patch.object(run_suite, "_http_json", side_effect=fake_http):
+                rc = run_suite.main([
+                    "run",
+                    "--manifest", str(manifest_path),
+                    "--drost-repo", "/tmp/drost",
+                    "--out-dir", str(out_dir),
+                    "--label", "lbl",
+                    "--artex-url", "http://127.0.0.1:8787",
+                    "--traffic-capture",
+                ])
+
+            self.assertEqual(rc, 0)
+            self.assertFalse((stale_dir / "results.json").exists())
+            self.assertFalse((stale_dir / "report.md").exists())
+            puts = [c for c in http_calls if c[0] == "PUT" and c[1].endswith("/api/settings")]
+            self.assertEqual(len(puts), 2)
+            self.assertEqual(puts[0][2], {"traffic_capture": True})
+            self.assertEqual(puts[1][2], {"traffic_capture": False, "agent_traffic_binding": False})
+
+    def test_compare_emits_integrity_warnings_for_mismatches_and_self_compare(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            bdir = root / "before" / "item-1"
+            adir = root / "after" / "item-1"
+            bdir.mkdir(parents=True)
+            adir.mkdir(parents=True)
+            b_res = _make_drost_result(task_id=42, status="done", flag_captured=True)
+            b_res.update({"corpus": "drost-DBEN-v1-002", "ground_truth_sha256": "aaaa11112222", "run_window_start": 100.0})
+            a_res = _make_drost_result(task_id=42, status="done", flag_captured=True)
+            a_res.update({"corpus": "drost-DBEN-v1-005", "ground_truth_sha256": "bbbb33334444", "run_window_start": 100.0})
+            (bdir / "results.json").write_text(json.dumps(b_res), encoding="utf-8")
+            (adir / "results.json").write_text(json.dumps(a_res), encoding="utf-8")
+
+            sc = run_suite.compare_directories(root / "before", root / "after", n_resamples=50, seed=1)
+            warns = sc["integrity_warnings"]
+            self.assertEqual(len(warns), 3)
+            md = run_suite.render_markdown(sc)
+            self.assertIn("## Integrity Warnings", md)
+            self.assertIn("corpus mismatch", md)
+            self.assertIn("ground_truth_sha256 mismatch", md)
+            self.assertIn("possible self-comparison", md)
+
 
 if __name__ == "__main__":
     unittest.main()

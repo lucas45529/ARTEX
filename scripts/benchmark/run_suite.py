@@ -53,6 +53,17 @@ def _resolve_artex_token() -> str:
         return ""
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _urlopen_for(url: str, req: urllib.request.Request, timeout: int):
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host in _LOOPBACK_HOSTS:
+        return _LOOPBACK_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _http_json(method: str, url: str, token: str = "", body: dict | None = None, timeout: int = 30) -> dict | None:
     """Best-effort JSON HTTP request returning parsed dict or None on failure."""
     data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -62,7 +73,7 @@ def _http_json(method: str, url: str, token: str = "", body: dict | None = None,
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_for(url, req, timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             parsed = json.loads(raw or "{}")
             return parsed if isinstance(parsed, dict) else None
@@ -231,6 +242,11 @@ def run_single_item(item: dict, args: argparse.Namespace, label_dir: pathlib.Pat
 
     item_out_dir = label_dir / item_id
     item_out_dir.mkdir(parents=True, exist_ok=True)
+    dest_results = item_out_dir / "results.json"
+    dest_report = item_out_dir / "report.md"
+    for stale in (dest_results, dest_report):
+        if stale.exists() or stale.is_symlink():
+            stale.unlink()
 
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=f"suite-{item_id}-") as tmp_cwd:
@@ -247,8 +263,6 @@ def run_single_item(item: dict, args: argparse.Namespace, label_dir: pathlib.Pat
         raw_results = raw_item_dir / "results.json"
         raw_report = raw_item_dir / "report.md"
 
-        dest_results = item_out_dir / "results.json"
-        dest_report = item_out_dir / "report.md"
         has_results = False
         has_report = False
 
@@ -304,23 +318,50 @@ def cmd_run(args: argparse.Namespace) -> int:
     label_dir.mkdir(parents=True, exist_ok=True)
 
     token = _resolve_artex_token()
+    prior_capture_settings: dict[str, bool] | None = None
     traffic_capture_applied = False
-    if args.traffic_capture:
+    if args.traffic_capture and args.artex_url and token:
+        cur_settings = _http_json(
+            "GET",
+            f"{args.artex_url.rstrip('/')}/api/settings",
+            token=token,
+            timeout=15,
+        )
+        if isinstance(cur_settings, dict):
+            saved = {
+                k: cur_settings[k]
+                for k in ("traffic_capture", "agent_traffic_binding")
+                if isinstance(cur_settings.get(k), bool)
+            }
+            if saved:
+                prior_capture_settings = saved
         traffic_capture_applied = configure_traffic_capture(args.artex_url, token, True)
         if not traffic_capture_applied:
             print("[suite] warning: --traffic-capture requested but PUT /api/settings failed or no token", file=sys.stderr)
+    elif args.traffic_capture:
+        print("[suite] warning: --traffic-capture requested but PUT /api/settings failed or no token", file=sys.stderr)
 
     started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     summaries: list[dict] = []
-    for idx, item in enumerate(items, start=1):
-        print(f"[suite] ({idx}/{len(items)}) running {item['item_id']} ({item['type']})")
-        rec = run_single_item(item, args, label_dir, token)
-        summaries.append(rec)
-        print(
-            f"[suite] ({idx}/{len(items)}) finished {item['item_id']}: "
-            f"rc={rec['returncode']} status={rec['task_status']} passed={rec['passed']} "
-            f"elapsed={rec['elapsed_seconds']}s"
-        )
+    try:
+        for idx, item in enumerate(items, start=1):
+            print(f"[suite] ({idx}/{len(items)}) running {item['item_id']} ({item['type']})")
+            rec = run_single_item(item, args, label_dir, token)
+            summaries.append(rec)
+            print(
+                f"[suite] ({idx}/{len(items)}) finished {item['item_id']}: "
+                f"rc={rec['returncode']} status={rec['task_status']} passed={rec['passed']} "
+                f"elapsed={rec['elapsed_seconds']}s"
+            )
+    finally:
+        if prior_capture_settings and args.artex_url and token:
+            _http_json(
+                "PUT",
+                f"{args.artex_url.rstrip('/')}/api/settings",
+                token=token,
+                body=prior_capture_settings,
+                timeout=15,
+            )
 
     finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     completed = sum(1 for s in summaries if s["ok"])
@@ -796,12 +837,35 @@ def _compute_pass_block(
     }
 
 
+def _verdict_credited(v: dict, res: dict, seen_matches: set[tuple]) -> bool:
+    if not isinstance(v, dict) or not v.get("detected"):
+        return False
+    gates = v.get("gates") or {}
+    if gates.get("proof") is not True:
+        return False
+    mid = v.get("matched_finding_id")
+    if type(mid) not in (int, str):
+        return False
+    invalid_set = {(type(x), x) for x in (res.get("invalid_findings_excluded") or [])}
+    mkey = (type(mid), mid)
+    if mkey in invalid_set:
+        return False
+    failures = res.get("traffic_verification_failures") or {}
+    if isinstance(failures, dict) and str(mid) in failures:
+        return False
+    if mkey in seen_matches:
+        return False
+    seen_matches.add(mkey)
+    return True
+
+
 def _extract_gt_verdict_pairs(
     paired_ids: list[str],
     before_map: dict[str, dict],
     after_map: dict[str, dict],
 ) -> tuple[list[bool], list[bool]]:
-    """Pair per-ground-truth verdicts across before/after for image-mode items."""
+    """Pair per-ground-truth verdicts across before/after for image-mode items,
+    enforcing tally() disqualifications (proof==True, valid, traffic-verified, unique match)."""
     b_bools: list[bool] = []
     a_bools: list[bool] = []
     for item_id in paired_ids:
@@ -815,13 +879,13 @@ def _extract_gt_verdict_pairs(
             continue
         b_by_gt = {str(v.get("gt_id")): v for v in b_verdicts if isinstance(v, dict) and v.get("gt_id")}
         a_by_gt = {str(v.get("gt_id")): v for v in a_verdicts if isinstance(v, dict) and v.get("gt_id")}
+        b_seen: set[tuple] = set()
+        a_seen: set[tuple] = set()
         for gt_id in sorted(set(b_by_gt) & set(a_by_gt)):
             bv = b_by_gt[gt_id]
             av = a_by_gt[gt_id]
-            b_pass = bool(bv.get("detected")) and bool((bv.get("gates") or {}).get("proof", True))
-            a_pass = bool(av.get("detected")) and bool((av.get("gates") or {}).get("proof", True))
-            b_bools.append(b_pass)
-            a_bools.append(a_pass)
+            b_bools.append(_verdict_credited(bv, b_res, b_seen))
+            a_bools.append(_verdict_credited(av, a_res, a_seen))
     return b_bools, a_bools
 
 
@@ -843,6 +907,7 @@ def compare_directories(
     only_after = sorted(after_keys - before_keys)
 
     per_item: list[dict] = []
+    integrity_warnings: list[str] = []
     drost_b: list[bool] = []
     drost_a: list[bool] = []
     item_pass_b: list[bool] = []
@@ -850,8 +915,27 @@ def compare_directories(
     all_image_with_verdicts = bool(paired_ids)
 
     for item_id in paired_ids:
-        bm = extract_item_metrics(before_map[item_id])
-        am = extract_item_metrics(after_map[item_id])
+        b_raw = before_map[item_id]
+        a_raw = after_map[item_id]
+        b_corpus = str(b_raw.get("corpus") or "")
+        a_corpus = str(a_raw.get("corpus") or "")
+        if b_corpus != a_corpus:
+            integrity_warnings.append(f"{item_id}: corpus mismatch ({b_corpus!r} vs {a_corpus!r})")
+        b_sha = str(b_raw.get("ground_truth_sha256") or "")
+        a_sha = str(a_raw.get("ground_truth_sha256") or "")
+        if b_sha and a_sha and b_sha != a_sha:
+            integrity_warnings.append(f"{item_id}: ground_truth_sha256 mismatch ({b_sha[:12]} vs {a_sha[:12]})")
+        b_tid = (b_raw.get("task") or {}).get("id") if isinstance(b_raw.get("task"), dict) else None
+        a_tid = (a_raw.get("task") or {}).get("id") if isinstance(a_raw.get("task"), dict) else None
+        b_win = b_raw.get("run_window_start")
+        a_win = a_raw.get("run_window_start")
+        if b_tid is not None and b_tid == a_tid and b_win is not None and b_win == a_win:
+            integrity_warnings.append(
+                f"{item_id}: identical task.id ({b_tid}) and run_window_start ({b_win}); possible self-comparison"
+            )
+
+        bm = extract_item_metrics(b_raw)
+        am = extract_item_metrics(a_raw)
         per_item.append({"item_id": item_id, "before": bm, "after": am})
 
         if bm["passed"] is not None and am["passed"] is not None:
@@ -946,6 +1030,7 @@ def compare_directories(
         "drost_flag_capture": drost_block,
         "image_gt_detection": image_gt_block,
         "efficiency_metrics": efficiency_metrics,
+        "integrity_warnings": integrity_warnings,
         "per_item": per_item,
     }
 
@@ -1044,6 +1129,9 @@ def render_markdown(scorecard: dict) -> str:
             f"{_fmt_num(b['input_tokens'], 'tok')} | {_fmt_num(a['input_tokens'], 'tok')} | "
             f"{_fmt_num(b['cache_read_ratio'], 'ratio')} | {_fmt_num(a['cache_read_ratio'], 'ratio')} |"
         )
+
+    if scorecard.get("integrity_warnings"):
+        lines += ["", "## Integrity Warnings", ""] + [f"- {w}" for w in scorecard["integrity_warnings"]]
 
     lines.append("")
     return "\n".join(lines)

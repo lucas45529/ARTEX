@@ -653,3 +653,65 @@ func TestEngineLoopDetectionMarksExhaustedAndNotifies(t *testing.T) {
 		}
 	})
 }
+
+func TestDrainIfAllQuietPreservesNonQuietTrigger(t *testing.T) {
+	tt := newTestTask("q-toctou")
+	tt.NotifyDone(1)
+	tt.NotifyFinding(1, "sqli on /login")
+
+	if tt.drainIfAllQuiet() {
+		t.Fatal("drainIfAllQuiet must return false when a finding trigger is pending")
+	}
+	left := tt.drainTriggers()
+	if len(left) != 2 || left[1].Kind != "finding" {
+		t.Fatalf("expected triggers preserved after false drainIfAllQuiet, got %+v", left)
+	}
+
+	tt.NotifyDone(2)
+	if !tt.drainIfAllQuiet() {
+		t.Fatal("drainIfAllQuiet must return true and drain when only quiet triggers exist")
+	}
+	if left := tt.drainTriggers(); len(left) != 0 {
+		t.Fatalf("expected empty pendingTriggers after true drainIfAllQuiet, got %+v", left)
+	}
+}
+
+func TestConcurrentEngineRunSpawnsExactWorkers(t *testing.T) {
+	e := NewEngine(nil)
+	e.debounce = 5 * time.Millisecond
+	tt := newTestTask("conc-run")
+	store := newFakeEngineStore()
+	e.setTestStore(tt.ID, store)
+	e.execIntentHook = func(ctx context.Context, name string, task *Task, intent *db.Node, hasChatMessage bool, requestID, message string) (harness.TerminalReason, agent.WriteCounts, error) {
+		return harness.ReasonCompleted, agent.WriteCounts{}, nil
+	}
+	e.planRoundHook = func(ctx context.Context, taskID int64, task *Task, triggers []agent.TriggerEvent) (bool, string, error) {
+		return false, "", nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		_ = e.Wait(context.Background())
+	}()
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			e.Run(ctx, tt)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	e.workerMu.Lock()
+	live := e.liveWorkers[tt.ID]
+	e.workerMu.Unlock()
+	if live != 1 {
+		t.Fatalf("concurrent Engine.Run liveWorkers = %d, want 1", live)
+	}
+}

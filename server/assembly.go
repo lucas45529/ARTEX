@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
@@ -55,6 +56,7 @@ func wireAgentAugmentWithDataDir(pg *db.DB, skillDir, dataDir string, hostTools 
 		var closers []io.Closer
 		serverTools := map[string][]string{} // server name → its tool names
 		var allNames, globalNames []string
+		var skillIndex, recommendedSkills string
 		globalSet := map[string]bool{}
 		if agentKey != "auto" {
 			if names, _ := pg.AgentSkillNames(a.ID); len(names) > 0 {
@@ -63,35 +65,7 @@ func wireAgentAugmentWithDataDir(pg *db.DB, skillDir, dataDir string, hostTools 
 					nameSet[n] = true
 				}
 				if allReg, err := loadSkillsConfined(skillDir, privateTempRoot(dataDir)); err == nil && allReg != nil {
-					var matched []skill.Skill
-					var infos []agent.SkillInfo
-					byDir := map[string]skill.Skill{}
-					for _, s := range allReg.List() {
-						// match by directory name (Base of Dir), not by skill display Name
-						if s.Dir != "" && nameSet[filepath.Base(s.Dir)] {
-							dirBase := filepath.Base(s.Dir)
-							matched = append(matched, s)
-							byDir[dirBase] = s
-							infos = append(infos, agent.SkillInfo{
-								Name:        s.Name,
-								Description: s.Description,
-								WhenToUse:   s.WhenToUse,
-								Dir:         dirBase,
-							})
-						}
-					}
-					if len(matched) > 0 {
-						ranked := agent.RankSkillsForQuery(infos, agent.ToolQueryFrom(ctx), agent.SkillListingMaxBytes)
-						reg = skill.NewRegistry()
-						for _, info := range ranked {
-							if s, ok := byDir[info.Dir]; ok {
-								reg.Add(s)
-							}
-						}
-						if len(reg.List()) == 0 {
-							reg = nil
-						}
-					}
+					reg, skillIndex, recommendedSkills = assembleSkillRegistryAndHints(allReg, nameSet, agent.ToolQueryFrom(ctx))
 				}
 			}
 			// A server named by any visible skill's `mcps:` is skill-gated: its tools
@@ -237,21 +211,64 @@ func wireAgentAugmentWithDataDir(pg *db.DB, skillDir, dataDir string, hostTools 
 				browser.AgentDone(browserHolder)
 			}
 		}
-		var skillNames []string
-		if reg != nil {
-			for _, s := range reg.List() {
-				skillNames = append(skillNames, s.Name)
-			}
-		}
 		def := agent.DeferredInfo{
-			Deferred:    allNames,
-			GlobalNames: globalNames,
-			Unlock:      unlock,
-			UnlockSkill: unlockSkill,
-			SkillIndex:  agent.SkillIndexBlockRanked(skillNames),
+			Deferred:          allNames,
+			GlobalNames:       globalNames,
+			Unlock:            unlock,
+			UnlockSkill:       unlockSkill,
+			SkillIndex:        skillIndex,
+			RecommendedSkills: recommendedSkills,
 		}
 		return extra, def, cleanup
 	})
+}
+
+// assembleSkillRegistryAndHints packs visible skills into a deterministic,
+// alphabetically ordered Registry (keeping the Skill tool schema and System[0]
+// byte-identical across sibling intents) and computes query-ranked dynamic hints.
+func assembleSkillRegistryAndHints(allReg *skill.Registry, nameSet map[string]bool, query string) (reg *skill.Registry, skillIndex, recommendedSkills string) {
+	if allReg == nil || len(nameSet) == 0 {
+		return nil, "", ""
+	}
+	var matched []skill.Skill
+	var infos []agent.SkillInfo
+	for _, s := range allReg.List() {
+		if s.Dir != "" && nameSet[filepath.Base(s.Dir)] {
+			matched = append(matched, s)
+			infos = append(infos, agent.SkillInfo{
+				Name:        s.Name,
+				Description: s.Description,
+				WhenToUse:   s.WhenToUse,
+				Dir:         filepath.Base(s.Dir),
+			})
+		}
+	}
+	if len(matched) == 0 {
+		return nil, "", ""
+	}
+	sort.SliceStable(matched, func(i, j int) bool {
+		if matched[i].Name != matched[j].Name {
+			return matched[i].Name < matched[j].Name
+		}
+		return filepath.Base(matched[i].Dir) < filepath.Base(matched[j].Dir)
+	})
+	reg = skill.NewRegistry()
+	for _, s := range matched {
+		reg.Add(s)
+	}
+	if len(reg.List()) == 0 {
+		return nil, "", ""
+	}
+	names := make([]string, 0, len(matched))
+	for _, s := range reg.List() {
+		names = append(names, s.Name)
+	}
+	skillIndex = agent.SkillIndexBlock(names)
+	if q := strings.TrimSpace(query); q != "" {
+		ranked := agent.RankSkillsForQuery(infos, q, agent.SkillListingMaxBytes)
+		recommendedSkills = agent.RecommendedSkillsBlock(ranked, 5)
+	}
+	return reg, skillIndex, recommendedSkills
 }
 
 func idSet(ids []int64) map[int64]bool {

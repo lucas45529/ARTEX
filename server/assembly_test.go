@@ -8,6 +8,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -89,5 +90,41 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	defer c2()
 	if !hasSkillTool(combined) {
 		t.Fatalf("AugmentTools should surface the Skill meta-tool")
+	}
+}
+
+func TestAssembleSkillRegistryDeterministicAcrossQueries(t *testing.T) {
+	allReg := skill.NewRegistry()
+	allReg.Add(skill.Skill{Name: "zzz-php-lfi", Description: "PHP LFI upload_progress to RCE", Dir: "/skills/zzz-php-lfi"})
+	allReg.Add(skill.Skill{Name: "aaa-graphql", Description: "GraphQL introspection and batching", Dir: "/skills/aaa-graphql"})
+	allReg.Add(skill.Skill{Name: "api-recon", Description: "API discovery and enumeration", Dir: "/skills/api-recon"})
+
+	nameSet := map[string]bool{
+		"zzz-php-lfi": true,
+		"aaa-graphql": true,
+		"api-recon":   true,
+	}
+
+	reg1, idx1, rec1 := assembleSkillRegistryAndHints(allReg, nameSet, "PHP LFI upload_progress")
+	reg2, idx2, rec2 := assembleSkillRegistryAndHints(allReg, nameSet, "GraphQL introspection")
+	regEmpty, idxEmpty, recEmpty := assembleSkillRegistryAndHints(allReg, nameSet, "")
+
+	if reg1 == nil || reg2 == nil || regEmpty == nil {
+		t.Fatal("expected non-nil registries")
+	}
+	p1 := reg1.Tool().Prompt()
+	p2 := reg2.Tool().Prompt()
+	p3 := regEmpty.Tool().Prompt()
+	if p1 != p2 || p1 != p3 {
+		t.Fatalf("Skill tool description differed across sibling queries:\np1=%s\np2=%s", p1, p2)
+	}
+	if idx1 != idx2 || idx1 != idxEmpty {
+		t.Fatalf("SkillIndex differed across sibling queries:\nidx1=%s\nidx2=%s", idx1, idx2)
+	}
+	if recEmpty != "" {
+		t.Fatalf("empty query should produce empty RecommendedSkills, got %q", recEmpty)
+	}
+	if rec1 == rec2 || rec1 == "" || rec2 == "" {
+		t.Fatalf("expected distinct non-empty RecommendedSkills for different queries: rec1=%q rec2=%q", rec1, rec2)
 	}
 }

@@ -908,10 +908,17 @@ func plannerSystem(goal, dataDir, workDir string) string {
 }
 
 // assemblePlannerSystem places the task-stable planner system segments before
-// DynamicBoundary and appends the per-round random-nonce lessons frame after
-// DynamicBoundary so cross-round planner prompt caching holds.
+// DynamicBoundary and appends per-round dynamic segments (recommended skills
+// and the random-nonce lessons frame) after DynamicBoundary so cross-round
+// planner prompt caching holds.
 func assemblePlannerSystem(staticBody, lessonsBlock string, def DeferredInfo) (system []string, boundary int) {
 	system, boundary = deferredSystem(staticBody, def)
+	if rec := strings.TrimSpace(def.RecommendedSkills); rec != "" {
+		if boundary <= 0 {
+			boundary = len(system)
+		}
+		system = append(system, rec)
+	}
 	if lessons := frameLessonsBlock(lessonsBlock); lessons != "" {
 		if boundary <= 0 {
 			boundary = len(system)
@@ -921,25 +928,21 @@ func assemblePlannerSystem(staticBody, lessonsBlock string, def DeferredInfo) (s
 	return system, boundary
 }
 
-const (
-	// plannerFinalSettlementBudget gives the final coordinator-driven planner
-	// round a 120s settlement window even when the task deadline has expired
-	// (mirrors FinalSettlementBudget in taskclock.go).
-	plannerFinalSettlementBudget = 120 * time.Second
-	// plannerDefaultRoundBudget caps normal planner rounds when both maxTurns
-	// and task DeadlineUnix are unbounded (0).
-	plannerDefaultRoundBudget = 600 * time.Second
-)
-
 func plannerRoundMaxDuration(tc TaskClock, maxTurns int) (maxDur time.Duration, clamped bool) {
+	return plannerRoundMaxDurationFor(tc, maxTurns, false)
+}
+
+func plannerRoundMaxDurationFor(tc TaskClock, maxTurns int, budgetWrapUp bool) (maxDur time.Duration, clamped bool) {
+	if budgetWrapUp {
+		tc.Final = true
+	}
 	if tc.Final {
-		return plannerFinalSettlementBudget, true
+		return ClampPlannerDuration(tc, 0)
 	}
-	var ownBudget time.Duration
-	if maxTurns == 0 && tc.DeadlineUnix == 0 {
-		ownBudget = plannerDefaultRoundBudget
+	if maxTurns > 0 && tc.DeadlineUnix <= 0 {
+		return 0, false
 	}
-	return clampMaxDuration(tc.DeadlineUnix, ownBudget)
+	return ClampPlannerDuration(tc, 0)
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -1064,12 +1067,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		sysBody += constraints // inject the operation constraints (if any) into the system prompt, bounding exploration
 	}
 	system, boundary := assemblePlannerSystem(sysBody, p.lessonsBlock, def)
-	// Final rounds get FinalSettlementBudget (120s); unbounded normal rounds
-	// (maxTurns==0 && DeadlineUnix==0) get a 600s cap; deadlined tasks clamp to
-	// remaining time so a running round enters wrap-up cleanly.
-	maxDur, clamped := plannerRoundMaxDuration(tc, p.maxTurns)
+	// Final rounds and budget wrap-up rounds get FinalSettlementBudget (120s);
+	// unbounded normal rounds (maxTurns==0 && DeadlineUnix==0) get a 600s cap;
+	// deadlined tasks clamp to remaining time so a running round enters wrap-up cleanly.
+	maxDur, clamped := plannerRoundMaxDurationFor(tc, p.maxTurns, budgetRound.WrapUp)
 	settle := wrapupSettlement("planner", nil)
-	if tc.DeadlineUnix > 0 || tc.Final {
+	if tc.DeadlineUnix > 0 || tc.Final || budgetRound.WrapUp {
 		settle = wrapupSettlementForTask("planner", nil, clamped)
 	}
 	opts := agentcore.Options{

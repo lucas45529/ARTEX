@@ -1971,18 +1971,23 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			// A finding closes a goal only when server-side verification confirms at least
 			// one bound traffic_ref matching the finding's asset host (#124, P4.3), or
 			// when traffic capture is globally disabled and the finding carries observed
-			// evidence/PoC. Lookup errors fail closed when capture is active.
+			// evidence/PoC backed by a recorded tool_result activity (or S1 verified=true).
+			// Lookup errors always fail closed.
 			if evidenceNode.Kind == db.KindFinding {
 				captureOff := t.trafficDisabled || trafficCaptureExplicitlyOff()
 				if captureOff {
 					provenByTraffic := false
 					if t.trafficProofChecker != nil {
-						if check, err := t.ts.VerifyFindingProofForNode(ctx, evidenceNode.ID, t.trafficProofChecker); err == nil && check.Proven {
+						check, err := t.ts.VerifyFindingProofForNode(ctx, evidenceNode.ID, t.trafficProofChecker)
+						if err != nil {
+							return actool.Errorf(fmt.Sprintf("prove_goal refused (fail-closed): finding %d proof verification unavailable (%v). Goal %d stays open.", ev, err, goal)), nil
+						}
+						if check.Proven {
 							provenByTraffic = true
 						}
 					}
-					if !provenByTraffic && !findingHasObservedEvidence(evidenceNode) {
-						return actool.Errorf(fmt.Sprintf("prove_goal refused: traffic capture is disabled and finding %d lacks observed evidence/PoC (or is explicitly unverified/inferred). Goal %d stays open: attach observed PoC evidence to the finding or prove with an observed task-scoped fact.", ev, goal)), nil
+					if !provenByTraffic && !t.findingHasVerifiedToolEvidence(evidenceNode) {
+						return actool.Errorf(fmt.Sprintf("prove_goal refused: traffic capture is disabled and finding %d lacks observed PoC evidence backed by recorded tool output. Goal %d stays open: attach verbatim tool_result PoC evidence to the finding or prove with an observed task-scoped fact.", ev, goal)), nil
 					}
 				} else {
 					check, err := t.ts.VerifyFindingProofForNode(ctx, evidenceNode.ID, t.trafficProofChecker)
@@ -2061,32 +2066,79 @@ func duplicateFindingNote(matchDesc string, findingID, nodeID int64) string {
 // findingHasObservedEvidence reports whether a finding node carries non-empty
 // observed PoC/evidence in its payload when traffic capture is globally disabled.
 func findingHasObservedEvidence(n *db.Node) bool {
+	return extractFindingEvidenceText(n) != ""
+}
+
+func extractFindingEvidenceText(n *db.Node) string {
 	if n == nil || len(n.Payload) == 0 {
-		return false
+		return ""
 	}
 	var p map[string]any
 	if err := json.Unmarshal(n.Payload, &p); err != nil {
-		return false
+		return ""
 	}
 	if src, ok := p["source"].(string); ok && strings.EqualFold(strings.TrimSpace(src), factSourceTargetResponse) {
-		return false
+		return ""
 	}
 	if conf, ok := p["confidence"].(string); ok && strings.TrimSpace(conf) != "" && !strings.EqualFold(strings.TrimSpace(conf), "observed") {
-		return false
+		return ""
 	}
 	if v, ok := p["verified"].(bool); ok && !v {
-		return false
+		return ""
 	}
 	if s, ok := p["evidence"].(string); ok && strings.TrimSpace(s) != "" {
-		return true
+		return strings.TrimSpace(s)
 	}
 	if m, ok := p["evidence"].(map[string]any); ok {
 		if poc, ok := m["poc"].(string); ok && strings.TrimSpace(poc) != "" {
-			return true
+			return strings.TrimSpace(poc)
 		}
 	}
 	if poc, ok := p["poc"].(string); ok && strings.TrimSpace(poc) != "" {
-		return true
+		return strings.TrimSpace(poc)
+	}
+	return ""
+}
+
+// findingHasVerifiedToolEvidence checks payload hygiene and corroborates the
+// finding's PoC lines against recorded tool_result activity on the yielding
+// intent (or explicit S1 verified=true) so speculative claims cannot close goals.
+func (t *ToolSet) findingHasVerifiedToolEvidence(n *db.Node) bool {
+	poc := extractFindingEvidenceText(n)
+	if poc == "" {
+		return false
+	}
+	var p map[string]any
+	if err := json.Unmarshal(n.Payload, &p); err == nil {
+		if v, ok := p["verified"].(bool); ok && v {
+			return true
+		}
+	}
+	if t == nil || t.ts == nil {
+		return false
+	}
+	lines := factEvidenceLines(poc)
+	if len(lines) == 0 {
+		return false
+	}
+	intentIDs := make([]int64, 0, 2)
+	seen := map[int64]bool{}
+	if t.ownerNode > 0 {
+		seen[t.ownerNode] = true
+		intentIDs = append(intentIDs, t.ownerNode)
+	}
+	if edges, err := t.ts.EdgesTouching([]int64{n.ID}); err == nil {
+		for _, e := range edges {
+			if e.To == n.ID && e.Rel == db.RelYields && e.From > 0 && !seen[e.From] {
+				seen[e.From] = true
+				intentIDs = append(intentIDs, e.From)
+			}
+		}
+	}
+	for _, iid := range intentIDs {
+		if _, _, ok, err := t.ts.ToolResultActivityContainingEvidence(iid, lines); err == nil && ok {
+			return true
+		}
 	}
 	return false
 }
@@ -2195,6 +2247,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		if len(refs) == 0 && (recorded.Traffic == nil || len(recorded.Traffic.Bindings) == 0) {
+			_, _ = t.AutoBindRecentFindingTraffic(ctx, input, recorded)
 		}
 		if t.notifyFinding != nil {
 			iid := input.IntentID

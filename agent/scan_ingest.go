@@ -126,6 +126,20 @@ func (s *scanIngest) fact(summary string, detail any) {
 	})
 }
 
+// unverifiedFact records a scanner alert (e.g. raw nuclei template match) that
+// has not yet been independently reproduced, so it carries Confidence="inferred"
+// and cannot satisfy prove_goal on its own without exploitation proof.
+func (s *scanIngest) unverifiedFact(summary string, detail any) {
+	b, _ := json.Marshal(detail)
+	s.Facts = append(s.Facts, factItem{
+		Summary:    summary,
+		Detail:     strconv.Quote(string(b)),
+		Evidence:   summary,
+		Confidence: "inferred",
+		Source:     "inference",
+	})
+}
+
 func (s *scanIngest) queueGroupedFact(key scanGroupKey, entry scanGroupEntry, templateID string) {
 	if s.groups == nil {
 		s.groups = map[scanGroupKey]*scanFactGroup{}
@@ -171,7 +185,11 @@ func (s *scanIngest) finalize() {
 		}
 		if g.count <= scanFactGroupThreshold {
 			for _, e := range g.entries {
-				s.fact(e.summary, e.detail)
+				if k.kind == "nuclei" {
+					s.unverifiedFact(e.summary, e.detail)
+				} else {
+					s.fact(e.summary, e.detail)
+				}
 			}
 			continue
 		}
@@ -219,7 +237,7 @@ func (s *scanIngest) finalize() {
 				"samples":           sampleDetails,
 				"truncated_samples": g.count > len(sampleDetails),
 			}
-			s.fact(summary, detail)
+			s.unverifiedFact(summary, detail)
 		}
 	}
 	s.groupOrder = nil

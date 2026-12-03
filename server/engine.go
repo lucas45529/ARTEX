@@ -600,23 +600,12 @@ func (e *Engine) NotifyFrontier(taskID string) {
 	e.frontierMu.Unlock()
 }
 
-func (e *Engine) nextWorkerName(taskID string) string {
-	e.workerMu.Lock()
-	defer e.workerMu.Unlock()
+func (e *Engine) nextWorkerNameLocked(taskID string) string {
 	if e.workerSeq == nil {
 		e.workerSeq = map[string]int{}
 	}
 	e.workerSeq[taskID]++
 	return fmt.Sprintf("work#%d", e.workerSeq[taskID])
-}
-
-func (e *Engine) incLiveWorkers(taskID string, delta int) {
-	e.workerMu.Lock()
-	if e.liveWorkers == nil {
-		e.liveWorkers = map[string]int{}
-	}
-	e.liveWorkers[taskID] += delta
-	e.workerMu.Unlock()
 }
 
 func (e *Engine) decLiveWorkers(taskID string) {
@@ -627,17 +616,6 @@ func (e *Engine) decLiveWorkers(taskID string) {
 	e.workerMu.Unlock()
 }
 
-func (e *Engine) startWorkerLoops(rt *taskRuntime, t *Task, count int) {
-	if rt == nil || t == nil || count <= 0 {
-		return
-	}
-	e.incLiveWorkers(t.ID, count)
-	for i := 0; i < count; i++ {
-		name := e.nextWorkerName(t.ID)
-		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
-	}
-}
-
 // ensureWorkerLoops respawns workerLoop goroutines if a task was revived from a
 // terminal state after its previous workerLoops exited cleanly. Caller holds deleteMu.RLock.
 func (e *Engine) ensureWorkerLoops(parent context.Context, t *Task, target int) {
@@ -645,6 +623,10 @@ func (e *Engine) ensureWorkerLoops(parent context.Context, t *Task, target int) 
 		return
 	}
 	e.workerMu.Lock()
+	if isTerminalStatus(t.lifecycleSnapshot().Status) {
+		e.workerMu.Unlock()
+		return
+	}
 	current := 0
 	if e.liveWorkers != nil {
 		current = e.liveWorkers[t.ID]
@@ -663,10 +645,14 @@ func (e *Engine) ensureWorkerLoops(parent context.Context, t *Task, target int) 
 		e.liveWorkers = map[string]int{}
 	}
 	e.liveWorkers[t.ID] += missing
-	e.workerMu.Unlock()
+	names := make([]string, missing)
 	for i := 0; i < missing; i++ {
-		name := e.nextWorkerName(t.ID)
-		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
+		names[i] = e.nextWorkerNameLocked(t.ID)
+	}
+	e.workerMu.Unlock()
+	for _, name := range names {
+		n := name
+		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, n) })
 	}
 }
 
@@ -1076,10 +1062,10 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		e.deleteMu.RUnlock()
 		return
 	}
+	e.workerMu.Lock()
 	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
-		if !isTerminalStatus(t.lifecycleSnapshot().Status) {
-			e.ensureWorkerLoops(ctx, t, workers)
-		}
+		e.workerMu.Unlock()
+		e.ensureWorkerLoops(ctx, t, workers)
 		e.deleteMu.RUnlock()
 		t.Notify() // already running — just nudge a planning round
 		e.NotifyFrontier(t.ID)
@@ -1087,14 +1073,29 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	}
 	rt := e.registerTaskRoutines(ctx, t.ID, 2+workers)
 	if rt == nil {
+		e.workerMu.Unlock()
 		e.deleteMu.RUnlock()
 		e.started.Delete(t.ID)
 		return
 	}
+	if workers > 0 {
+		if e.liveWorkers == nil {
+			e.liveWorkers = map[string]int{}
+		}
+		e.liveWorkers[t.ID] += workers
+	}
+	workerNames := make([]string, workers)
+	for i := 0; i < workers; i++ {
+		workerNames[i] = e.nextWorkerNameLocked(t.ID)
+	}
+	e.workerMu.Unlock()
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.claimSweepLoop(loopCtx, t) })
-	e.startWorkerLoops(rt, t, workers)
+	for _, name := range workerNames {
+		n := name
+		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, n) })
+	}
 	e.deleteMu.RUnlock()
 	e.startDeadlineCoordinator(ctx, t) // task-level timeout timer (only when timeout>0; deduplicated)
 	// Kick the first planning round only when there are no active intents at all
@@ -1139,6 +1140,17 @@ func (e *Engine) plannerHeartbeatFor(t *Task) time.Duration {
 	return plannerHeartbeatInterval(t)
 }
 
+func isNonQuietTrigger(ev agent.TriggerEvent) bool {
+	switch ev.Kind {
+	case "finding", "NotifyFinding", "hint", "cancelled",
+		"sweep_abort", "poll_abort",
+		"goal", "goal_deleted", "goal_edited":
+		return true
+	default:
+		return strings.HasSuffix(ev.Kind, "_abort")
+	}
+}
+
 func (t *Task) hasNonQuietTrigger() bool {
 	if t == nil {
 		return false
@@ -1146,18 +1158,28 @@ func (t *Task) hasNonQuietTrigger() bool {
 	t.trigMu.Lock()
 	defer t.trigMu.Unlock()
 	for _, ev := range t.pendingTriggers {
-		switch ev.Kind {
-		case "finding", "NotifyFinding", "hint", "cancelled",
-			"sweep_abort", "poll_abort",
-			"goal", "goal_deleted", "goal_edited":
+		if isNonQuietTrigger(ev) {
 			return true
-		default:
-			if strings.HasSuffix(ev.Kind, "_abort") {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+// drainIfAllQuiet atomically clears pendingTriggers only when no non-quiet
+// trigger has arrived; otherwise leaves pendingTriggers intact and returns false.
+func (t *Task) drainIfAllQuiet() bool {
+	if t == nil {
+		return false
+	}
+	t.trigMu.Lock()
+	defer t.trigMu.Unlock()
+	for _, ev := range t.pendingTriggers {
+		if isNonQuietTrigger(ev) {
+			return false
+		}
+	}
+	t.pendingTriggers = nil
+	return true
 }
 
 func (t *Task) notifyLoopAbort(intentID int64, kind, detail string) {
@@ -1310,8 +1332,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// they do not accumulate and let the heartbeat supervise; the next edge
 		// after a goal opens or closes, or once the frontier drains and all
 		// workers are idle, plans for real.
-		if src == "edge" && t.PlanQuietMode && e.quietSkipEdge(t) {
-			t.drainTriggers()
+		if src == "edge" && t.PlanQuietMode && e.quietSkipEdge(t) && t.drainIfAllQuiet() {
 			log.Printf("[planner] task %s quiet: work in flight, goals unchanged, edge round skipped", t.ID)
 			return false
 		}
@@ -1509,7 +1530,12 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 	if t == nil {
 		return
 	}
-	defer e.decLiveWorkers(t.ID)
+	decremented := false
+	defer func() {
+		if !decremented {
+			e.decLiveWorkers(t.ID)
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -1520,7 +1546,16 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			return
 		}
 		if isTerminalStatus(t.lifecycleSnapshot().Status) {
-			return // task already terminal (done/failed/timeout): exit cleanly without claiming or sleeping
+			e.workerMu.Lock()
+			if isTerminalStatus(t.lifecycleSnapshot().Status) {
+				if e.liveWorkers != nil && e.liveWorkers[t.ID] > 0 {
+					e.liveWorkers[t.ID]--
+				}
+				decremented = true
+				e.workerMu.Unlock()
+				return // task already terminal (done/failed/timeout): exit cleanly without claiming or sleeping
+			}
+			e.workerMu.Unlock()
 		}
 		_, worker := e.snapshotFor(t)
 		if worker == nil && e.execIntentHook == nil {
@@ -1567,6 +1602,17 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 	if intent == nil {
 		return false
 	}
+	if !e.budgetReserveWorker(t.ID, intent.ID) {
+		if store := e.graphStore(t); store != nil {
+			if err := store.SettleIntentClaim(intent.ID, token, "open"); err != nil {
+				log.Printf("[worker %s] task %s intent #%d budget-reserve rollback failed: %v", name, t.ID, intent.ID, err)
+			} else if !e.IsPaused(t.ID) {
+				e.NotifyFrontier(t.ID)
+			}
+		}
+		return false
+	}
+	defer e.budgetReleaseWorker(t.ID, intent.ID)
 	log.Printf("[worker %s] task %s claimed intent #%d", name, t.ID, intent.ID)
 	return e.runIntent(ctx, t, name, worker, intent, token, "", "")
 }
@@ -1641,6 +1687,13 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// Run budget (off by default): meter this run's calls; its effective budget is
 	// min(intent budget, task remaining above the wrap-up reserve).
 	workCtx, meter := e.budgetIntent(workCtx, t.ID)
+	var finishMeterOnce sync.Once
+	finishMeter := func() {
+		if meter != nil {
+			finishMeterOnce.Do(meter.Finish)
+		}
+	}
+	defer finishMeter()
 	if intent.Origin == "seed" {
 		var seedOnce sync.Once
 		workCtx = agent.WithSeedWriteNotify(workCtx, func() {
@@ -1704,9 +1757,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		e.EndLLMCall(t.ID)
 	}
 	stopHeartbeat() // no longer busy: the state writes below follow within the just-renewed claim
-	if meter != nil {
-		meter.Finish() // feeds the per-worker cost estimate
-	}
+	finishMeter()   // feeds the per-worker cost estimate immediately (and guaranteed via defer)
 	// Capture kill state before detachWork cancels workCtx. kill = this work's
 	// ctx was cancelled (planner kill_work) while the TASK ctx kept running; a
 	// pause cancels the task ctx (ectx) instead. Checking workCtx.Err() AFTER

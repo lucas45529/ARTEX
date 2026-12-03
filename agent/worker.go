@@ -190,11 +190,15 @@ func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, w
 // defaultToolsExcept returns defaultTools(base) minus the named tools (by
 // CoreTool.Name()). Used to trim SDK default tools an agent shouldn't have.
 func defaultToolsExcept(base string, exclude ...string) []actool.CoreTool {
+	return defaultToolsExceptWithOpts(base, exclude)
+}
+
+func defaultToolsExceptWithOpts(base string, exclude []string, opts ...FileToolOption) []actool.CoreTool {
 	drop := make(map[string]bool, len(exclude))
 	for _, n := range exclude {
 		drop[n] = true
 	}
-	all := defaultTools(base)
+	all := defaultTools(base, opts...)
 	out := make([]actool.CoreTool, 0, len(all))
 	for _, t := range all {
 		if !drop[t.Name()] {
@@ -533,7 +537,7 @@ func assembleWorkerSystem(staticPart, dynamicTail string, def DeferredInfo, spli
 // System[1]. When split is false, it delegates to deferredSystem.
 func assembleWorkerStableSystem(staticPart, dynamicTail string, def DeferredInfo, split bool) (system []string, boundary int) {
 	static := strings.Trim(staticPart, "\n")
-	dyn := strings.Trim(dynamicTail, "\n")
+	dyn := appendPromptBlock(strings.Trim(dynamicTail, "\n"), def.RecommendedSkills)
 	if !split {
 		return deferredSystem(appendPromptBlock(static, dyn), def)
 	}
@@ -704,11 +708,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
 	base := append(tsx.DropCoverageTools(tsx.WorkerTools()), w.extraTools...)
+	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	spillDir := TaskToolOutputDir(w.workDir, taskID, runDir)
 	// The worker deliberately gets no MultiEdit/Glob/Grep: precise file edits use Edit,
 	// searching goes through Bash(grep/find) — narrowing the tool surface and reducing
 	// low-value calls. The rest of the SDK default tools (Read/Write/Edit/LS/Bash/Sleep)
-	// are kept as usual.
-	base = append(base, defaultToolsExcept(w.workDir, "MultiEdit", "Glob", "Grep")...)
+	// are kept as usual, and Read is granted confined read-only access to spillDir.
+	base = append(base, defaultToolsExceptWithOpts(w.workDir, []string{"MultiEdit", "Glob", "Grep"}, WithReadOnlyExtraRoot(spillDir))...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	gateTraffic := w.gateTraffic
 	ctx = WithGateConstantHooks(ctx, GateConstantHooks{
@@ -734,7 +740,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// staleness, so compacting it away is harmless.
 	// This intent's dedicated work dir <workDir>/tasks/<taskID>/i<intentID> is created
 	// by the engine first.
-	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
@@ -755,7 +760,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		constraints = constraintBlock(ts) // inject the operation constraints (if any) into the task-stable prefix; the worker strictly obeys them during execution
 	}
 	staticPart, dynamicTail := workerTaskSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir, constraints)
-	dynamicTail = appendPromptBlock(dynamicTail, frameLessonsBlock(w.lessonsBlock))
+	dynamicTail = appendPromptBlock(dynamicTail, frameLessonsBlockForTask(w.lessonsBlock, taskID))
 	// intent block → launch instruction in the system tail; intent-anchored assets
 	// carry target-influenced fields (PageTitle, Description, etc.) and go into
 	// the launch user message inside workerEnv's data envelope (#124).

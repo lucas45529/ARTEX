@@ -44,16 +44,27 @@ func parseScan(t *testing.T, format, content string) *scanIngest {
 	return s
 }
 
-// Every fact is observed tool_output with verifiable evidence, its detail is
-// one quoted string, and no target text reaches a summary, evidence or notable item.
+// Every fact is observed tool_output (or inferred for unverified scanner alerts) with
+// verifiable evidence, its detail is one quoted string, and no target text reaches a
+// summary, evidence or notable item.
 func checkScanFacts(t *testing.T, s *scanIngest) {
 	t.Helper()
+	checkScanFactsProvenance(t, s, factSourceToolOutput, "observed")
+}
+
+func checkScanFactsUnverified(t *testing.T, s *scanIngest) {
+	t.Helper()
+	checkScanFactsProvenance(t, s, "inference", "inferred")
+}
+
+func checkScanFactsProvenance(t *testing.T, s *scanIngest, wantSource, wantConf string) {
+	t.Helper()
 	for _, f := range s.Facts {
-		if f.Source != factSourceToolOutput {
-			t.Fatalf("fact source %q", f.Source)
+		if f.Source != wantSource {
+			t.Fatalf("fact source %q, want %q", f.Source, wantSource)
 		}
-		if f.Confidence != "observed" {
-			t.Fatalf("fact confidence %q, want observed", f.Confidence)
+		if f.Confidence != wantConf {
+			t.Fatalf("fact confidence %q, want %q", f.Confidence, wantConf)
 		}
 		if len(factEvidenceLines(f.Evidence)) == 0 {
 			t.Fatalf("fact evidence %q yields no verifiable evidence lines", f.Evidence)
@@ -228,7 +239,11 @@ func TestScanIngestJSONFormats(t *testing.T) {
 			t.Fatalf("%s: events,hosts,urls,skipped,facts,assets = %s, want %s (truncated %v, oversized %d)",
 				c.format, got, c.want, s.Truncated, s.Oversized)
 		}
-		checkScanFacts(t, s)
+		if c.format == "nuclei-jsonl" {
+			checkScanFactsUnverified(t, s)
+		} else {
+			checkScanFacts(t, s)
+		}
 	}
 	// nuclei: the scanned target becomes the asset, never the matched path.
 	s := parseScan(t, "nuclei-jsonl", nucleiFixture)
@@ -419,7 +434,11 @@ func TestScanIngestFactProvenanceFields(t *testing.T) {
 		if len(s.Facts) == 0 {
 			t.Fatalf("%s: expected facts", format)
 		}
-		checkScanFacts(t, s)
+		if format == "nuclei-jsonl" {
+			checkScanFactsUnverified(t, s)
+		} else {
+			checkScanFacts(t, s)
+		}
 		for i, f := range s.Facts {
 			if f.Evidence != f.Summary {
 				t.Fatalf("%s fact[%d]: evidence %q != summary %q", format, i, f.Evidence, f.Summary)
@@ -535,7 +554,7 @@ func TestScanIngestGroupingNuclei(t *testing.T) {
 	if len(s.Assets) != 27 || len(s.Facts) != 3 {
 		t.Fatalf("nuclei grouped: assets=%d facts=%d, want 27, 3", len(s.Assets), len(s.Facts))
 	}
-	checkScanFacts(t, s)
+	checkScanFactsUnverified(t, s)
 	checkNoUserinfo(t, "nuclei-jsonl", s)
 	if !strings.Contains(s.Facts[0].Summary, "25 info matches on scan-ingest.example.com") {
 		t.Fatalf("unexpected nuclei grouped summary: %q", s.Facts[0].Summary)

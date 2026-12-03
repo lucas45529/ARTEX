@@ -214,3 +214,27 @@ func TestEngineBudgetWorkerReservationAndRelease(t *testing.T) {
 	close(release)
 	wg.Wait()
 }
+
+func TestRunWorkerStepRollsBackClaimWhenBudgetReserveDenied(t *testing.T) {
+	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "70000")
+	e := NewEngine(nil)
+	tt := newTestTask("step-budget-rollback")
+	store := newFakeEngineStore()
+	e.setTestStore(tt.ID, store)
+	store.addIntentWithID(11, "open", "")
+
+	// Saturate the 70k budget (20k reserve + 50k default worker estimate) so the next
+	// worker reservation is denied.
+	if !e.budgetReserveWorker(tt.ID, 999) {
+		t.Fatal("expected first reservation to succeed")
+	}
+	defer e.budgetReleaseWorker(tt.ID, 999)
+
+	claimed := e.runWorkerStep(context.Background(), tt, "work#2", nil)
+	if claimed {
+		t.Fatal("runWorkerStep should return false when budgetReserveWorker denies admission")
+	}
+	if got := store.settledState[11]; got != "open" {
+		t.Fatalf("intent #11 settledState = %q, want open (rolled back)", got)
+	}
+}

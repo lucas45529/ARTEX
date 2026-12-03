@@ -101,6 +101,12 @@ func TestPlannerRoundMaxDurationBudgets(t *testing.T) {
 	if !clamped || dur <= 0 || dur > 91*time.Second {
 		t.Fatalf("deadlined normal round = (%v, %v), want clamped <= 91s", dur, clamped)
 	}
+
+	// Budget wrap-up round gets FinalSettlementBudget (120s) even with expired deadline.
+	dur, clamped = plannerRoundMaxDurationFor(TaskClock{DeadlineUnix: expired, Final: false}, 0, true)
+	if dur != 120*time.Second || !clamped {
+		t.Fatalf("budget wrapup with expired deadline = (%v, %v), want (120s, true)", dur, clamped)
+	}
 }
 
 func TestPlannerDefaultTemplateContracts(t *testing.T) {

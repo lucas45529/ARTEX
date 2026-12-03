@@ -319,11 +319,23 @@ func TestProveGoalTrafficDisabledAndCoverageDisabledPG(t *testing.T) {
 	s := guardTaskStore(t)
 	goalA := addGuardNode(t, s, db.KindGoal, map[string]any{"text": "prove SQLi"}, "open")
 	goalB := addGuardNode(t, s, db.KindGoal, map[string]any{"text": "prove bare finding rejected"}, "open")
+	goalC := addGuardNode(t, s, db.KindGoal, map[string]any{"text": "prove unrecorded PoC rejected"}, "open")
 
+	intentID := addGuardNode(t, s, db.KindIntent, map[string]any{"summary": "test login SQLi"}, "running")
+	pocLine := "curl -si 'https://t.local/login?u=a%27' -> 500 SQL syntax"
+	if _, err := s.AppendActivity(db.Activity{NodeID: &intentID, Worker: "worker-1", Kind: "tool_result", Tool: "Bash", Detail: pocLine}); err != nil {
+		t.Fatal(err)
+	}
 	withPoC := addGuardNode(t, s, db.KindFinding, map[string]any{
 		"summary":  "SQLi on /login",
-		"evidence": map[string]any{"by": "worker-1", "poc": "curl -si 'https://t.local/login?u=a%27' -> 500 SQL syntax"},
+		"evidence": map[string]any{"by": "worker-1", "poc": pocLine},
 	}, "confirmed")
+	_ = s.Link(intentID, db.RelYields, withPoC)
+	fabricated := addGuardNode(t, s, db.KindFinding, map[string]any{
+		"summary":  "Fabricated SQLi without matching tool_result",
+		"evidence": map[string]any{"by": "worker-1", "poc": "POST /admin -> 200 admin shell granted (never actually run)"},
+	}, "confirmed")
+	_ = s.Link(intentID, db.RelYields, fabricated)
 	bare := addGuardNode(t, s, db.KindFinding, map[string]any{
 		"summary": "Unverified claim without PoC",
 	}, "confirmed")
@@ -338,19 +350,22 @@ func TestProveGoalTrafficDisabledAndCoverageDisabledPG(t *testing.T) {
 		t.Fatalf("record_fact with coverageDisabled=true should not require discovery_artifact: err=%v res=%s", err, rfRes.Flatten())
 	}
 
-	// 2. With trafficDisabled=true, bare finding without observed PoC is still refused.
+	// 2. With trafficDisabled=true, bare finding and fabricated PoC without matching tool_result are refused.
 	prove := func(goalID, evID int64) (bool, string) {
 		in, _ := json.Marshal(map[string]any{"goal_id": goalID, "evidence_id": evID, "reason": "verified PoC"})
 		res := callGuardTool(t, tsx.proveGoal(), string(in))
 		return res.IsError, res.Flatten()
 	}
-	if isErr, msg := prove(goalB, bare); !isErr || !strings.Contains(msg, "lacks observed evidence/PoC") {
+	if isErr, msg := prove(goalB, bare); !isErr || !strings.Contains(msg, "lacks observed PoC evidence") {
 		t.Fatalf("expected bare finding refused even when traffic is disabled, got isErr=%v msg=%q", isErr, msg)
 	}
+	if isErr, msg := prove(goalC, fabricated); !isErr || !strings.Contains(msg, "lacks observed PoC evidence") {
+		t.Fatalf("expected fabricated finding without tool_result activity refused, got isErr=%v msg=%q", isErr, msg)
+	}
 
-	// 3. With trafficDisabled=true, finding with observed PoC proves goalA.
+	// 3. With trafficDisabled=true, finding backed by recorded tool_result activity proves goalA.
 	if isErr, msg := prove(goalA, withPoC); isErr || nodeState(t, s, goalA) != "met" {
-		t.Fatalf("expected finding with observed PoC to prove goal when traffic disabled: isErr=%v state=%q msg=%q", isErr, nodeState(t, s, goalA), msg)
+		t.Fatalf("expected finding with recorded tool_result PoC to prove goal when traffic disabled: isErr=%v state=%q msg=%q", isErr, nodeState(t, s, goalA), msg)
 	}
 
 	// 4. goal_met with route-exhaustion claim when goalB is manually met succeeds under coverageDisabled=true.

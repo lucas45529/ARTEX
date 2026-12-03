@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -397,6 +398,39 @@ func SkillIndexBlockRanked(names []string) string {
 		return ""
 	}
 	return renderSkillIndexBlock(names)
+}
+
+// RecommendedSkillsBlock renders up to maxCount query-ranked skills for the
+// dynamic system tail (after DynamicBoundary), keeping System[0] and the Skill
+// tool schema byte-identical across sibling intents.
+func RecommendedSkillsBlock(ranked []SkillInfo, maxCount int) string {
+	if len(ranked) == 0 || maxCount <= 0 {
+		return ""
+	}
+	if len(ranked) > maxCount {
+		ranked = ranked[:maxCount]
+	}
+	var b strings.Builder
+	b.WriteString("**Relevant skills for this step** — if applicable, load via `Skill {\"name\": \"<skill>\"}`:\n")
+	for _, s := range ranked {
+		desc := strings.TrimSpace(s.Description)
+		if desc == "" {
+			desc = strings.TrimSpace(s.WhenToUse)
+		}
+		if len(desc) > 200 {
+			cut := 200
+			for cut > 0 && !utf8.RuneStart(desc[cut]) {
+				cut--
+			}
+			desc = strings.TrimSpace(desc[:cut]) + "…"
+		}
+		if desc != "" {
+			b.WriteString("- " + s.Name + ": " + desc + "\n")
+		} else {
+			b.WriteString("- " + s.Name + "\n")
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func renderSkillIndexBlock(names []string) string {

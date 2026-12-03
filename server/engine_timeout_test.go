@@ -19,15 +19,10 @@ func TestFinalPlannerRoundContextFreshBudget(t *testing.T) {
 		DeadlineAt:     past,
 	}
 
-	t.Run("expired_parent_deadline_gets_fresh_settlement_budget", func(t *testing.T) {
+	t.Run("expired_task_deadline_gets_fresh_settlement_budget", func(t *testing.T) {
 		parentValCtx := context.WithValue(context.Background(), timeoutTestCtxKey{}, "keep-me")
-		expiredCtx, expiredCancel := context.WithDeadline(parentValCtx, time.Now().Add(-10*time.Second))
-		defer expiredCancel()
-		if expiredCtx.Err() != context.DeadlineExceeded {
-			t.Fatalf("precondition failed: expiredCtx.Err() = %v, want DeadlineExceeded", expiredCtx.Err())
-		}
 
-		fctx, cancel := e.finalPlannerRoundContext(expiredCtx, task, false)
+		fctx, cancel := e.finalPlannerRoundContext(parentValCtx, task, false)
 		defer cancel()
 
 		if err := fctx.Err(); err != nil {
@@ -46,32 +41,30 @@ func TestFinalPlannerRoundContextFreshBudget(t *testing.T) {
 		}
 	})
 
-	t.Run("cancelled_parent_gets_fresh_non_cancelled_context", func(t *testing.T) {
+	t.Run("cancelled_parent_propagates_lifecycle_cancellation", func(t *testing.T) {
 		cancelledCtx, cancelParent := context.WithCancel(context.Background())
 		cancelParent()
 
 		fctx, cancel := e.finalPlannerRoundContext(cancelledCtx, task, false)
 		defer cancel()
 
-		if err := fctx.Err(); err != nil {
-			t.Fatalf("fctx.Err() = %v, want nil", err)
-		}
-		dl, ok := fctx.Deadline()
-		if !ok || time.Until(dl) < agent.FinalSettlementBudget-5*time.Second {
-			t.Fatalf("fctx deadline = (%v, %v), want >= ~%v", dl, ok, agent.FinalSettlementBudget)
+		if err := fctx.Err(); err != context.Canceled {
+			t.Fatalf("fctx.Err() = %v, want context.Canceled (StopTask/Engine.Wait must cancel final round)", err)
 		}
 	})
 
-	t.Run("short_parent_deadline_is_not_inherited", func(t *testing.T) {
-		shortCtx, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancelShort()
-
-		fctx, cancel := e.finalPlannerRoundContext(shortCtx, task, false)
+	t.Run("live_parent_with_short_task_deadline_gets_settlement_budget", func(t *testing.T) {
+		shortTask := &Task{
+			ID:             "43",
+			TimeoutSeconds: 600,
+			DeadlineAt:     time.Now().Add(50 * time.Millisecond).Unix(),
+		}
+		fctx, cancel := e.finalPlannerRoundContext(context.Background(), shortTask, false)
 		defer cancel()
 
 		dl, ok := fctx.Deadline()
 		if !ok || time.Until(dl) < agent.FinalSettlementBudget-5*time.Second {
-			t.Fatalf("fctx deadline = (%v, %v), want ~%v (not short parent 50ms)", dl, ok, agent.FinalSettlementBudget)
+			t.Fatalf("fctx deadline = (%v, %v), want ~%v (not short task deadline)", dl, ok, agent.FinalSettlementBudget)
 		}
 	})
 

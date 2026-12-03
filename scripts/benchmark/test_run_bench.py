@@ -657,6 +657,38 @@ class TelemetryProxyAndDockerTests(unittest.TestCase):
                 write_rep.assert_called_once()
                 self.assertIsNone(write_rep.call_args.kwargs["telemetry"]["outcome"])
 
+    def test_traffic_capture_restores_prior_settings_in_finally(self):
+        gt = [{"id": "GT-A", "title": "SQLi", "cwe": "CWE-89", "classes": [], "components": [], "mechanism_keywords": [], "proof_hint": ""}]
+        env = {"ARTEX_TOKEN": "fixture", "JUDGE_BASE_URL": "http://judge.test",
+               "JUDGE_MODEL": run_bench.PINNED_JUDGE_MODEL, "JUDGE_API_KEY": "fixture"}
+        argv = ["run_bench.py", "--subject-model", "subject", "--corpus-url", "http://fixture.test",
+                "--skip-traffic-verify", "--traffic-capture", "on"]
+        fake_api = mock.MagicMock()
+
+        def fake_get(path):
+            if path == "/api/settings":
+                return {"traffic_capture": False, "agent_traffic_binding": True}
+            return None
+
+        fake_api.get.side_effect = fake_get
+        with mock.patch.object(run_bench.sys, "argv", argv), \
+                mock.patch.dict(run_bench.os.environ, env, clear=True), \
+                mock.patch.object(run_bench.pathlib.Path, "read_text", return_value=json.dumps({"findings": gt})), \
+                mock.patch.object(run_bench, "Api", return_value=fake_api), \
+                mock.patch.object(run_bench, "deploy_corpus", return_value={"url": "http://fixture.test"}), \
+                mock.patch.object(run_bench, "create_task", side_effect=RuntimeError("boom")), \
+                mock.patch("builtins.print"):
+            with self.assertRaises(RuntimeError):
+                run_bench.main()
+
+        self.assertEqual(
+            fake_api.put.call_args_list,
+            [
+                mock.call("/api/settings", {"traffic_capture": True, "agent_traffic_binding": True}),
+                mock.call("/api/settings", {"traffic_capture": False, "agent_traffic_binding": True}),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
