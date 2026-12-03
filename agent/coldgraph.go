@@ -24,9 +24,10 @@ import (
 
 // cgNode is the minimal node view the cold-graph algorithms need.
 type cgNode struct {
-	ID    int64
-	Kind  string
-	State string
+	ID      int64
+	Kind    string
+	Subtype string
+	State   string
 }
 
 // cgEdge is one exploration edge (From = parent/upstream, To = child/downstream).
@@ -92,9 +93,31 @@ func isLiveIntent(n cgNode) bool {
 	return false
 }
 
-// foldableKind reports whether a node kind is eligible for folding at all (§2:
-// only fact and settled intent; finding/goal/hint/begin/digest never fold).
-func foldableKind(k string) bool { return k == db.KindIntent || k == db.KindFact }
+func isMetadataFactSubtype(subtype string) bool {
+	switch subtype {
+	case db.FactSubtypeHypothesis,
+		db.FactSubtypeCapability,
+		db.FactSubtypeGateConstant,
+		db.FactSubtypeDiscoveryCoverage,
+		db.FactSubtypeTargetFingerprint:
+		return true
+	}
+	return false
+}
+
+// foldableKind reports whether a node kind (and optional fact subtype) is
+// eligible for folding at all (§2: only non-metadata fact and settled intent;
+// finding/goal/hint/begin/digest and internal governance/metadata fact subtypes
+// never fold).
+func foldableKind(k, subtype string) bool {
+	if k == db.KindIntent {
+		return true
+	}
+	if k == db.KindFact {
+		return !isMetadataFactSubtype(subtype)
+	}
+	return false
+}
 
 // hotSet computes the hot nodes (§2 rule 1+2): a node is hot iff it can reach a
 // live intent by going downstream (it is an ancestor of a live intent), OR it is
@@ -136,7 +159,7 @@ func (g *coldGraph) hotSet() map[int64]bool {
 func (g *coldGraph) structuralCold(hot map[int64]bool) map[int64]bool {
 	cold := map[int64]bool{}
 	for id, n := range g.nodes {
-		if foldableKind(n.Kind) && !hot[id] {
+		if foldableKind(n.Kind, n.Subtype) && !hot[id] {
 			cold[id] = true
 		}
 	}

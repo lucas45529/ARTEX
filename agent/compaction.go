@@ -31,6 +31,27 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 )
 
+// compactionStore is the minimal persistence surface Compactor needs from
+// *db.ExplorationStore so background minor/major flows can be unit-tested
+// without a live Postgres instance.
+type compactionStore interface {
+	ID() int64
+	Nodes(limit int) ([]*db.Node, error)
+	Edges(limit int) ([]db.Edge, error)
+	BumpRound() (int64, error)
+	RoundNo() (int64, error)
+	ColdStamps() (map[int64]*int64, error)
+	ApplyStampOps(ops []db.StampOp) error
+	ContentVersions() (map[int64]int, error)
+	CoveredMembers() (map[int64]int64, error)
+	ActiveDigests() ([]*db.Node, error)
+	DigestMembers(digestID int64) ([]int64, error)
+	AddDigest(payload map[string]any, memberIDs []int64) (int64, error)
+	SupersedeDigests(ids []int64) error
+}
+
+var _ compactionStore = (*db.ExplorationStore)(nil)
+
 // Compactor performs background cold-node compaction for many explorations.
 type Compactor struct {
 	prov     llm.Provider
@@ -107,7 +128,7 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 // the cold_since_round stamp/clear ops (§2.3). Returns the new round plus the
 // counts that drive the trigger: how many eligible-cold nodes are not yet covered
 // (minor) and how many active digests exist (major).
-func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed, activeDigests int, err error) {
+func (c *Compactor) maintain(ts compactionStore) (round int64, uncompressed, activeDigests int, err error) {
 	round, err = ts.BumpRound()
 	if err != nil {
 		return
@@ -147,7 +168,7 @@ func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed
 
 // minor folds the not-yet-covered eligible-cold set into new digest segments
 // (tiered append, §5). Existing digests are untouched.
-func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
+func (c *Compactor) minor(ctx context.Context, ts compactionStore) {
 	round, err := ts.RoundNo()
 	if err != nil {
 		return
@@ -181,7 +202,9 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 		return // this batch has no ≥2 connected/shared-parent block — nothing to fold (§7)
 	}
 	for _, b := range blocks {
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil))
+		if err := c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil)); err != nil && ctx.Err() != nil {
+			break
+		}
 	}
 	// A minor may have pushed the segment count over M → merge in the same run.
 	if ad, e := ts.ActiveDigests(); e == nil && len(ad) >= c.m {
@@ -194,7 +217,7 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 // unchanged blocks keep their digest (no LLM), stale digests are superseded, and
 // new/changed blocks are compressed afresh. This is where tiered fragments of one
 // direction merge and where "later became connected" blocks unify (§5.2).
-func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
+func (c *Compactor) major(ctx context.Context, ts compactionStore) {
 	round, err := ts.RoundNo()
 	if err != nil {
 		return
@@ -234,20 +257,51 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		}
 		toCreate = append(toCreate, b)
 	}
-	// Supersede stale digests FIRST (atomic drop of their covers edges) so a member
-	// is never covered by both an old and a new digest (§5.1 one-member-one-digest).
+	// Create and commit replacement digests BEFORE superseding old digests so an
+	// LLM timeout or error mid-major never leaves superseded nodes uncompacted.
+	failedMembers := map[int64]bool{}
+	for i, b := range toCreate {
+		if err := c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active)); err != nil {
+			for _, m := range b.Members {
+				failedMembers[m] = true
+			}
+			if ctx.Err() != nil {
+				for _, rem := range toCreate[i+1:] {
+					for _, m := range rem.Members {
+						failedMembers[m] = true
+					}
+				}
+				break
+			}
+		}
+	}
 	var stale []int64
 	for _, d := range active {
 		sig, _ := digestSigGen(d)
-		if !desired[sig] {
+		if desired[sig] {
+			continue
+		}
+		members := digestMemberIDs(d)
+		if len(members) == 0 {
+			var err error
+			members, err = ts.DigestMembers(d.ID)
+			if err != nil {
+				continue
+			}
+		}
+		blocked := false
+		for _, m := range members {
+			if failedMembers[m] {
+				blocked = true
+				break
+			}
+		}
+		if !blocked {
 			stale = append(stale, d.ID)
 		}
 	}
 	if err := ts.SupersedeDigests(stale); err != nil {
 		slog.Warn("[compaction] supersede failed", "exp", ts.ID(), "err", err)
-	}
-	for _, b := range toCreate {
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
 	}
 }
 
@@ -255,16 +309,16 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 // liveness recheck (§ concurrency): between grouping and write the graph may have
 // changed, so any member that has since gone hot (revived) is dropped from the
 // covers set. If the block dissolves below K it is skipped.
-func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+func (c *Compactor) foldBlock(ctx context.Context, ts compactionStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) error {
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
 		slog.Warn("[compaction] compress failed", "exp", ts.ID(), "block", b.Members, "err", err)
-		return
+		return err
 	}
 	// Re-read fresh state and drop any member that revived while we compressed.
 	fresh, _, err := loadColdGraph(ts)
 	if err != nil {
-		return
+		return err
 	}
 	freshHot := fresh.hotSet()
 	members := make([]int64, 0, len(b.Members))
@@ -274,13 +328,15 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		}
 	}
 	if len(members) < c.params.K {
-		return // block revived out from under us — leave those nodes hot, don't fold
+		return nil // block revived out from under us — leave those nodes hot, don't fold
 	}
 	final := block{Members: members, Anchors: b.Anchors}
 	payload := digestPayload(body, final, nodeByID, generation, blockSignature(final, cvers))
 	if _, err := ts.AddDigest(payload, members); err != nil {
 		slog.Warn("[compaction] add digest failed", "exp", ts.ID(), "err", err)
+		return err
 	}
+	return nil
 }
 
 // generationFor computes a digest's re-digestion generation (§1): 1 for a fresh fold; for a major
@@ -334,7 +390,20 @@ func (c *Compactor) finish(expID int64) {
 
 // loadColdGraph reads the exploration's nodes + edges and builds the cold-graph
 // view plus an id→node index (for summaries/payload during compression).
-func loadColdGraph(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.Node, error) {
+func nodeSubtype(n *db.Node) string {
+	if n == nil || n.Kind != db.KindFact || len(n.Payload) == 0 {
+		return ""
+	}
+	var p struct {
+		Subtype string `json:"subtype"`
+	}
+	if json.Unmarshal(n.Payload, &p) == nil {
+		return p.Subtype
+	}
+	return ""
+}
+
+func loadColdGraph(ts compactionStore) (*coldGraph, map[int64]*db.Node, error) {
 	// Compaction must see the WHOLE graph, not the default row caps — pass a very
 	// high limit so the LIMIT clause is effectively unbounded for real task sizes.
 	const allRows = 1 << 30
@@ -349,7 +418,7 @@ func loadColdGraph(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.Node, err
 	cgNodes := make([]cgNode, 0, len(nodes))
 	byID := make(map[int64]*db.Node, len(nodes))
 	for _, n := range nodes {
-		cgNodes = append(cgNodes, cgNode{ID: n.ID, Kind: n.Kind, State: n.State})
+		cgNodes = append(cgNodes, cgNode{ID: n.ID, Kind: n.Kind, Subtype: nodeSubtype(n), State: n.State})
 		byID[n.ID] = n
 	}
 	cgEdges := make([]cgEdge, 0, len(edges))
