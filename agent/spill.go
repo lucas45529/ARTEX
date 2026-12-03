@@ -3,9 +3,11 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -70,8 +72,27 @@ func SessionToolOutputDir(base, sessionID, runDir string) string {
 	return toolOutputDir(base, runDir, SessionSpillDir(base, sessionID))
 }
 
-// spillMarker is in every result whose full output Capture wrote to a spill file.
-var spillMarker = []byte("persisted-output")
+// spillMarker is Norma's exact persisted-output tag emitted by tool.Capture when
+// an oversized result is written to a spill file.
+var spillMarker = []byte("<persisted-output>")
+
+// hasSpillMarker reports whether result carries Norma's <persisted-output> tag.
+// PostToolUse receives json.Marshal(res.Flatten()) from the harness, which escapes
+// '<' and '>' as \u003c and \u003e; checking both raw bytes and decoded JSON
+// string content matches genuine spills while ignoring bare "persisted-output".
+func hasSpillMarker(result []byte) bool {
+	if !bytes.Contains(result, []byte("persisted-output")) {
+		return false
+	}
+	if bytes.Contains(result, spillMarker) {
+		return true
+	}
+	var decoded string
+	if json.Unmarshal(result, &decoded) == nil {
+		return strings.Contains(decoded, string(spillMarker))
+	}
+	return false
+}
 
 // spillHooks shares the spill files of dir with the executor once the tool call that
 // wrote one returns, before the model gets the path. inner may be nil.
@@ -98,7 +119,7 @@ func (h spillHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 }
 
 func (h spillHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
-	if bytes.Contains(result, spillMarker) {
+	if hasSpillMarker(result) {
 		if err := h.share(h.dir); err != nil {
 			slog.Warn("[agent] failed to share spill files", "dir", h.dir, "err", err)
 		}
