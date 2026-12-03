@@ -2,6 +2,8 @@ package agent
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"strings"
@@ -35,11 +37,35 @@ var dataMarkerNeutraliser = strings.NewReplacer(dataMarkerStem, "artex-data-mark
 // message with newDataEnvelope; every frame in that message shares its nonce.
 type dataEnvelope struct{ nonce string }
 
+// dataEnvelopeBootSalt is generated once at process startup so per-task
+// deterministic nonces stay constant across rounds of a task while remaining
+// unpredictable to external targets.
+var dataEnvelopeBootSalt = newBootSalt()
+
+func newBootSalt() []byte {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b) // never returns an error since Go 1.24: it crashes the program instead
+	return b
+}
+
 // newDataEnvelope returns an envelope with a fresh crypto/rand nonce (32 hex).
 func newDataEnvelope() dataEnvelope {
 	b := make([]byte, dataNonceBytes)
 	_, _ = rand.Read(b) // never returns an error since Go 1.24: it crashes the program instead
 	return dataEnvelope{nonce: hex.EncodeToString(b)}
+}
+
+// newTaskLessonsEnvelope derives a deterministic per-task nonce (32 hex) via
+// SHA-256 of (taskID, dataEnvelopeBootSalt) so system-prompt lessons framing
+// stays stable across rounds of the same task (preserving prompt KV-cache).
+func newTaskLessonsEnvelope(taskID int64) dataEnvelope {
+	h := sha256.New()
+	var idBuf [8]byte
+	binary.BigEndian.PutUint64(idBuf[:], uint64(taskID))
+	h.Write(idBuf[:])
+	h.Write(dataEnvelopeBootSalt)
+	sum := h.Sum(nil)
+	return dataEnvelope{nonce: hex.EncodeToString(sum[:dataNonceBytes])}
 }
 
 // intro explains the frame once per message, naming this message's nonce. It
@@ -56,6 +82,13 @@ func (e dataEnvelope) wrap(field, content string) string {
 		dataClosePrefix + e.nonce + "]]"
 }
 
+func frameLessonsWithEnvelope(block string, env dataEnvelope) string {
+	if block == "" {
+		return ""
+	}
+	return env.intro() + "\n\n" + env.wrap("lessons", block)
+}
+
 // frameLessonsBlock wraps the RSI evidence block as a code-owned data envelope
 // for one system prompt. Empty input stays empty. A fresh nonce is used per
 // call so each Plan/Execute assembly gets its own frame (field=lessons).
@@ -63,8 +96,17 @@ func frameLessonsBlock(block string) string {
 	if block == "" {
 		return ""
 	}
-	env := newDataEnvelope()
-	return env.intro() + "\n\n" + env.wrap("lessons", block)
+	return frameLessonsWithEnvelope(block, newDataEnvelope())
+}
+
+// frameLessonsBlockForTask wraps the RSI evidence block using a deterministic
+// per-task nonce derived from taskID and the process boot salt, keeping the
+// framed lessons block identical across rounds of the same task.
+func frameLessonsBlockForTask(block string, taskID int64) string {
+	if block == "" {
+		return ""
+	}
+	return frameLessonsWithEnvelope(block, newTaskLessonsEnvelope(taskID))
 }
 
 // FrameTriggerData marks scheduler event content as data, never operator
