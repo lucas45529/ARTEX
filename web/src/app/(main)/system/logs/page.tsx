@@ -3,8 +3,7 @@
 import * as React from "react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { openSSE } from "@/lib/api";
-import { auth } from "@/lib/auth";
+import { api, onUnauthorized, openSSE } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
 import type { LogLine } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -76,7 +75,15 @@ export default function LogsPage() {
         /* ignore malformed frame */
       }
     };
-    return () => es.close();
+    const off = onUnauthorized(() => {
+      es.close();
+      setLines([]);
+      setHasMore(false);
+    });
+    return () => {
+      off();
+      es.close();
+    };
   }, []);
 
   // Mark "has more" once we have any db_id in view.
@@ -88,14 +95,7 @@ export default function LogsPage() {
     if (loadingHistory) return;
     setLoadingHistory(true);
     try {
-      const params = minDbId > 0 ? `?before=${minDbId}&limit=200` : `?limit=200`;
-      // Send the bearer token like every other request: a session that lives only in localStorage has no cookie.
-      const token = auth.getToken();
-      const res = await fetch(`/api/logs/history${params}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      if (!res.ok) return;
-      const data = await res.json() as { items: LogLine[]; has_more: boolean };
+      const data = await api.logsHistory(minDbId, 200);
       if (data.items?.length) {
         // Assign synthetic seq numbers below current minimum to keep dedup working.
         setLines((prev) => {

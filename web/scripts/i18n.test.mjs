@@ -11,10 +11,10 @@ const code = ts.transpileModule(readFileSync(sourceURL, "utf8"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true },
 }).outputText;
 
-function load({ saved = null, languages = ["en-US"], language = "en-US", blocked = false, server = false } = {}) {
+function load({ saved = null, languages = ["en-US"], language = "en-US", blocked = false, server = false, privateMode = false } = {}) {
   const writes = [];
   let reloads = 0;
-  const context = { exports: {}, require };
+  const context = { exports: {}, require, __artexPrivateMode: privateMode };
   if (!server) {
     context.document = { documentElement: { lang: "en" } };
     context.window = {
@@ -90,4 +90,9 @@ test("switching persists the existing storage key and reloads once", () => {
   const blocked = load({ blocked: true });
   assert.doesNotThrow(() => blocked.api.setLocale("zh-CN"));
   assert.equal(blocked.reloads(), 1);
+
+  const privateState = load({ privateMode: true });
+  privateState.api.setLocale("zh-CN");
+  assert.deepEqual(privateState.writes, []);
+  assert.equal(privateState.reloads(), 1);
 });

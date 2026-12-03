@@ -1,7 +1,18 @@
 "use client";
 
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
+
+import { onUnauthorized } from "@/lib/api";
+import { getLocalStorageValue, removeLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+
+const COMPANY_STORAGE_KEY = "artex-active-company";
+
+const privateAwareStorage: StateStorage = {
+  getItem: (name) => getLocalStorageValue(name),
+  setItem: (name, value) => setLocalStorageValue(name, value),
+  removeItem: (name) => removeLocalStorageValue(name),
+};
 
 // The sidebar's company switcher; null means "all companies". Pages pass the
 // id to the server, which filters: findings (list, groups, asset tree, stat
@@ -20,9 +31,22 @@ export const useCompanyStore = create<CompanyState>()(
       companyName: "",
       setCompany: (id, name = "") => set({ companyId: id, companyName: id === null ? "" : name }),
     }),
-    { name: "artex-active-company" },
+    {
+      name: COMPANY_STORAGE_KEY,
+      storage: createJSONStorage(() => privateAwareStorage),
+      skipHydration: true,
+    },
   ),
 );
+
+export function resetCompanyStore(): void {
+  useCompanyStore.setState({ companyId: null, companyName: "" });
+  removeLocalStorageValue(COMPANY_STORAGE_KEY);
+}
+
+if (typeof window !== "undefined") {
+  onUnauthorized(resetCompanyStore);
+}
 
 // useActiveCompany returns the active company id as the `company` query value,
 // or undefined when every company is in view.

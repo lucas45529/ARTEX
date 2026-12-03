@@ -36,8 +36,8 @@ export function NavUser({
     // The server expires the HttpOnly cookie; navigate only after that, so the
     // fresh request carries no cookie and middleware lets /login through.
     await auth.clearToken();
-    // Hard navigation: a fresh request, not a client-side route change.
-    window.location.href = "/login";
+    // Hard navigation without keeping protected URLs in browser Back history.
+    window.location.replace("/login");
   }
 
   return (

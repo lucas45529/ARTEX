@@ -85,6 +85,7 @@ export default function LoginPage() {
     setError("");
     try {
       const { token } = await api.login("ARTEX", password);
+      auth.clearClientStorage();
       auth.setToken(token, { explicit: true });
       window.location.replace("/function/tasks");
     } catch {

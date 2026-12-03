@@ -69,6 +69,7 @@ import type {
   LLMRetryOverride,
   LLMRetryPolicy,
   LLMTask,
+  LogLine,
   MCPServer,
   MCPTool,
   MissingSkill,
@@ -136,6 +137,54 @@ function getToken(): string | null {
   return localStorage.getItem("artex_token");
 }
 
+const SENSITIVE_LOCAL_KEYS = [
+  "artex.chat.last-conversation",
+  "artex.chat.collapsed-agents",
+  "artex-active-company",
+  "artex_task_list_filters",
+  "artex_finding_list_preferences",
+  "artex_task_list_sort",
+  "artex_task_findings_sort",
+  "traffic-sort",
+  "artex-update-dismissed",
+];
+const STUDIO_SELECTION_PREFIX = "artex_studio_text_profile:";
+
+function clearSensitiveStorage(): void {
+  if (typeof localStorage !== "undefined") {
+    try {
+      for (const key of SENSITIVE_LOCAL_KEYS) {
+        localStorage.removeItem(key);
+      }
+    } catch {
+      // localStorage may be unavailable in test or restricted contexts.
+    }
+  }
+  if (typeof sessionStorage !== "undefined") {
+    try {
+      if (typeof sessionStorage.length === "number" && typeof sessionStorage.key === "function") {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const key = sessionStorage.key(i);
+          if (key?.startsWith(STUDIO_SELECTION_PREFIX)) {
+            sessionStorage.removeItem(key);
+          }
+        }
+      }
+    } catch {
+      // sessionStorage may be unavailable in test or restricted contexts.
+    }
+  }
+}
+
+function navigateToLogin(): void {
+  if (typeof window === "undefined") return;
+  if (typeof window.location.replace === "function") {
+    window.location.replace("/login");
+  } else {
+    window.location.href = "/login";
+  }
+}
+
 const unauthorizedListeners = new Set<() => void>();
 
 // Register a callback invoked synchronously as soon as any API call or SSE
@@ -158,6 +207,10 @@ function notifyUnauthorized(): void {
   }
 }
 
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("artex:session-cleared", notifyUnauthorized);
+}
+
 // endSession drops the stored token and has the server expire the HttpOnly
 // session cookie (a script cannot touch it), then goes to the login page. The
 // page leaves only after the request settled, so the cookie is gone by then; a
@@ -167,7 +220,10 @@ function notifyUnauthorized(): void {
 async function endSession(): Promise<void> {
   if (typeof window === "undefined") return;
   notifyUnauthorized();
-  localStorage.removeItem("artex_token");
+  if (typeof localStorage !== "undefined") {
+    localStorage.removeItem("artex_token");
+  }
+  clearSensitiveStorage();
   try {
     sessionStorage.setItem("artex_logged_out", "1");
   } catch {
@@ -181,7 +237,7 @@ async function endSession(): Promise<void> {
     // refused and expired by the next API request that relies on it; any other
     // cookie lasts until it expires or a later logout reaches the server.
   }
-  window.location.href = "/login";
+  navigateToLogin();
 }
 
 // ApiError is what http() throws for a non-2xx response: the message is the
@@ -196,13 +252,12 @@ export class ApiError extends Error {
   }
 }
 
-export async function http<T>(path: string, init?: RequestInit): Promise<T> {
-  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+async function apiFetch(path: string, init?: RequestInit, opts?: { json?: boolean }): Promise<Response> {
   const token = getToken();
   const r = await fetch(`/api${path}`, {
     ...init,
     headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(opts?.json && init?.body ? { "Content-Type": "application/json" } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers as Record<string, string> | undefined),
     },
@@ -211,6 +266,12 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     await endSession();
     throw new ApiError(t("Unauthorized"), 401);
   }
+  return r;
+}
+
+export async function http<T>(path: string, init?: RequestInit): Promise<T> {
+  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  const r = await apiFetch(path, init, { json: true });
   if (!r.ok) {
     const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
     let message = fallback;
@@ -577,10 +638,8 @@ export const api = {
     if (MOCK) return { uploaded: files.length };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
-    const token = getToken();
-    const r = await fetch(`/api/workspace/upload?path=${encodeURIComponent(dir)}`, {
+    const r = await apiFetch(`/workspace/upload?path=${encodeURIComponent(dir)}`, {
       method: "POST",
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: fd,
     });
     if (!r.ok) throw new Error(t("Upload failed: {error}", { error: r.status }));
@@ -591,10 +650,7 @@ export const api = {
     if (MOCK) {
       blob = new Blob([`(demo) Sample download content of ${path}.`], { type: "text/plain" });
     } else {
-      const token = getToken();
-      const r = await fetch(`/api/workspace/download?path=${encodeURIComponent(path)}`, {
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      });
+      const r = await apiFetch(`/workspace/download?path=${encodeURIComponent(path)}`);
       if (!r.ok) throw new Error(t("Download failed: {error}", { error: r.status }));
       blob = await r.blob();
     }
@@ -712,10 +768,7 @@ export const api = {
     } else if (opts.scope === "filtered" && opts.filters) {
       for (const [k, v] of findingFilterParams(opts.filters)) p.set(k, v);
     }
-    const token = getToken();
-    const r = await fetch(`/api/exploration/findings/export?${p.toString()}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const r = await apiFetch(`/exploration/findings/export?${p.toString()}`);
     if (!r.ok) throw new Error(t("Export failed: {error}", { error: r.status }));
     const blob = await r.blob();
     // Prefer the backend's Content-Disposition for the filename; fall back to a default name.
@@ -785,10 +838,8 @@ export const api = {
     side: "request" | "response",
     contextTask?: string,
   ) => {
-    const token = getToken();
-    const response = await fetch(
-      `/api/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
-      { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+    const response = await apiFetch(
+      `/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
     );
     if (!response.ok) {
       const error = await response.json().catch(() => ({ error: t("Download failed") }));
@@ -972,10 +1023,7 @@ export const api = {
   // The JSON-only `get` cannot carry binary, hence the direct fetch.
   trafficBlob: async (hash: string) => {
     if (MOCK) throw new Error(t("Blob download is not available in mock mode"));
-    const token = getToken();
-    const r = await fetch(`/api/traffic/blob?hash=${encodeURIComponent(hash)}`, {
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    });
+    const r = await apiFetch(`/traffic/blob?hash=${encodeURIComponent(hash)}`);
     if (!r.ok) throw new Error(t("Blob download failed: {error}", { error: r.status }));
     return new Uint8Array(await r.arrayBuffer());
   },
@@ -1023,14 +1071,7 @@ export const api = {
     if (opts.respMin) qs.set("resp_min", opts.respMin);
     if (opts.respMax) qs.set("resp_max", opts.respMax);
     const suffix = qs.toString();
-    const token = getToken();
-    const r = await fetch(`/api/traffic/export/har${suffix ? `?${suffix}` : ""}`, {
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    });
-    if (r.status === 401) {
-      await endSession();
-      throw new ApiError(t("Unauthorized"), 401);
-    }
+    const r = await apiFetch(`/traffic/export/har${suffix ? `?${suffix}` : ""}`);
     if (!r.ok) {
       let msg = String(r.status);
       try {
@@ -1148,10 +1189,7 @@ export const api = {
     post<{ ok: boolean; bot: ChatBridgeIdentity; latency_ms: number }>(`/chat-bridges/${encodeURIComponent(kind)}/test`),
   report: async (task?: string) => {
     if (MOCK) return mockReport(task);
-    const token = getToken();
-    const r = await fetch(`/api/report${tq(task)}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const r = await apiFetch(`/report${tq(task)}`);
     if (!r.ok) throw new Error(t("Report failed: {error}", { error: r.status }));
     return r.text();
   },
@@ -1180,16 +1218,10 @@ export const api = {
       };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
-    const token = getToken();
-    const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
+    const r = await apiFetch(`/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
       method: "POST",
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: fd,
     });
-    if (r.status === 401) {
-      await endSession();
-      throw new ApiError(t("Unauthorized"), 401);
-    }
     if (!r.ok) throw new Error(t("Upload failed: {error}", { error: `${r.status} ${await r.text()}` }));
     return r.json() as Promise<{ attachments: ChatAttachment[] }>;
   },
@@ -1475,11 +1507,9 @@ export const api = {
     if (MOCK) return { name: file.name.replace(/\.zip$/i, ""), files: 1 };
     const fd = new FormData();
     fd.append("file", file);
-    const token = getToken();
-    const r = await fetch(`/api/skills/upload${overwrite ? "?overwrite=true" : ""}`, {
+    const r = await apiFetch(`/skills/upload${overwrite ? "?overwrite=true" : ""}`, {
       method: "POST",
       body: fd,
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     const body = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(body?.error || t("Upload failed ({status})", { status: r.status }));
@@ -1570,25 +1600,27 @@ export const api = {
   // ---- intercept tool-config (global tool interception scope) ----
   interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
     if (MOCK) return { enabled_tools: ["bash"] };
-    const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
+    const r = await apiFetch("/intercept/tool-config");
     if (!r.ok) throw new Error(await r.text());
     return r.json();
   },
   interceptSetToolConfig: async (enabledTools: string[]): Promise<void> => {
     if (MOCK) return;
-    const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    const r = await apiFetch(
+      "/intercept/tool-config",
+      {
+        method: "PUT",
+        body: JSON.stringify({ enabled_tools: enabledTools }),
       },
-      body: JSON.stringify({ enabled_tools: enabledTools }),
-    });
+      { json: true },
+    );
     if (!r.ok) throw new Error(await r.text());
+  },
+
+  logsHistory: (before = 0, limit = 200) => {
+    const p = new URLSearchParams({ limit: String(limit) });
+    if (before > 0) p.set("before", String(before));
+    return get<{ items: LogLine[]; has_more: boolean }>(`/logs/history?${p.toString()}`);
   },
 
   // ---- intercept LLM judge (model fallback approval, global config) ----

@@ -29,6 +29,7 @@ import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { MentionTextarea } from "@/components/mention-textarea";
+import { PrivateDisconnectOverlay } from "@/components/private-disconnect-overlay";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
 import { Transcript } from "@/components/transcript";
@@ -50,10 +51,12 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSideQuestions } from "@/hooks/use-side-questions";
-import { api, openSSE } from "@/lib/api";
+import { api, onUnauthorized, openSSE } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { formatBytes, formatDurationMs, formatTokens } from "@/lib/format";
 import { MOCK } from "@/lib/mock/enabled";
+import { shouldHidePrivateContent } from "@/lib/private-session";
+import { usePrivateSession, usePrivateSessionConnection } from "@/lib/private-session-context";
 import { isBtwCommand } from "@/lib/side-questions";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
@@ -467,6 +470,9 @@ function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
 }
 
 export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; taskPaused?: boolean }) {
+  const { privateMode, statusKnown, disconnected } = usePrivateSession();
+  const connectionReporter = usePrivateSessionConnection();
+  const hidePrivate = shouldHidePrivateContent(privateMode, disconnected) || (!statusKnown && disconnected);
   const approvalFocus = useApprovalFocus({ taskId });
   const [selectedSessionId, setActiveId] = React.useState(MAIN_ID);
   const focusSession = React.useMemo<Session | undefined>(() => {
@@ -531,8 +537,24 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
   const [workerMessageSending, setWorkerMessageSending] = React.useState(false);
   // Method 1, file upload: chosen attachments (already landed in the task work dir uploads/) are sent with the next message.
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>([]);
+  const attachmentsRef = React.useRef<ChatAttachment[]>(attachments);
+  attachmentsRef.current = attachments;
   const [uploading, setUploading] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+
+  const deleteTaskUploads = React.useCallback(
+    (items: ChatAttachment[]) => {
+      for (const item of items) {
+        const uploadName = item.name ?? item.path.split("/").pop() ?? "";
+        if (uploadName) {
+          void api.deleteChatUpload("task", taskId, uploadName).catch(() => {
+            // Best-effort cleanup of orphaned tmpfs uploads.
+          });
+        }
+      }
+    },
+    [taskId],
+  );
 
   async function pickFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
@@ -563,6 +585,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       setActiveId(mainSessionId(r.seq));
       setListOpen(false);
       setInput("");
+      if (attachmentsRef.current.length > 0) {
+        deleteTaskUploads(attachmentsRef.current);
+        setAttachments([]);
+      }
     } catch (e) {
       toast.error(t("Failed to create session: {error}", { error: (e as Error).message }));
     } finally {
@@ -773,6 +799,27 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     [taskId, store, patchStore],
   );
 
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      esRef.current?.close();
+      esRef.current = null;
+      setStore({});
+      setIntents([]);
+      setOlderIntents([]);
+      setIntentAssets([]);
+      setPendingIntercepts([]);
+      setTaskTokens(null);
+      setSessionTokens({});
+      setLLMResolutions(null);
+      setInput("");
+      setWorkerMessage("");
+      setWorkerMessageRequestId("");
+      setAttachments([]);
+      setLocatedSession(undefined);
+      setSseLive(false);
+    });
+  }, []);
+
   // ── task token total (whole task, all agents) ───────────────────────────────────
   React.useEffect(() => {
     let alive = true;
@@ -781,10 +828,12 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         .tokenStats(taskId)
         .then((r) => {
           if (!alive) return;
+          connectionReporter.reportSuccess();
           setTaskTokens(r.total);
           setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
         })
-        .catch(() => {
+        .catch((error) => {
+          connectionReporter.reportFailure(error);
           // Polling is best-effort; the next interval retries automatically.
         });
     void load();
@@ -793,7 +842,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       alive = false;
       stopPolling();
     };
-  }, [taskId]);
+  }, [connectionReporter, taskId]);
 
   React.useEffect(() => {
     let alive = true;
@@ -803,9 +852,13 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       return api
         .chatStatus(taskId)
         .then(({ running }) => {
-          if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
+          if (alive && chatStatusRequestRef.current === request) {
+            connectionReporter.reportSuccess();
+            setMainChatRunning(running);
+          }
         })
-        .catch(() => {
+        .catch((error) => {
+          connectionReporter.reportFailure(error);
           // Keep the last authoritative value. Before the first success, recent
           // activity remains a conservative fallback.
         });
@@ -816,7 +869,7 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
       alive = false;
       stopPolling();
     };
-  }, [taskId]);
+  }, [connectionReporter, taskId]);
 
   React.useEffect(() => {
     let alive = true;
@@ -881,6 +934,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
     setSessionTokens({});
     setLLMResolutions(null);
     setSseLive(false);
+    setAttachments([]);
+    setInput("");
+    setWorkerMessage("");
+    setWorkerMessageRequestId("");
     setActiveId(MAIN_ID); // a stale worker id from the previous task must not leak in
     setMainSegs([{ seq: 0, created_at: "" }]);
     setCurrentSeg(0);
@@ -1605,7 +1662,9 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                   title={
                     sseLive
                       ? t("Live connection healthy")
-                      : t("Live connection lost, reconnecting automatically (history still visible)")
+                      : privateMode
+                        ? t("Reconnecting…")
+                        : t("Live connection lost, reconnecting automatically (history still visible)")
                   }
                 >
                   {sseLive ? (
@@ -1881,49 +1940,59 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
             to block so wide/unbreakable steps (long commands, code, URLs) can't blow
             out the width and defeat the truncation below — the transcript wraps to
             the panel instead of overflowing horizontally. */}
-            <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
-              <div className="min-w-0 max-w-full p-4" ref={contentRef}>
-                {activeState?.loadingMore && (
-                  <div className="flex items-center justify-center gap-2 pb-2 text-xs text-muted-foreground">
-                    <Loader2Icon className="size-3.5 animate-spin" />
-                    {t("Loading earlier history…")}
-                  </div>
+            <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+              <ScrollArea
+                type="auto"
+                aria-hidden={hidePrivate || undefined}
+                className={cn(
+                  "min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!",
+                  hidePrivate && "invisible select-none",
                 )}
-                {showLoader ? (
-                  <div className="flex items-center gap-2 pl-9 text-xs text-muted-foreground">
-                    <Loader2Icon className="size-3.5 animate-spin" />
-                    {t("Loading activity stream…")}
-                  </div>
-                ) : activeState?.error ? (
-                  <div className="flex items-center gap-2 pl-9 text-xs text-red-500">
-                    <CircleXIcon className="size-3.5" />
-                    {t("Failed to load: {error}", { error: activeState.error })}
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 px-2 text-xs"
-                      onClick={() => loadSession(activeKey)}
-                    >
-                      {t("Retry")}
-                    </Button>
-                  </div>
-                ) : activity.length ? (
-                  <Transcript
-                    activity={activity}
-                    live={active.live}
-                    taskId={taskId}
-                    chat={isMain}
-                    focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
-                  />
-                ) : (
-                  <div className="pl-9 text-xs text-muted-foreground">
-                    {isMain
-                      ? t("No conversation yet. Message the main agent below to steer exploration or step into the flow.")
-                      : t("No activity records.")}
-                  </div>
-                )}
-              </div>
-            </ScrollArea>
+              >
+                <div className="min-w-0 max-w-full p-4" ref={contentRef}>
+                  {activeState?.loadingMore && (
+                    <div className="flex items-center justify-center gap-2 pb-2 text-xs text-muted-foreground">
+                      <Loader2Icon className="size-3.5 animate-spin" />
+                      {t("Loading earlier history…")}
+                    </div>
+                  )}
+                  {showLoader ? (
+                    <div className="flex items-center gap-2 pl-9 text-xs text-muted-foreground">
+                      <Loader2Icon className="size-3.5 animate-spin" />
+                      {t("Loading activity stream…")}
+                    </div>
+                  ) : activeState?.error ? (
+                    <div className="flex items-center gap-2 pl-9 text-xs text-red-500">
+                      <CircleXIcon className="size-3.5" />
+                      {t("Failed to load: {error}", { error: activeState.error })}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 px-2 text-xs"
+                        onClick={() => loadSession(activeKey)}
+                      >
+                        {t("Retry")}
+                      </Button>
+                    </div>
+                  ) : activity.length ? (
+                    <Transcript
+                      activity={activity}
+                      live={active.live}
+                      taskId={taskId}
+                      chat={isMain}
+                      focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
+                    />
+                  ) : (
+                    <div className="pl-9 text-xs text-muted-foreground">
+                      {isMain
+                        ? t("No conversation yet. Message the main agent below to steer exploration or step into the flow.")
+                        : t("No activity records.")}
+                    </div>
+                  )}
+                </div>
+              </ScrollArea>
+              {hidePrivate && <PrivateDisconnectOverlay />}
+            </div>
             {isMain ? (
               <div className="border-t p-3">
                 {attachments.length > 0 && (
@@ -1940,7 +2009,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
                         <button
                           type="button"
                           className="ml-0.5 text-muted-foreground hover:text-foreground"
-                          onClick={() => setAttachments((p) => p.filter((x) => x.path !== a.path))}
+                          onClick={() => {
+                            setAttachments((p) => p.filter((x) => x.path !== a.path));
+                            deleteTaskUploads([a]);
+                          }}
                           title={t("Remove")}
                         >
                           <XIcon className="size-3" />

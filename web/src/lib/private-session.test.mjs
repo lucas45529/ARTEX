@@ -2,13 +2,18 @@ import {
   conversationReactKey,
   formatPrivateSessionBanner,
   formatShortSessionId,
+  hasPrivateSessionTransition,
   hasSessionChanged,
   INITIAL_POLL_STATE,
+  isPrivateModeActive,
+  isPrivateStorageSuppressed,
   isUnauthorizedError,
   MAX_POLL_FAILURES,
   parseAuthStatus,
   recordPollFailure,
   recordPollSuccess,
+  resetPrivateSessionRuntime,
+  setPrivateSessionRuntime,
   shouldHidePrivateContent,
 } from "./private-session.ts";
 import assert from "node:assert/strict";
@@ -115,4 +120,39 @@ test("HTTP 401 triggers immediate wipe and logout redirect on first failure", ()
     shouldRedactContent: false,
     shouldWipeAndLogout: true,
   });
+});
+
+test("hasPrivateSessionTransition detects work <-> private mode changes and session rotations", () => {
+  // Initial status load is never treated as a transition.
+  assert.equal(hasPrivateSessionTransition({ known: false, privateMode: false, sessionId: null }, { privateMode: true, sessionId: "sess-1" }), false);
+  assert.equal(hasPrivateSessionTransition({ known: false, privateMode: false, sessionId: null }, { privateMode: false, sessionId: null }), false);
+
+  // Stable confirmed state is not a transition.
+  assert.equal(hasPrivateSessionTransition({ known: true, privateMode: false, sessionId: null }, { privateMode: false, sessionId: null }), false);
+  assert.equal(hasPrivateSessionTransition({ known: true, privateMode: true, sessionId: "sess-1" }, { privateMode: true, sessionId: "sess-1" }), false);
+
+  // Work -> Private transition MUST trigger wipe/logout.
+  assert.equal(hasPrivateSessionTransition({ known: true, privateMode: false, sessionId: null }, { privateMode: true, sessionId: "sess-1" }), true);
+  // Private -> Work transition MUST trigger wipe/logout.
+  assert.equal(hasPrivateSessionTransition({ known: true, privateMode: true, sessionId: "sess-1" }, { privateMode: false, sessionId: null }), true);
+  // Session ID rotation MUST trigger wipe/logout.
+  assert.equal(hasPrivateSessionTransition({ known: true, privateMode: true, sessionId: "sess-1" }, { privateMode: true, sessionId: "sess-2" }), true);
+});
+
+test("runtime privacy flags suppress storage until confirmed work mode and always in private mode", () => {
+  resetPrivateSessionRuntime();
+  assert.equal(isPrivateModeActive(), false);
+  assert.equal(isPrivateStorageSuppressed(), true);
+
+  setPrivateSessionRuntime({ privateMode: false, sessionId: null, statusKnown: true, disconnected: false });
+  assert.equal(isPrivateModeActive(), false);
+  assert.equal(isPrivateStorageSuppressed(), false);
+
+  setPrivateSessionRuntime({ privateMode: true, sessionId: "sess-1", statusKnown: true, disconnected: false });
+  assert.equal(isPrivateModeActive(), true);
+  assert.equal(isPrivateStorageSuppressed(), true);
+
+  resetPrivateSessionRuntime();
+  assert.equal(isPrivateModeActive(), false);
+  assert.equal(isPrivateStorageSuppressed(), true);
 });

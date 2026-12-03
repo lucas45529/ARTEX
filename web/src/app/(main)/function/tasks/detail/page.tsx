@@ -39,7 +39,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { t } from "@/i18n";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
+import { usePrivateSessionConnection } from "@/lib/private-session-context";
 import type { LLMProfile, Task } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -231,6 +232,23 @@ function TaskDetailInner() {
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const connectionReporter = usePrivateSessionConnection();
+
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      setTask(null);
+      setPaused(false);
+      setLoaded(false);
+      setProfiles([]);
+      setInterceptPendingCount(0);
+    });
+  }, []);
+
+  React.useEffect(() => {
+    void id;
+    setTask(null);
+    setLoaded(false);
+  }, [id]);
 
   React.useEffect(() => {
     api
@@ -265,6 +283,7 @@ function TaskDetailInner() {
     Promise.all([api.task(id), api.stats(id).catch(() => null)])
       .then(([task, s]) => {
         if (taskLoadInFlight.current !== id) return;
+        connectionReporter.reportSuccess();
         const base = { ...task };
         const at = s?.active_task;
         if (at) {
@@ -277,7 +296,8 @@ function TaskDetailInner() {
         setTask(base);
         setPaused(at?.paused ?? base.paused ?? false);
       })
-      .catch(() => {
+      .catch((error) => {
+        connectionReporter.reportFailure(error);
         // Keep the last rendered task state during a transient poll failure.
       })
       .finally(() => {
@@ -286,7 +306,7 @@ function TaskDetailInner() {
           setLoaded(true);
         }
       });
-  }, [id]);
+  }, [connectionReporter, id]);
   React.useEffect(() => {
     load();
     const stopPolling = setVisibleInterval(load, 5000);
@@ -454,7 +474,7 @@ function TaskDetailInner() {
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
         <TabsContent value="sessions" className="mt-0">
-          <SessionsTab taskId={id} taskPaused={task?.status === "paused"} />
+          <SessionsTab key={id} taskId={id} taskPaused={task?.status === "paused"} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />

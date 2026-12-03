@@ -2,7 +2,8 @@
 
 import * as React from "react";
 import { Button } from "@/components/ui/button";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
+import { updateQuery } from "@/lib/navigation";
 import type { Activity, InterceptExecution } from "@/lib/types";
 import { t } from "@/i18n";
 
@@ -46,10 +47,9 @@ export function useApprovalFocus({ taskId, conversationId }: { taskId?: string; 
       cancelled = true;
     };
   }, [taskId, conversationId, revision]);
+  React.useEffect(() => onUnauthorized(() => setState(null)), []);
   const close = React.useCallback(() => {
-    const url = new URL(window.location.href);
-    url.searchParams.delete("approval");
-    window.history.replaceState(null, "", url);
+    updateQuery({ approval: null }, "replace");
     setState(null);
   }, []);
   return { state, close, retry: () => setRevision((v) => v + 1) };
@@ -96,6 +96,7 @@ export function useApprovalHistory(
       cancelled = true;
     };
   }, [source, loaded, loadPage, mergePage]);
+  React.useEffect(() => onUnauthorized(() => setResult(undefined)), []);
   return {
     ready: !!source && result?.source === source && !result.error,
     error: result?.source === source ? result?.error : undefined,

@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { usePrivateSession } from "@/lib/private-session-context";
 
 export type SortDirection = "asc" | "desc";
 
@@ -17,6 +18,7 @@ export function useStoredSortPreference<Field extends string>(
   defaultField: Field,
   defaultDirection: SortDirection,
 ) {
+  const { privateMode, statusKnown } = usePrivateSession();
   const [preference, setPreference] = React.useState<SortPreference<Field>>({
     field: defaultField,
     direction: defaultDirection,
@@ -24,24 +26,27 @@ export function useStoredSortPreference<Field extends string>(
   const [hydrated, setHydrated] = React.useState(false);
 
   React.useEffect(() => {
-    const raw = getLocalStorageValue(key);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as Partial<SortPreference<string>>;
-        const field = fields.find((candidate) => candidate === parsed.field);
-        const direction = parsed.direction === "asc" || parsed.direction === "desc" ? parsed.direction : null;
-        if (field && direction) setPreference({ field, direction });
-      } catch {
-        // Ignore malformed or legacy preferences and retain the current default.
+    if (!statusKnown) return;
+    if (!privateMode) {
+      const raw = getLocalStorageValue(key);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as Partial<SortPreference<string>>;
+          const field = fields.find((candidate) => candidate === parsed.field);
+          const direction = parsed.direction === "asc" || parsed.direction === "desc" ? parsed.direction : null;
+          if (field && direction) setPreference({ field, direction });
+        } catch {
+          // Ignore malformed or legacy preferences and retain the current default.
+        }
       }
     }
     setHydrated(true);
-  }, [fields, key]);
+  }, [fields, key, privateMode, statusKnown]);
 
   React.useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || !statusKnown || privateMode) return;
     setLocalStorageValue(key, JSON.stringify(preference));
-  }, [hydrated, key, preference]);
+  }, [hydrated, key, preference, privateMode, statusKnown]);
 
   return [preference, setPreference] as const;
 }

@@ -17,7 +17,6 @@ import {
   PinIcon,
   PinOffIcon,
   PlusIcon,
-  ShieldAlert,
   Trash2Icon,
   ZapIcon,
 } from "lucide-react";
@@ -25,9 +24,18 @@ import { toast } from "sonner";
 
 import { InlineStudioChat } from "@/components/inline-studio-chat";
 import { ArchivedStudioTurns, SavedStudioChat, type Drafts } from "@/components/saved-studio-chat";
-import { studioChatRole, studioContext, type StudioChatRole, type StudioProfile } from "@/lib/studio-text";
-import { chatProfileRoute, conversationProfileSelection, miMoStudioModel, profilesWithAdditions, studioSelectionKey } from "@/lib/studio-text";
+import {
+  clearStudioSelections,
+  getStudioSelection,
+  setStudioSelection,
+  studioChatRole,
+  studioContext,
+  type StudioChatRole,
+  type StudioProfile,
+} from "@/lib/studio-text";
+import { chatProfileRoute, conversationProfileSelection, miMoStudioModel, profilesWithAdditions } from "@/lib/studio-text";
 import { Composer } from "@/components/chat-composer";
+import { PrivateDisconnectOverlay } from "@/components/private-disconnect-overlay";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
@@ -58,6 +66,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { clearRecordHistoryCache } from "@/hooks/use-record-history";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api, onUnauthorized } from "@/lib/api";
@@ -66,16 +75,20 @@ import { formatTokens } from "@/lib/format";
 import { getLocalStorageValue, removeLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import {
   conversationReactKey,
-  hasSessionChanged,
+  DISCONNECT_BANNER_TEXT,
+  hasPrivateSessionTransition,
   INITIAL_POLL_STATE,
-  isUnauthorizedError,
   type PollConnectionState,
   parseAuthStatus,
   recordPollFailure,
   recordPollSuccess,
   shouldHidePrivateContent,
 } from "@/lib/private-session";
-import { usePrivateSession, usePrivateSessionUpdater } from "@/lib/private-session-context";
+import {
+  usePrivateSession,
+  usePrivateSessionConnection,
+  usePrivateSessionUpdater,
+} from "@/lib/private-session-context";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { intlLocale, t } from "@/i18n";
@@ -128,24 +141,6 @@ function groupByAgent(conversations: Conversation[], agentByKey: Map<string, Age
     if (conversation.running) group.runningCount++;
   }
   return [...groups.values()];
-}
-
-const DISCONNECT_BANNER_TEXT = "Verbindung zur ARTEX-Sitzung unterbrochen — angezeigter Stand ggf. veraltet";
-
-function PrivateDisconnectOverlay() {
-  return (
-    <div
-      role="status"
-      data-testid="private-disconnect-overlay"
-      className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-background p-6 text-center"
-    >
-      <ShieldAlert className="size-8 text-destructive" aria-hidden="true" />
-      <p className="font-medium text-sm">{DISCONNECT_BANNER_TEXT}</p>
-      <p className="max-w-sm text-muted-foreground text-xs">
-        Transkript im Privatmodus verborgen, bis die Verbindung wiederhergestellt ist.
-      </p>
-    </div>
-  );
 }
 
 // LiveBadge is the small pulsing "live" chip reused from the task's main-agent
@@ -320,6 +315,15 @@ function DraftChat({
     binding?: Promise<void>;
     bindingUncertain?: boolean;
   } | null>(null);
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      setInput("");
+      setStudioDraft(null);
+      setSending(false);
+      setUploading(false);
+      shell.current = null;
+    });
+  }, []);
   function selectProfile(id: number | null) {
     const next = chatProfileRoute(profiles, id, agent);
     if (route.mode === "agent" && next.mode === "studio" && studioDraft === null) {
@@ -361,7 +365,7 @@ function DraftChat({
     creating.binding = bind.catch(() => { /* A later send reconciles an uncertain server write. */ });
     await bind;
     if (signal.aborted || shell.current !== creating) return;
-    try { sessionStorage.setItem(studioSelectionKey(conversation.id), profile.id); } catch { /* Server binding remains authoritative. */ }
+    setStudioSelection(conversation.id, profile.id);
     studioDrafts.set(conversation.id, { draft: message, autoSend: { id: profile.id, model: profile.model } });
     onStarted(conversation);
   }
@@ -623,10 +627,16 @@ function ChatView({
       })
       .catch((error) => {
         if (!live) return;
-        if (isUnauthorizedError(error)) {
+        const transition = recordPollFailure(pollStateRef.current, error, privateMode);
+        pollStateRef.current = transition.state;
+        if (transition.shouldWipeAndLogout) {
           clearLocalViewState();
           onWipeAndLogout();
           return;
+        }
+        if (transition.shouldStopLive) {
+          setRunning(false);
+          onConnectionLost();
         }
         // A source link can retry history through its locator; ordinary chats
         // retain the existing usable empty state on a transient failure.
@@ -635,7 +645,7 @@ function ChatView({
     return () => {
       live = false;
     };
-  }, [conv.id, clearLocalViewState, onPollSuccess, onWipeAndLogout]);
+  }, [conv.id, privateMode, clearLocalViewState, onConnectionLost, onPollSuccess, onWipeAndLogout]);
 
   // A trigger or another tab may start a turn while this conversation is open.
   // A false list snapshot must not stop the tail before its final messages load.
@@ -657,6 +667,7 @@ function ChatView({
       .conversationMessages(conv.id, cursorRef.current)
       .then((r) => {
         if (!live) return;
+        onPollSuccess();
         if (r.items.length) {
           setMessages((prev) => mergeActivities(prev, r.items));
         }
@@ -669,15 +680,22 @@ function ChatView({
       })
       .catch((error) => {
         if (!live) return;
-        if (isUnauthorizedError(error)) {
+        const transition = recordPollFailure(pollStateRef.current, error, privateMode);
+        pollStateRef.current = transition.state;
+        if (transition.shouldWipeAndLogout) {
           clearLocalViewState();
           onWipeAndLogout();
+          return;
+        }
+        if (transition.shouldStopLive) {
+          setRunning(false);
+          onConnectionLost();
         }
       });
     return () => {
       live = false;
     };
-  }, [disconnected, conv.id, conv.running, clearLocalViewState, onTitleMaybeChanged, onWipeAndLogout]);
+  }, [disconnected, conv.id, conv.running, privateMode, clearLocalViewState, onConnectionLost, onPollSuccess, onTitleMaybeChanged, onWipeAndLogout]);
 
   // poll while a turn is running: pull new steps after the cursor.
   React.useEffect(() => {
@@ -979,12 +997,7 @@ function SelectedChat({ retryProfiles, studioDrafts, agentDrafts, profileVersion
   const rememberDraft = React.useCallback((draft: AgentComposerState) => {
     agentDrafts.set(conv.id, draft);
   }, [agentDrafts, conv.id]);
-  const [override, setOverride] = React.useState<number | null>(() => {
-    try {
-      const id = Number(sessionStorage.getItem(studioSelectionKey(conv.id)));
-      return Number.isSafeInteger(id) && id > 0 ? id : null;
-    } catch { return null; }
-  });
+  const [override, setOverride] = React.useState<number | null>(() => getStudioSelection(conv.id));
   const [saving, setSaving] = React.useState(false);
   const agent = agents.find((item) => item.key === conv.agent_key);
   const selected = conversationProfileSelection(profiles, conv.llm_profile_id, override, conv.agent_key);
@@ -1008,10 +1021,21 @@ function SelectedChat({ retryProfiles, studioDrafts, agentDrafts, profileVersion
       if (studioId !== null && draft && !studioDrafts.has(conv.id)) studioDrafts.set(conv.id, { draft });
       const saved = studioDrafts.get(conv.id);
       if (saved?.autoSend) studioDrafts.set(conv.id, { ...saved, autoSend: undefined });
-      try {
-        if (studioId !== null) sessionStorage.setItem(studioSelectionKey(conv.id), String(studioId));
-        else sessionStorage.removeItem(studioSelectionKey(conv.id));
-      } catch { /* The server also stores the selected profile. */ }
+      if (next.mode === "studio") {
+        const agentDraft = agentDrafts.get(conv.id);
+        if (agentDraft?.attachments.length) {
+          for (const att of agentDraft.attachments) {
+            const uploadName = att.name ?? att.path.split("/").pop() ?? "";
+            if (uploadName) {
+              void api.deleteChatUpload("session", `conv-${conv.id}`, uploadName).catch(() => {
+                // Best-effort cleanup of abandoned agent uploads on Studio switch.
+              });
+            }
+          }
+          agentDrafts.set(conv.id, { ...agentDraft, attachments: [] });
+        }
+      }
+      setStudioSelection(conv.id, studioId);
       setOverride(studioId);
       onProfileSaved(conv.id, profileId);
     } catch (e) {
@@ -1251,14 +1275,19 @@ function AgentGroupHeader({
 }
 
 export default function ChatPage() {
-  const { privateMode, sessionId } = usePrivateSession();
+  const { privateMode, sessionId, statusKnown, disconnected: contextDisconnected } = usePrivateSession();
   const updatePrivateSession = usePrivateSessionUpdater();
-  const knownSessionIdRef = React.useRef<string | null>(sessionId);
+  const connectionReporter = usePrivateSessionConnection();
+  const knownSessionRef = React.useRef<{ known: boolean; privateMode: boolean; sessionId: string | null }>({
+    known: statusKnown,
+    privateMode,
+    sessionId,
+  });
   const wipingRef = React.useRef(false);
   const listPollRef = React.useRef<PollConnectionState>(INITIAL_POLL_STATE);
   const [listDisconnected, setListDisconnected] = React.useState(false);
   const [chatDisconnected, setChatDisconnected] = React.useState(false);
-  const disconnected = listDisconnected || chatDisconnected;
+  const disconnected = listDisconnected || chatDisconnected || contextDisconnected;
 
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
@@ -1327,10 +1356,14 @@ export default function ChatPage() {
     setConvsLoaded(false);
     setPendingByConv({});
     setSelectedConversationIds(new Set());
+    setDraftGeneration((current) => current + 1);
     agentDrafts.current.clear();
     studioDrafts.current.clear();
     profileVersions.current.clear();
+    clearStudioSelections();
+    clearRecordHistoryCache();
     removeLocalStorageValue(LAST_CONVERSATION_KEY);
+    removeLocalStorageValue(COLLAPSED_AGENTS_KEY);
   }, []);
 
   const wipeAndLogout = React.useCallback(async () => {
@@ -1338,7 +1371,7 @@ export default function ChatPage() {
     wipingRef.current = true;
     clearAllChatState();
     await auth.clearToken();
-    window.location.href = "/login";
+    window.location.replace("/login");
   }, [clearAllChatState]);
 
   const handleWipeAndLogout = React.useCallback(() => {
@@ -1350,14 +1383,18 @@ export default function ChatPage() {
   }, [clearAllChatState]);
 
   React.useEffect(() => {
-    if (knownSessionIdRef.current === null && sessionId !== null) {
-      knownSessionIdRef.current = sessionId;
+    if (!statusKnown) return;
+    const next = { privateMode, sessionId };
+    if (!knownSessionRef.current.known) {
+      knownSessionRef.current = { known: true, ...next };
       return;
     }
-    if (hasSessionChanged(knownSessionIdRef.current, sessionId)) {
+    if (hasPrivateSessionTransition(knownSessionRef.current, next)) {
       void wipeAndLogout();
+      return;
     }
-  }, [sessionId, wipeAndLogout]);
+    knownSessionRef.current = { known: true, ...next };
+  }, [privateMode, sessionId, statusKnown, wipeAndLogout]);
 
   const handleChatConnectionLost = React.useCallback(() => {
     setChatDisconnected(true);
@@ -1373,17 +1410,17 @@ export default function ChatPage() {
     try {
       const [items, status] = await Promise.all([api.conversations(), auth.getAuthStatus()]);
       if (seq !== conversationListSeq.current) return;
-      if (status) {
-        const parsed = parseAuthStatus(status);
-        const prevSessionId = knownSessionIdRef.current ?? sessionId;
-        if (prevSessionId === null && parsed.sessionId !== null) {
-          knownSessionIdRef.current = parsed.sessionId;
-        } else if (hasSessionChanged(prevSessionId, parsed.sessionId)) {
-          await wipeAndLogout();
-          return;
-        }
-        updatePrivateSession(parsed);
+      if (!status) {
+        throw new Error("Auth status unavailable");
       }
+      const parsed = parseAuthStatus(status);
+      if (hasPrivateSessionTransition(knownSessionRef.current, parsed)) {
+        await wipeAndLogout();
+        return;
+      }
+      knownSessionRef.current = { known: true, ...parsed };
+      updatePrivateSession(parsed);
+      connectionReporter.reportSuccess();
       listPollRef.current = recordPollSuccess();
       setListDisconnected(false);
       setChatDisconnected(false);
@@ -1391,6 +1428,7 @@ export default function ChatPage() {
       setConvsLoaded(true);
     } catch (error) {
       if (seq !== conversationListSeq.current) return;
+      connectionReporter.reportFailure(error);
       const transition = recordPollFailure(listPollRef.current, error, privateMode);
       listPollRef.current = transition.state;
       if (transition.shouldWipeAndLogout) {
@@ -1401,7 +1439,7 @@ export default function ChatPage() {
         setListDisconnected(true);
       }
     }
-  }, [privateMode, sessionId, updatePrivateSession, wipeAndLogout]);
+  }, [connectionReporter, privateMode, updatePrivateSession, wipeAndLogout]);
   React.useEffect(() => {
     reloadProfiles();
   }, [reloadProfiles]);
@@ -1442,6 +1480,7 @@ export default function ChatPage() {
   }, [convs]);
 
   React.useEffect(() => {
+    if (!statusKnown || privateMode) return;
     const raw = getLocalStorageValue(COLLAPSED_AGENTS_KEY);
     if (!raw) return;
     try {
@@ -1451,28 +1490,39 @@ export default function ChatPage() {
     } catch {
       // Corrupted entry → start with everything expanded.
     }
-  }, []);
+  }, [privateMode, statusKnown]);
 
-  const toggleAgentCollapsed = React.useCallback((key: string) => {
-    setCollapsedAgents((current) => {
-      const next = new Set(current);
-      if (!next.delete(key)) next.add(key);
-      setLocalStorageValue(COLLAPSED_AGENTS_KEY, JSON.stringify([...next]));
-      return next;
-    });
-  }, []);
+  const toggleAgentCollapsed = React.useCallback(
+    (key: string) => {
+      setCollapsedAgents((current) => {
+        const next = new Set(current);
+        if (!next.delete(key)) next.add(key);
+        if (statusKnown && !privateMode) {
+          setLocalStorageValue(COLLAPSED_AGENTS_KEY, JSON.stringify([...next]));
+        }
+        return next;
+      });
+    },
+    [privateMode, statusKnown],
+  );
 
   React.useEffect(() => {
+    if (!statusKnown || privateMode) return;
     const params = new URLSearchParams(window.location.search);
     if (!params.has("c")) {
       const saved = getLocalStorageValue(LAST_CONVERSATION_KEY);
       updateQuery({ c: saved && /^[1-9]\d*$/.test(saved) ? saved : "" }, "replace");
     }
-  }, []);
+  }, [privateMode, statusKnown]);
   React.useEffect(() => {
+    if (!statusKnown) return;
+    if (privateMode) {
+      removeLocalStorageValue(LAST_CONVERSATION_KEY);
+      return;
+    }
     if (selectedId !== null) setLocalStorageValue(LAST_CONVERSATION_KEY, String(selectedId));
     else removeLocalStorageValue(LAST_CONVERSATION_KEY);
-  }, [selectedId]);
+  }, [privateMode, selectedId, statusKnown]);
 
   const selected = React.useMemo(() => convs.find((c) => c.id === selectedId) ?? null, [convs, selectedId]);
   const agentByKey = React.useMemo(() => new Map(agents.map((agent) => [agent.key, agent])), [agents]);

@@ -11,6 +11,11 @@ export interface PrivateSessionState {
   sessionId: string | null;
 }
 
+export interface PrivateSessionRuntimeState extends PrivateSessionState {
+  statusKnown: boolean;
+  disconnected: boolean;
+}
+
 export interface PollConnectionState {
   consecutiveFailures: number;
   disconnected: boolean;
@@ -46,6 +51,58 @@ export function parseAuthStatus(payload: unknown): PrivateSessionState {
   };
 }
 
+export const DISCONNECT_BANNER_TEXT =
+  "Verbindung zur ARTEX-Sitzung unterbrochen — angezeigter Stand ggf. veraltet";
+
+export const INITIAL_RUNTIME_STATE: PrivateSessionRuntimeState = {
+  privateMode: false,
+  sessionId: null,
+  statusKnown: false,
+  disconnected: false,
+};
+
+type GlobalPrivacyFlags = typeof globalThis & {
+  __artexPrivateMode?: boolean;
+  __artexStorageSuppressed?: boolean;
+};
+
+let runtimeState: PrivateSessionRuntimeState = { ...INITIAL_RUNTIME_STATE };
+
+function syncGlobalPrivacyFlags(state: PrivateSessionRuntimeState): void {
+  const flags = globalThis as GlobalPrivacyFlags;
+  flags.__artexPrivateMode = state.privateMode;
+  flags.__artexStorageSuppressed = state.privateMode || !state.statusKnown;
+}
+
+export function getPrivateSessionRuntime(): PrivateSessionRuntimeState {
+  return runtimeState;
+}
+
+export function setPrivateSessionRuntime(next: PrivateSessionRuntimeState): void {
+  runtimeState = {
+    privateMode: next.privateMode,
+    sessionId: normalizeSessionId(next.sessionId),
+    statusKnown: next.statusKnown,
+    disconnected: next.disconnected,
+  };
+  syncGlobalPrivacyFlags(runtimeState);
+}
+
+export function resetPrivateSessionRuntime(): void {
+  runtimeState = { ...INITIAL_RUNTIME_STATE };
+  syncGlobalPrivacyFlags(runtimeState);
+}
+
+export function isPrivateModeActive(): boolean {
+  return runtimeState.privateMode || (globalThis as GlobalPrivacyFlags).__artexPrivateMode === true;
+}
+
+// Suppress persistent client storage (localStorage/sessionStorage/non-auth cookies)
+// whenever private mode is active OR backend auth status has not yet been confirmed.
+export function isPrivateStorageSuppressed(): boolean {
+  return runtimeState.privateMode || !runtimeState.statusKnown || (globalThis as GlobalPrivacyFlags).__artexStorageSuppressed === true;
+}
+
 // Detect whether an already-established backend session ID has changed.
 // An initial null -> id transition establishes the session and is not a change.
 export function hasSessionChanged(prev: string | null | undefined, next: string | null | undefined): boolean {
@@ -53,6 +110,17 @@ export function hasSessionChanged(prev: string | null | undefined, next: string 
   if (prevNorm === null) return false;
   const nextNorm = normalizeSessionId(next);
   return prevNorm !== nextNorm;
+}
+
+// Detect any transition after initial auth status has been established:
+// work <-> private mode changes, session ID rotation, or session drop.
+export function hasPrivateSessionTransition(
+  prev: { known: boolean; privateMode: boolean; sessionId: string | null },
+  next: PrivateSessionState,
+): boolean {
+  if (!prev.known) return false;
+  if (prev.privateMode !== next.privateMode) return true;
+  return hasSessionChanged(prev.sessionId, next.sessionId);
 }
 
 export function formatShortSessionId(sessionId: string | null | undefined, length = 8): string {

@@ -1,6 +1,9 @@
 "use client";
 
+import { isPrivateStorageSuppressed } from "@/lib/private-session";
+
 export function setLocalStorageValue(key: string, value: string) {
+  if (isPrivateStorageSuppressed()) return;
   try {
     window.localStorage.setItem(key, value);
   } catch (error) {
@@ -11,6 +14,7 @@ export function setLocalStorageValue(key: string, value: string) {
 }
 
 export function getLocalStorageValue(key: string): string | null {
+  if (isPrivateStorageSuppressed()) return null;
   try {
     return window.localStorage.getItem(key);
   } catch {
