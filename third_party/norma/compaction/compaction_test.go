@@ -228,3 +228,108 @@ func TestIsOverflow(t *testing.T) {
 		t.Fatal("false positive")
 	}
 }
+
+func TestMicroCompactARTEXTools(t *testing.T) {
+	artexTools := []string{
+		"traffic_get",
+		"traffic_blob",
+		"get_worker_trace",
+		"node_detail",
+		"list_assets",
+		"ExecuteExtraTool",
+		"list_facts",
+	}
+	c := New(Config{ContextWindow: 16000, MaxOutputTokens: 1000}, nil)
+	var msgs []llm.Message
+	for i, name := range artexTools {
+		msgs = append(msgs, toolPair(name, "ax"+strconv.Itoa(i), strings.Repeat("y", 500))...)
+	}
+	// Push all 7 ARTEX tool results behind microKeepRecent (5).
+	for i := 0; i < microKeepRecent; i++ {
+		msgs = append(msgs, toolPair("Read", "tail"+strconv.Itoa(i), strings.Repeat("y", 500))...)
+	}
+	out, changed := c.microCompact(msgs)
+	if !changed {
+		t.Fatal("microCompact should clear stale ARTEX tool results")
+	}
+	for i, name := range artexTools {
+		resMsg := out[2*i+1]
+		if !strings.Contains(resultText(resMsg.Content[0]), "cleared") {
+			t.Fatalf("ARTEX tool %q result at %d was not cleared", name, i)
+		}
+	}
+	for i := 0; i < microKeepRecent; i++ {
+		idx := 2*(len(artexTools)+i) + 1
+		if strings.Contains(resultText(out[idx].Content[0]), "cleared") {
+			t.Fatalf("recent Read result at %d should stay intact", idx)
+		}
+	}
+}
+
+func TestPreMicroCompactHysteresisKVStability(t *testing.T) {
+	// eff=96000, micro=57600, auto=83000.
+	c := New(Config{ContextWindow: 100000, MaxOutputTokens: 4000, KeepRecent: 2}, nil)
+	countClearedResults := func(msgs []llm.Message) int {
+		n := 0
+		for _, m := range msgs {
+			for _, b := range m.Content {
+				if b.Type == llm.BlockToolResult && strings.Contains(resultText(b), "cleared") {
+					n++
+				}
+			}
+		}
+		return n
+	}
+
+	// Start with microKeepRecent + 1 pairs -> initial crossing establishes clear boundary.
+	var msgs []llm.Message
+	for i := 0; i < microKeepRecent+1; i++ {
+		msgs = append(msgs, toolPair("Read", "r"+strconv.Itoa(i), strings.Repeat("d", 200))...)
+	}
+	msgs = c.Pre(context.Background(), msgs, 60000)
+	if got := countClearedResults(msgs); got != 1 {
+		t.Fatalf("initial crossing should clear 1 result, got %d", got)
+	}
+
+	// Consecutive turns below microBatchMin (1..5 stale results): no clearing, prefix stable.
+	for step := 1; step < microBatchMin; step++ {
+		prevLen := len(msgs)
+		prevSnapshot := make([]string, prevLen)
+		for i, m := range msgs {
+			if len(m.Content) > 0 && m.Content[0].Type == llm.BlockToolResult {
+				prevSnapshot[i] = resultText(m.Content[0])
+			}
+		}
+		msgs = append(msgs, toolPair("Read", "r_step_"+strconv.Itoa(step), strings.Repeat("d", 200))...)
+		out := c.Pre(context.Background(), msgs, 60000)
+		if got := countClearedResults(out); got != 1 {
+			t.Fatalf("step %d (< microBatchMin=%d): expected cleared count to stay 1 for KV-cache stability, got %d", step, microBatchMin, got)
+		}
+		for i := 0; i < prevLen; i++ {
+			if len(out[i].Content) > 0 && out[i].Content[0].Type == llm.BlockToolResult {
+				if got := resultText(out[i].Content[0]); got != prevSnapshot[i] {
+					t.Fatalf("step %d: prefix message %d mutated during hysteresis window", step, i)
+				}
+			}
+		}
+		msgs = out
+	}
+
+	// 6th stale result reaches microBatchMin -> entire batch of 6 clears at once.
+	msgs = append(msgs, toolPair("Read", "r_batch", strings.Repeat("d", 200))...)
+	msgs = c.Pre(context.Background(), msgs, 60000)
+	if got := countClearedResults(msgs); got != 1+microBatchMin {
+		t.Fatalf("once batch size %d reached, expected %d cleared results, got %d", microBatchMin, 1+microBatchMin, got)
+	}
+
+	// One more turn (< microBatchMin): stays stable below autoThreshold, clears at autoThreshold.
+	msgs = append(msgs, toolPair("Read", "r_after", strings.Repeat("d", 200))...)
+	stable := c.Pre(context.Background(), msgs, 60000)
+	if got := countClearedResults(stable); got != 1+microBatchMin {
+		t.Fatalf("after batch clear, 1 stale below autoThreshold should not clear, got %d", got)
+	}
+	atAuto := c.Pre(context.Background(), stable, c.autoThreshold())
+	if got := countClearedResults(atAuto); got != 1+microBatchMin+1 {
+		t.Fatalf("at autoThreshold, stale result should clear immediately regardless of batch size, got %d", got)
+	}
+}

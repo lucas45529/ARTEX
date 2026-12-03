@@ -213,7 +213,7 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 	// otherwise-reachable URL. nil when no proxy is configured (nothing to bypass)
 	// or when DisableDirectRetry is set.
 	direct := newDirectClient(cfg)
-	return func(ctx context.Context, input json.RawMessage, _ *ToolContext) (Result, error) {
+	return func(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
 		var in struct {
 			URL     string `json:"url"`
 			Extract bool   `json:"extract"`
@@ -279,7 +279,7 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		} else {
 			out = string(body)
 		}
-		return Text(truncate(header+strings.TrimSpace(out), 50000)), nil
+		return Text(Capture(tc, header+strings.TrimSpace(out))), nil
 	}
 }
 

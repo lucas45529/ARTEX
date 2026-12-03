@@ -62,11 +62,15 @@ func (c *Config) defaults() {
 var compactableTools = map[string]bool{
 	"Read": true, "Bash": true, "Grep": true, "Glob": true,
 	"WebFetch": true, "WebSearch": true, "Edit": true, "Write": true,
+	"traffic_get": true, "traffic_blob": true, "get_worker_trace": true,
+	"node_detail": true, "list_assets": true, "ExecuteExtraTool": true,
+	"list_facts": true,
 }
 
 const (
 	microClearedMessage   = "[Old tool result content cleared]" // == claude-code TIME_BASED_MC_CLEARED_MESSAGE
 	microKeepRecent       = 5                                   // == claude-code KEEP_RECENT (compactable results kept)
+	microBatchMin         = 6                                   // min newly stale results before clearing (KV-cache hysteresis)
 	toolResultGrowthGuess = 15000                               // == claude-code TOOL_RESULT_GROWTH_ESTIMATE
 	maxAutoCompactFails   = 3                                   // == claude-code MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
 )
@@ -178,12 +182,17 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 	if tok <= c.microThreshold() {
 		return msgs
 	}
-	// MicroCompact: clear old COMPACTABLE tool results (non-destructive). Only
-	// re-estimate when it actually changed the array; otherwise the gate count
-	// (which prefers the accurate last-response size) still holds.
-	if out, changed := c.microCompact(msgs); changed {
-		msgs = out
-		tok = c.count(msgs, 0)
+	// MicroCompact: clear old COMPACTABLE tool results (non-destructive) with
+	// hysteresis batching to avoid invalidating the prompt KV cache on every turn
+	// past microThreshold. Once an initial clear establishes a boundary in the
+	// current post-boundary window, wait until at least microBatchMin stale
+	// results accumulate (or tok reaches autoThreshold).
+	alreadyCleared, uncleared := c.microClearableCounts(msgs)
+	if uncleared > 0 && (tok >= c.autoThreshold() || alreadyCleared == 0 || uncleared >= microBatchMin) {
+		if out, changed := c.microCompact(msgs); changed {
+			msgs = out
+			tok = c.count(msgs, 0)
+		}
 	}
 	// AutoCompact: at the threshold, or predictively if the next turn would overflow.
 	if tok >= c.autoThreshold() || c.predictiveOver(tok) {
@@ -242,6 +251,39 @@ func lastNNonMarkerStart(msgs []llm.Message, keep int) int {
 }
 
 // --- MicroCompact: keep the most recent N compactable results, clear the rest ---
+
+// microClearableCounts returns how many stale compactable tool results in the
+// current post-boundary window are already cleared versus still uncleared.
+func (c *Compactor) microClearableCounts(msgs []llm.Message) (alreadyCleared, uncleared int) {
+	var ids []string
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolUse && compactableTools[b.Name] {
+				ids = append(ids, b.ID)
+			}
+		}
+	}
+	if len(ids) <= microKeepRecent {
+		return 0, 0
+	}
+	clearSet := make(map[string]bool, len(ids)-microKeepRecent)
+	for _, id := range ids[:len(ids)-microKeepRecent] {
+		clearSet[id] = true
+	}
+	start := llm.LastBoundaryIndex(msgs) + 1
+	for _, m := range msgs[start:] {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolResult && clearSet[b.ToolUseID] {
+				if isCleared(b.Content) {
+					alreadyCleared++
+				} else {
+					uncleared++
+				}
+			}
+		}
+	}
+	return alreadyCleared, uncleared
+}
 
 // microCompact clears the bodies of all COMPACTABLE tool results except the most
 // recent microKeepRecent, returning the (possibly new) message slice and whether
