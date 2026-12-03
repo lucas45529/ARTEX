@@ -169,3 +169,93 @@ func TestSearchRanksIDPrefixHigher(t *testing.T) {
 		t.Fatalf("first match = %s, want T1059 ranked ahead of description-only match A000", got[0].ID)
 	}
 }
+
+func TestSearchMultiTermPartialAndScoredRanking(t *testing.T) {
+	custom := &Pack{
+		sources: map[string]*source{
+			"attack": {
+				entries: []Entry{
+					{ID: "A001", Name: "Unrelated Entry", Description: "mentions tokenalpha in description"},
+					{ID: "A002", Name: "Tokenalpha Title Only", Description: "something else"},
+					{ID: "A003", Name: "Unrelated Two", Description: "mentions tokenalpha and tokenbeta in description"},
+					{ID: "A004", Name: "Tokenalpha Tokenbeta Title", Description: "partial title match"},
+					{ID: "A005", Name: "Unrelated Three", Description: "contains tokenalpha tokenbeta tokengamma in description"},
+					{ID: "A006", Name: "Tokenalpha Tokenbeta Tokengamma", Description: "full title match"},
+				},
+				byID: map[string]int{
+					"A001": 0, "A002": 1, "A003": 2, "A004": 3, "A005": 4, "A006": 5,
+				},
+			},
+		},
+		names: []string{"attack"},
+	}
+
+	got, total, err := custom.Search("attack", "tokenalpha tokenbeta tokengamma", 10)
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if total != 6 || len(got) != 6 {
+		t.Fatalf("got %d (total %d), want 6", len(got), total)
+	}
+	wantOrder := []string{"A006", "A005", "A004", "A003", "A002", "A001"}
+	for i, wantID := range wantOrder {
+		if got[i].ID != wantID {
+			gotIDs := make([]string, len(got))
+			for j := range got {
+				gotIDs[j] = got[j].ID
+			}
+			t.Fatalf("rank order = %v, want %v", gotIDs, wantOrder)
+		}
+	}
+
+	// Natural query with one mismatched word on the embedded pack must still return relevant hits.
+	p := load(t)
+	matches, total, err := p.Search("attack", "exploit public nonexistentword", 5)
+	if err != nil {
+		t.Fatalf("Search embedded: %v", err)
+	}
+	if total == 0 || len(matches) == 0 {
+		t.Fatal("expected matches for natural query with one mismatched word, got 0")
+	}
+	if matches[0].ID != "T1190" {
+		t.Errorf("first match = %s, want T1190", matches[0].ID)
+	}
+}
+
+func TestSearchAllAndEmptySource(t *testing.T) {
+	p := load(t)
+
+	for _, src := range []string{"all", " ALL ", ""} {
+		matches, total, err := p.Search(src, "injection", 20)
+		if err != nil {
+			t.Fatalf("Search(%q, injection): %v", src, err)
+		}
+		if total == 0 || len(matches) == 0 {
+			t.Fatalf("Search(%q, injection) returned 0 matches", src)
+		}
+		seenPrefix := map[string]bool{}
+		for _, m := range matches {
+			switch {
+			case strings.HasPrefix(m.ID, "CWE-"):
+				seenPrefix["cwe"] = true
+			case strings.HasPrefix(m.ID, "WSTG-"):
+				seenPrefix["wstg"] = true
+			case strings.HasPrefix(m.ID, "T"):
+				seenPrefix["attack"] = true
+			}
+		}
+		if len(seenPrefix) < 2 {
+			t.Errorf("Search(%q, injection) only matched %v, want entries from multiple sources", src, seenPrefix)
+		}
+
+		// Exact ID lookup should also resolve across all sources.
+		exact, exactTotal, err := p.Search(src, "WSTG-ATHN-01", 5)
+		if err != nil || exactTotal != 1 || len(exact) != 1 || exact[0].ID != "WSTG-ATHN-01" {
+			t.Fatalf("Search(%q, WSTG-ATHN-01) = (%v, %d, %v), want 1 WSTG-ATHN-01", src, exact, exactTotal, err)
+		}
+	}
+
+	if _, _, err := p.Search("all", "   ", 5); err == nil || !strings.Contains(err.Error(), "query is required") {
+		t.Fatalf("empty query error = %v, want query is required", err)
+	}
+}
