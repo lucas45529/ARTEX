@@ -166,3 +166,141 @@ func TestToolRAGKeepsHarnessSkillAndDeferred(t *testing.T) {
 		t.Fatalf("k=1 exceeded: %v", n)
 	}
 }
+
+func TestToolRAGCoreIncludesCriticalPlannerAndWorkerTools(t *testing.T) {
+	addedCore := []string{
+		"kill_work",
+		"upsert_hypothesis",
+		"record_capability",
+		"record_coverage",
+		"expand_digest",
+		"get_worker_trace",
+		"list_facts",
+		"list_goals",
+		"list_untested_assets",
+		"ingest_scan_output",
+		"ingest_bbot",
+		"traffic_search",
+		"traffic_get",
+		"save_task_credential",
+		"list_task_credentials",
+	}
+
+	var catalog []actool.CoreTool
+	for _, name := range addedCore {
+		catalog = append(catalog, ragTool(name, "Core graph or verification helper"))
+	}
+	for i := 0; i < 10; i++ {
+		catalog = append(catalog, ragTool(fmt.Sprintf("extra_tool_%02d", i), "Unrelated optional scanner"))
+	}
+
+	out, projected, err := projectTools("zzz unrelated query", catalog, toolRAGKeep(nil), 1, bm25Score)
+	if err != nil || !projected {
+		t.Fatalf("projected=%v err=%v", projected, err)
+	}
+	got := ragNames(out)
+	for _, want := range addedCore {
+		if !slices.Contains(got, want) {
+			t.Fatalf("core tool %q was hidden by Tool RAG: %v", want, got)
+		}
+	}
+	if len(out) != len(addedCore)+1 {
+		t.Fatalf("got %d tools (%v), want %d (%d core + 1 non-core)", len(out), got, len(addedCore)+1, len(addedCore))
+	}
+	if slices.Contains(got, "goal_met") {
+		t.Fatalf("unbound core tool goal_met added: %v", got)
+	}
+
+	oldResolve, oldAugment, oldPolicy := ToolResolve(), ToolAugment(), FindingTrafficBindingEnabled()
+	t.Cleanup(func() {
+		SetToolResolve(oldResolve)
+		SetToolAugment(oldAugment)
+		SetFindingTrafficBindingEnabled(oldPolicy)
+	})
+	SetToolResolve(nil)
+	SetToolAugment(nil)
+	SetFindingTrafficBindingEnabled(nil)
+	t.Setenv(toolRAGEnv, "on")
+	t.Setenv(toolRAGTopKEnv, "1")
+
+	augOut, _, cleanup := AugmentTools(WithToolQuery(t.Context(), "zzz unrelated query"), "planner", catalog)
+	defer cleanup()
+	augNames := ragNames(augOut)
+	for _, want := range addedCore {
+		if !slices.Contains(augNames, want) {
+			t.Fatalf("AugmentTools hid core tool %q: %v", want, augNames)
+		}
+	}
+	if len(augOut) != len(addedCore)+1 {
+		t.Fatalf("AugmentTools got %d tools (%v), want %d", len(augOut), augNames, len(addedCore)+1)
+	}
+}
+
+func TestToolRAGSynonymExpansion(t *testing.T) {
+	catalog := []actool.CoreTool{
+		ragTool("sql_tester", "Test database queries for sql vulnerabilities", "url"),
+		ragTool("sqli_prober", "Probe sqli payloads on endpoint parameters", "url"),
+		ragTool("idor_scanner", "Check idor across object identifiers", "id"),
+		ragTool("authz_checker", "Verify authorization rules on endpoints", "role"),
+		ragTool("script_injector", "Inject script payloads in DOM sinks", "param"),
+		ragTool("xss_verifier", "Verify xss findings in browser", "url"),
+		ragTool("redirect_probe", "Test open redirect behavior", "next"),
+		ragTool("url_fetcher", "Server side fetch helper for remote URLs", "url"),
+		ragTool("nmap_runner", "Run nmap port and service discovery", "host"),
+		ragTool("httpx_prober", "Run httpx web probing", "target"),
+		ragTool("nuclei_scanner", "Execute nuclei templates", "target"),
+		ragTool("recon_mapper", "Map attack surface during recon", "domain"),
+		ragTool("token_decoder", "Decode bearer token claims", "value"),
+		ragTool("auth_checker", "Inspect auth headers and sessions", "header"),
+		ragTool("jwt_inspector", "Validate jwt signature and claims", "jwt"),
+	}
+	for i := len(catalog); i < 25; i++ {
+		catalog = append(catalog, ragTool(fmt.Sprintf("filler_%02d", i), "Unrelated utility"))
+	}
+
+	cases := []struct {
+		name  string
+		query string
+		k     int
+		want  []string
+	}{
+		{name: "sqli matches sql", query: "sqli", k: 2, want: []string{"sqli_prober", "sql_tester"}},
+		{name: "sql matches sqli", query: "sql", k: 2, want: []string{"sql_tester", "sqli_prober"}},
+		{name: "bola matches idor and authorization", query: "bola", k: 2, want: []string{"idor_scanner", "authz_checker"}},
+		{name: "xss matches script", query: "xss", k: 2, want: []string{"xss_verifier", "script_injector"}},
+		{name: "script matches xss", query: "script", k: 2, want: []string{"script_injector", "xss_verifier"}},
+		{name: "ssrf matches redirect and fetch", query: "ssrf", k: 2, want: []string{"redirect_probe", "url_fetcher"}},
+		{name: "recon matches nmap httpx nuclei", query: "recon", k: 4, want: []string{"recon_mapper", "nmap_runner", "httpx_prober", "nuclei_scanner"}},
+		{name: "nuclei matches recon", query: "nuclei", k: 4, want: []string{"nuclei_scanner", "recon_mapper"}},
+		{name: "jwt matches token and auth", query: "jwt", k: 3, want: []string{"jwt_inspector", "token_decoder", "auth_checker"}},
+	}
+
+	keep := toolRAGKeep(nil)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, projected, err := projectTools(tc.query, catalog, keep, tc.k, bm25Score)
+			if err != nil || !projected {
+				t.Fatalf("projected=%v err=%v", projected, err)
+			}
+			got := ragNames(out)
+			for _, w := range tc.want {
+				if !slices.Contains(got, w) {
+					t.Fatalf("query %q: missing %q in projected tools %v", tc.query, w, got)
+				}
+			}
+		})
+	}
+
+	// Exact match must strictly outrank synonym-only match when descriptions have equal token lengths.
+	tieCheck := []actool.CoreTool{
+		ragTool("sql_runner", "Check database queries"),
+		ragTool("sqli_runner", "Check database queries"),
+	}
+	ranked, err := rankTools("sqli", tieCheck, bm25Score)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ragNames(ranked); got[0] != "sqli_runner" || got[1] != "sql_runner" {
+		t.Fatalf("exact match did not outrank synonym: %v", got)
+	}
+}

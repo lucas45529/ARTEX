@@ -29,8 +29,74 @@ const (
 // toolRAGCore is always kept when bound and never counts against k.
 var toolRAGCore = map[string]bool{
 	"record_fact": true, "insert_assets": true, "report_finding": true, "list_findings": true,
-	"graph_overview": true, "node_detail": true, "add_intent": true, "steer_work": true,
+	"graph_overview": true, "node_detail": true, "add_intent": true, "steer_work": true, "kill_work": true,
 	"ask_operator": true, "prove_goal": true, "goal_met": true, "list_assets": true, "lease_status": true, "wait_for_lease": true, "task_brief": true,
+	"upsert_hypothesis": true, "record_capability": true, "record_coverage": true, "expand_digest": true, "get_worker_trace": true,
+	"list_facts": true, "list_goals": true, "list_untested_assets": true, "ingest_scan_output": true, "ingest_bbot": true,
+	"traffic_search": true, "traffic_get": true, "save_task_credential": true, "list_task_credentials": true,
+}
+
+var toolRAGSynonymGroups = [][]string{
+	{"sqli", "sql", "sqlinjection"},
+	{"idor", "bola", "authorization", "authz"},
+	{"xss", "script", "scripting"},
+	{"ssrf", "redirect", "fetch"},
+	{"recon", "nmap", "httpx", "nuclei", "bbot", "subfinder", "ffuf"},
+	{"jwt", "token", "auth", "oauth", "session"},
+	{"rce", "exec", "command", "shell"},
+	{"lfi", "traversal", "path"},
+	{"xxe", "xml"},
+	{"csrf", "xsrf"},
+	{"graphql", "gql"},
+}
+
+var toolRAGSynonyms = buildSynonymMap(toolRAGSynonymGroups)
+
+func buildSynonymMap(groups [][]string) map[string][]string {
+	seen := map[string]map[string]bool{}
+	for _, grp := range groups {
+		for _, raw := range grp {
+			term := strings.ToLower(strings.TrimSpace(raw))
+			if term == "" {
+				continue
+			}
+			if seen[term] == nil {
+				seen[term] = map[string]bool{}
+			}
+			for _, otherRaw := range grp {
+				other := strings.ToLower(strings.TrimSpace(otherRaw))
+				if other != "" && other != term {
+					seen[term][other] = true
+				}
+			}
+		}
+	}
+	out := make(map[string][]string, len(seen))
+	for term, peers := range seen {
+		list := make([]string, 0, len(peers))
+		for p := range peers {
+			list = append(list, p)
+		}
+		sort.Strings(list)
+		out[term] = list
+	}
+	return out
+}
+
+// expandQueryTokens returns weighted query terms: direct tokens get weight 1.0
+// and security-domain synonyms get weight 0.5 so exact matches strictly outrank
+// synonym-only matches while preserving full bidirectional recall.
+func expandQueryTokens(tokens []string) map[string]float64 {
+	weights := make(map[string]float64, len(tokens))
+	for _, tok := range tokens {
+		weights[tok] = 1.0
+		for _, syn := range toolRAGSynonyms[tok] {
+			if weights[syn] < 0.5 {
+				weights[syn] = 0.5
+			}
+		}
+	}
+	return weights
 }
 
 type toolQueryKey struct{}
@@ -128,16 +194,22 @@ func bm25Score(query string, tools []actool.CoreTool) ([]float64, error) {
 	}
 	scores := make([]float64, len(tools))
 	n := float64(len(tools))
-	avg, seen := math.Max(total/math.Max(n, 1), 1), map[string]bool{}
-	for _, q := range tokenize(query) {
-		if seen[q] || df[q] == 0 {
+	avg := math.Max(total/math.Max(n, 1), 1)
+	qWeights := expandQueryTokens(tokenize(query))
+	qTerms := make([]string, 0, len(qWeights))
+	for q := range qWeights {
+		qTerms = append(qTerms, q)
+	}
+	sort.Strings(qTerms)
+	for _, q := range qTerms {
+		if df[q] == 0 {
 			continue
 		}
-		seen[q] = true
+		w := qWeights[q]
 		idf := math.Log(1 + (n-float64(df[q])+0.5)/(float64(df[q])+0.5))
 		for i, tf := range docs {
 			if f := float64(tf[q]); f > 0 {
-				scores[i] += idf * f * (k1 + 1) / (f + k1*(1-b+b*lens[i]/avg))
+				scores[i] += w * idf * f * (k1 + 1) / (f + k1*(1-b+b*lens[i]/avg))
 			}
 		}
 	}
