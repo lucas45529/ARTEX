@@ -54,7 +54,6 @@ const (
 
 var secondaryWorkerTools = []string{
 	"LS",
-	"MultiEdit",
 	"TodoWrite",
 	"WebFetch",
 	"get_worker_trace",
@@ -300,6 +299,17 @@ var apiReconExploitPrefixes = []string{
 	"smuggling",
 	"crlf",
 	"unzip",
+	"auth",
+	"bypass",
+	"privilege",
+	"escalation",
+	"privesc",
+	"bac",
+	"oauth",
+	"cors",
+	"redirect",
+	"takeover",
+	"mass",
 }
 
 var apiReconDiscoveryTokens = map[string]bool{

@@ -386,6 +386,10 @@ func TestMatchSkillsForQuery_ZeroMatchAndAPIReconFiltering(t *testing.T) {
 		{"Test prototype pollution on /api/merge", ""},
 		{"Test race condition on /api/coupon", ""},
 		{"Test zip slip on /api/archive", ""},
+		{"Discover auth bypass on /api/admin", ""},
+		{"Enumerate /api/users for privilege escalation", ""},
+		{"Discover mass assignment in /api/profile", ""},
+		{"Enumerate OAuth redirect on /api/callback", ""},
 	}
 	for _, tc := range exploitCases {
 		got := MatchSkillsForQuery(skills, tc.query, 3)
@@ -454,7 +458,12 @@ func TestDeferSecondaryToolsEnv(t *testing.T) {
 		}
 	}
 	names := SecondaryWorkerToolNames()
-	if len(names) != 17 {
-		t.Fatalf("SecondaryWorkerToolNames len = %d, want 17", len(names))
+	if len(names) != 16 {
+		t.Fatalf("SecondaryWorkerToolNames len = %d, want 16", len(names))
+	}
+	for _, n := range names {
+		if n == "MultiEdit" {
+			t.Fatalf("SecondaryWorkerToolNames must not include MultiEdit (excluded by Worker)")
+		}
 	}
 }

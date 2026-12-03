@@ -290,6 +290,15 @@ func extractProbeTargets(toolName, inputJSON string) []probeTarget {
 	var m map[string]any
 	_ = json.Unmarshal([]byte(inputJSON), &m)
 
+	if toolName == "ExecuteExtraTool" && m != nil {
+		if innerTool, _ := m["tool_name"].(string); innerTool != "" && innerTool != "ExecuteExtraTool" {
+			if params, ok := m["params"].(map[string]any); ok {
+				toolName = innerTool
+				m = params
+			}
+		}
+	}
+
 	switch toolName {
 	case "WebFetch":
 		if u, _ := m["url"].(string); u != "" {

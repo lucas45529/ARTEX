@@ -408,4 +408,19 @@ func TestBudgetClampedViableWorkerDispatch(t *testing.T) {
 	if st := lt.State(); st.Dispatch || st.AtMargin {
 		t.Fatalf("below MinViableWorkerTurns above margin: %+v, want Dispatch=false and AtMargin=false", st)
 	}
+
+	// Non-positive reservation IDs are refused on non-nil ledgers; nil ledgers safely no-op.
+	if lt.ReserveWorker(0) || lt.ReserveWorker(-1) {
+		t.Fatal("expected ReserveWorker with non-positive intent ID to be refused")
+	}
+	var nilLedger *BudgetLedger
+	if got := nilLedger.StartIntentFor(0); got != nil {
+		t.Fatalf("expected nil StartIntentFor on nil ledger, got %+v", got)
+	}
+	got := (*IntentMeter)(nil)
+	got.Record(llm.Usage{InputTokens: 100})
+	if got.Exhausted() || got.Remaining().Tokens != Unlimited || got.TurnCap(7) != 7 {
+		t.Fatalf("nil IntentMeter invariants failed: rem=%+v exhausted=%v", got.Remaining(), got.Exhausted())
+	}
+	got.Finish()
 }

@@ -491,10 +491,26 @@ func TestSecondaryWorkerToolsDeferredFlow_NoPG(t *testing.T) {
 	ts := agent.NewToolSet(nil, "work#1")
 	ts.SetCoverageEnabled(true)
 	tools := append([]actool.CoreTool{}, ts.WorkerTools()...)
-	tools = append(tools, actool.DefaultTools()...)
+	for _, dt := range actool.DefaultTools() {
+		if dt.Name() == "MultiEdit" {
+			continue // worker deliberately excludes MultiEdit
+		}
+		tools = append(tools, dt)
+	}
 	tools = append(tools, actool.ShellSessionTools()...)
 	tools = append(tools, actool.NewWebFetch(actool.WebFetchConfig{}))
 	tools = append(tools, reg1.Tool())
+
+	avail := make(map[string]bool, len(tools))
+	for _, tl := range tools {
+		avail[tl.Name()] = true
+	}
+	avail["TodoWrite"] = true // added by agentcore.NewSession when opts.Todos != nil (set below)
+	for _, sec := range wantSecondary {
+		if !avail[sec] {
+			t.Fatalf("deferred worker tool %q missing from worker tool registry", sec)
+		}
+	}
 
 	workDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(workDir, "probe.txt"), []byte("ok"), 0o644); err != nil {

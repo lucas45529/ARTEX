@@ -439,4 +439,20 @@ func TestGateConstantLatencyBucketPreventsTimeBasedBlindMisclassification(t *tes
 			t.Fatalf("expected 5 sub-2s probes to still record gate_constant, got %+v", emitted)
 		}
 	})
+
+	t.Run("deferred_webfetch_via_ExecuteExtraTool_is_tracked", func(t *testing.T) {
+		det := newGateConstantDetector(GateConstantHooks{})
+		var emitted *GateConstantRecord
+		for i := 1; i <= 5; i++ {
+			id := "dw" + itoa(int64(i))
+			det.onToolUse(id, "ExecuteExtraTool", `{"tool_name":"WebFetch","params":{"url":"https://edge.lab.local/api/check?try=`+id+`","method":"GET"}}`)
+			rec, _ := det.onToolResult(id, `{"status":403,"body":"forbidden"}`, false)
+			if i == 5 {
+				emitted = rec
+			}
+		}
+		if emitted == nil || emitted.Host != "edge.lab.local" || emitted.Path != "/api/check" || emitted.SampleCount != 5 {
+			t.Fatalf("expected deferred WebFetch probes via ExecuteExtraTool to record gate_constant, got %+v", emitted)
+		}
+	})
 }

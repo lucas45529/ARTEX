@@ -707,6 +707,18 @@ func TestHasGlobalDestructiveOpBenignAuthResetCompounds(t *testing.T) {
 			wantRoute: "*",
 			wantGlob:  true,
 		},
+		{
+			name:      "underscore_destructive_suffix_after_password_reset_still_escalates_to_wildcard",
+			cmd:       `curl -X POST https://target.lab.local/admin/password_reset_drop -d '{}'`,
+			wantRoute: "*",
+			wantGlob:  true,
+		},
+		{
+			name:      "underscore_destructive_flush_after_reset_password_still_escalates_to_wildcard",
+			cmd:       `curl -X POST https://target.lab.local/api/reset_password_flush -d '{}'`,
+			wantRoute: "*",
+			wantGlob:  true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -735,5 +747,18 @@ func TestHasGlobalDestructiveOpBenignAuthResetCompounds(t *testing.T) {
 	basketCmd := `{"command":"curl -X POST https://target.lab.local/basket/1 -d '{}'"}`
 	if err := CheckStatefulTool(ctx2, "Bash", json.RawMessage(basketCmd), "", ""); err != nil {
 		t.Fatalf("/basket should not be blocked by /graphql resetPassword: %v", err)
+	}
+
+	// Verify deferred WebFetch wrapped inside ExecuteExtraTool enforces baseline & leases.
+	deferredPost := json.RawMessage(`{"tool_name":"WebFetch","params":{"url":"https://api2.lab.local/api/items","method":"POST"}}`)
+	if err := CheckStatefulTool(ctx1, executeExtraTool, deferredPost, "", ""); err == nil || !strings.Contains(err.Error(), "baseline") {
+		t.Fatalf("expected deferred ExecuteExtraTool(WebFetch POST) to require baseline, got %v", err)
+	}
+	g.RecordBaseline("task-1", "api2.lab.local")
+	if err := CheckStatefulTool(ctx1, executeExtraTool, deferredPost, "", ""); err != nil {
+		t.Fatalf("deferred ExecuteExtraTool(WebFetch POST) after baseline failed: %v", err)
+	}
+	if err := CheckStatefulTool(ctx2, executeExtraTool, deferredPost, "", ""); err == nil || !strings.Contains(err.Error(), "intent #1") {
+		t.Fatalf("expected concurrent deferred ExecuteExtraTool(WebFetch POST) blocked by intent #1, got %v", err)
 	}
 }

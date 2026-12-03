@@ -295,7 +295,7 @@ func RoutesConflict(a, b string) bool {
 
 var (
 	globalDestructiveOpRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(reset|drop|flush)(?:[^a-z0-9]|$)`)
-	benignAuthResetRe     = regexp.MustCompile(`(?i)\b(?:password|passwd|pwd|mfa|totp|token|pin|account|email)[-_]?reset\w*\b|\breset[-_]?(?:password|passwd|pwd|token|link|code|email)\w*\b`)
+	benignAuthResetRe     = regexp.MustCompile(`(?i)\b(?:password|passwd|pwd|mfa|totp|token|pin|account|email)[-_]?reset[a-z0-9]*\b|\breset[-_]?(?:password|passwd|pwd|token|link|code|email)[a-z0-9]*\b`)
 )
 
 // HasGlobalDestructiveOp reports whether text references an explicitly global or
@@ -844,20 +844,31 @@ func ClassifyHTTPActionRoutes(toolName string, input json.RawMessage, renderedTe
 		}
 	}
 
+	innerTool, innerInput := toolName, input
+	if toolName == executeExtraTool && len(input) > 0 {
+		var wrapper struct {
+			ToolName string          `json:"tool_name"`
+			Params   json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(input, &wrapper) == nil && wrapper.ToolName != "" && wrapper.ToolName != executeExtraTool {
+			innerTool, innerInput = wrapper.ToolName, wrapper.Params
+		}
+	}
+
 	if explicitMethod != "" {
 		mutating = isMutatingHTTPMethod(explicitMethod)
 	} else {
-		switch toolName {
+		switch innerTool {
 		case "WebFetch":
 			var in struct {
 				Method string `json:"method"`
 			}
-			_ = json.Unmarshal(input, &in)
+			_ = json.Unmarshal(innerInput, &in)
 			mutating = isMutatingHTTPMethod(in.Method)
 		default:
 			text := renderedText
-			if text == "" && len(input) > 0 {
-				text = string(input)
+			if text == "" && len(innerInput) > 0 {
+				text = string(innerInput)
 			}
 			mutating = mutatingMethodFlagRe.MatchString(text) ||
 				mutatingBodyFlagRe.MatchString(text) ||
@@ -866,8 +877,8 @@ func ClassifyHTTPActionRoutes(toolName string, input json.RawMessage, renderedTe
 	}
 
 	actionText := renderedText
-	if actionText == "" && len(input) > 0 {
-		actionText = string(input)
+	if actionText == "" && len(innerInput) > 0 {
+		actionText = string(innerInput)
 	}
 	forceGlobal := HasGlobalDestructiveOp(actionText)
 

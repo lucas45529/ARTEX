@@ -230,6 +230,9 @@ func (l *BudgetLedger) ReserveWorker(intentID int64) bool {
 	if l == nil {
 		return true
 	}
+	if intentID <= 0 {
+		return false
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if _, ok := l.reservations[intentID]; ok {
@@ -248,7 +251,7 @@ func (l *BudgetLedger) ReserveWorker(intentID int64) bool {
 // ReleaseWorker releases an in-flight worker reservation for intentID. A nil
 // ledger or unreserved intentID is a safe no-op.
 func (l *BudgetLedger) ReleaseWorker(intentID int64) {
-	if l == nil {
+	if l == nil || intentID <= 0 {
 		return
 	}
 	l.mu.Lock()
@@ -289,10 +292,13 @@ type IntentMeter struct {
 func (l *BudgetLedger) StartIntent() *IntentMeter { return l.StartIntentFor(0) }
 
 // StartIntentFor opens the meter of one worker run and attaches it to an active
-// reservation for intentID when intentID > 0.
+// reservation for intentID when intentID > 0. Returns nil for a nil ledger.
 func (l *BudgetLedger) StartIntentFor(intentID int64) *IntentMeter {
+	if l == nil {
+		return nil
+	}
 	m := &IntentMeter{l: l}
-	if l != nil && intentID > 0 {
+	if intentID > 0 {
 		l.mu.Lock()
 		if _, ok := l.reservations[intentID]; ok {
 			l.reservations[intentID] = m
@@ -315,6 +321,9 @@ func (m *IntentMeter) SpentSnapshot() Spend {
 
 // Record meters one worker call into the intent and the task.
 func (m *IntentMeter) Record(u llm.Usage) {
+	if m == nil || m.l == nil {
+		return
+	}
 	m.l.mu.Lock()
 	defer m.l.mu.Unlock()
 	m.spent, m.l.spent = addUsage(m.spent, u), addUsage(m.l.spent, u)
@@ -322,6 +331,9 @@ func (m *IntentMeter) Record(u llm.Usage) {
 
 // Remaining is the run's effective remaining budget; zero once the wrap-up started.
 func (m *IntentMeter) Remaining() Budget {
+	if m == nil || m.l == nil {
+		return Budget{Tokens: Unlimited, Turns: Unlimited}
+	}
 	l := m.l
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -335,12 +347,18 @@ func (m *IntentMeter) Remaining() Budget {
 
 // Exhausted reports whether the run has no budget left in some dimension.
 func (m *IntentMeter) Exhausted() bool {
+	if m == nil || m.l == nil {
+		return false
+	}
 	r := m.Remaining()
 	return r.Tokens == 0 || r.Turns == 0
 }
 
 // Finish folds the run into the task's per-worker average.
 func (m *IntentMeter) Finish() {
+	if m == nil || m.l == nil {
+		return
+	}
 	m.l.mu.Lock()
 	defer m.l.mu.Unlock()
 	m.l.workerRuns++
