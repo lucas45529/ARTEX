@@ -99,3 +99,34 @@ func (e *Engine) budgetIntent(ctx context.Context, taskID string) (context.Conte
 	m := l.StartIntent()
 	return llmrec.WithUsageSink(agent.WithIntentMeter(ctx, m), m.Record), m
 }
+
+// budgetReserveWorker reserves an in-flight worker slot for intentID so
+// concurrent claim checks observe active reservations before spend is recorded.
+// Returns true when no budget is configured.
+func (e *Engine) budgetReserveWorker(taskID string, intentID int64) bool {
+	l := e.budgetFor(taskID)
+	return l == nil || l.ReserveWorker(intentID)
+}
+
+// budgetReleaseWorker releases a worker slot reserved for intentID.
+func (e *Engine) budgetReleaseWorker(taskID string, intentID int64) {
+	if l := e.budgetFor(taskID); l != nil {
+		l.ReleaseWorker(intentID)
+	}
+}
+
+// budgetRunWorker reserves a worker slot for intentID, opens its IntentMeter,
+// invokes fn, and guarantees meter.Finish() and ReleaseWorker(intentID) on exit.
+// Returns false without running fn if the reservation is denied.
+func (e *Engine) budgetRunWorker(ctx context.Context, taskID string, intentID int64, fn func(context.Context, *agent.IntentMeter)) bool {
+	if !e.budgetReserveWorker(taskID, intentID) {
+		return false
+	}
+	defer e.budgetReleaseWorker(taskID, intentID)
+	wctx, meter := e.budgetIntent(ctx, taskID)
+	if meter != nil {
+		defer meter.Finish()
+	}
+	fn(wctx, meter)
+	return true
+}
