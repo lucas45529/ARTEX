@@ -118,6 +118,18 @@ func TestSecretEnvCoversCredentialURLs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(out), "proxypass") || strings.Contains(string(out), "apipass") {
-		t.Fatalf("a child process still sees the proxy or endpoint credentials:\n%s", out)
+		t.Fatal("credentials leaked")
+	}
+}
+
+func TestSecretEnvCoversWave3Names(t *testing.T) {
+	for _, k := range []string{
+		"POSTGRES_PASSWORD", "PGPASSWORD",
+		"ARTEX_JWT_KEY", "ARTEX_JWT_SECRET", "ARTEX_TOKEN",
+		"ARTEX_STUDIO_TEXT_KEY_SHA256", "SSLKEYLOGFILE",
+	} {
+		if !isSecretName(k) {
+			t.Errorf("%s missing from secretEnv", k)
+		}
 	}
 }

@@ -160,8 +160,23 @@ func TestWipePrivateSessionScrubsKeyAndArtifacts(t *testing.T) {
 		filepath.Join("transcripts", "conv-9.jsonl"),
 		filepath.Join("noa", "chat-conv-9", "archive.json"),
 		filepath.Join(sharedBrowserProfileDir, "session-conv-9", "Preferences"),
+		filepath.Join("traffic", "traffic.db"),
+		filepath.Join("evidence", "ev-1.bin"),
+		filepath.Join("tasks", "1", "main", "out.txt"),
+		filepath.Join("archives", "task-1.tar.zst"),
+		filepath.Join("exec-home", "cache.txt"),
+		filepath.Join("exec-scope", "10001", "x"),
+		filepath.Join("exec-scripts", "tool.py"),
+		filepath.Join(".tmp", "artex-finding-export-1", "a.md"),
 	} {
 		createDeleteFixture(t, dataDir, rel, false)
+	}
+	normaDir := filepath.Join(os.TempDir(), "norma")
+	if err := os.MkdirAll(normaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(normaDir, "task.output"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	s.trackPrivateConversation(9)
 
@@ -188,16 +203,24 @@ func TestWipePrivateSessionScrubsKeyAndArtifacts(t *testing.T) {
 	if bytes.Equal(key, origCopy) {
 		t.Fatal("jwtKey slice was not zeroed on WipePrivateSession")
 	}
-	for _, sub := range []string{"drafts", "sessions", "transcripts", "noa", sharedBrowserProfileDir, filepath.Join("spill", "sessions")} {
+	for _, sub := range []string{
+		"drafts", "sessions", "transcripts", "noa", sharedBrowserProfileDir,
+		"traffic", "evidence", "tasks", "spill", "archives",
+		"exec-home", "exec-scope", "exec-scripts", ".tmp",
+	} {
 		assertPathMissing(t, filepath.Join(dataDir, sub))
 	}
+	assertPathMissing(t, normaDir)
 }
 
 func TestLogoutSessionAuthConcurrency(t *testing.T) {
+	t.Setenv("ARTEX_PRIVATE_MODE", "1")
 	key := []byte("0123456789abcdef0123456789abcdef")
 	s := newPrivateTestServer(t, key, true, "sid-concurrent-logout")
 	h := s.Handler()
 
+	var mu sync.Mutex
+	var issued []string
 	var wg sync.WaitGroup
 	for i := range 6 {
 		wg.Add(1)
@@ -206,28 +229,60 @@ func TestLogoutSessionAuthConcurrency(t *testing.T) {
 			for range 20 {
 				lw := httptest.NewRecorder()
 				h.ServeHTTP(lw, loginRequest(oldPassword))
-				if lw.Code == http.StatusOK {
-					var out struct {
-						Token string `json:"token"`
-					}
-					if err := json.Unmarshal(lw.Body.Bytes(), &out); err == nil && out.Token != "" {
-						sr := requestWithToken(http.MethodPost, "/api/auth/session", out.Token)
-						sr.Header.Set("Sec-Fetch-Site", "same-origin")
-						sw := httptest.NewRecorder()
-						h.ServeHTTP(sw, sr)
-					}
+				if lw.Code != http.StatusOK {
+					t.Errorf("login status=%d, want 200: %s", lw.Code, lw.Body.String())
+					continue
 				}
+				var out struct {
+					Token string `json:"token"`
+				}
+				if err := json.Unmarshal(lw.Body.Bytes(), &out); err != nil || out.Token == "" {
+					t.Errorf("login missing token: err=%v body=%s", err, lw.Body.String())
+					continue
+				}
+				mu.Lock()
+				issued = append(issued, out.Token)
+				mu.Unlock()
+
+				sr := requestWithToken(http.MethodPost, "/api/auth/session", out.Token)
+				sr.Header.Set("Sec-Fetch-Site", "same-origin")
+				sw := httptest.NewRecorder()
+				h.ServeHTTP(sw, sr)
+				if sw.Code != http.StatusOK && sw.Code != http.StatusUnauthorized {
+					t.Errorf("/api/auth/session status=%d, want 200 or 401: %s", sw.Code, sw.Body.String())
+				}
+
 				if idx%2 == 0 {
 					outReq := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
 					outReq.Header.Set("Origin", "http://example.com")
 					outReq.Header.Set("Sec-Fetch-Site", "same-origin")
 					ow := httptest.NewRecorder()
 					h.ServeHTTP(ow, outReq)
+					if ow.Code != http.StatusOK {
+						t.Errorf("logout status=%d, want 200", ow.Code)
+					}
+					if got := ow.Header().Get("Clear-Site-Data"); got != `"cache", "cookies", "storage"` {
+						t.Errorf("logout Clear-Site-Data = %q", got)
+					}
 				}
 			}
 		}(i)
 	}
 	wg.Wait()
+
+	// Final logout invalidates every previously issued token.
+	finalOut := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	finalOut.Header.Set("Origin", "http://example.com")
+	finalW := httptest.NewRecorder()
+	h.ServeHTTP(finalW, finalOut)
+	if finalW.Code != http.StatusOK {
+		t.Fatalf("final logout status=%d", finalW.Code)
+	}
+	for _, tok := range issued {
+		if s.sessionOK(tok) {
+			t.Fatal("token remained valid after logout")
+		}
+	}
 }
 
 func TestExecPrivAndIsolationEnvBoolVariants(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/intercept"
 )
 
 // Opt-in environment flags for the Linux transparent TCP inbound listener (P4.1b).
@@ -127,8 +128,7 @@ func (c TransparentTCPConfig) withDefaults() TransparentTCPConfig {
 		c.PaceTimeout = DefaultSOCKS5PaceTimeout
 	}
 	if c.DialContext == nil {
-		var d net.Dialer
-		c.DialContext = d.DialContext
+		c.DialContext = intercept.PinnedDialer("transparent", false)
 	}
 	if c.origDst == nil {
 		c.origDst = originalDstIPv4
@@ -461,6 +461,31 @@ func (s *transparentServer) dialTarget(targetAddr string) (net.Conn, error) {
 	return egress.Do(egress.Current(), govCtx, targetURL, func() (net.Conn, error) {
 		dialCtx, dialCancel := context.WithTimeout(stopCtx, s.cfg.DialTimeout)
 		defer dialCancel()
+		if s.t != nil {
+			if u := s.t.upstream.Load(); u != nil {
+				switch strings.ToLower(u.Scheme) {
+				case "socks5", "socks5h":
+					if host, portStr, err := net.SplitHostPort(targetAddr); err == nil {
+						if port, err := strconv.Atoi(portStr); err == nil {
+							if err := s.t.checkDest(dialCtx, host, port, false); err != nil {
+								return nil, err
+							}
+						}
+					}
+					dialCtx = intercept.WithDialer(dialCtx, func(ctx context.Context, network, addr string) (net.Conn, error) {
+						return dialSOCKS5(ctx, u, network, addr)
+					})
+				default:
+					if strictPrivateEgress() {
+						return nil, fmt.Errorf("traffic/transparent: upstream scheme %q unsupported for transparent TCP in private mode", u.Scheme)
+					}
+				}
+			} else if strictPrivateEgress() {
+				return nil, errors.New("traffic/transparent: upstream proxy required in private mode")
+			}
+		} else if strictPrivateEgress() {
+			return nil, errors.New("traffic/transparent: upstream proxy required in private mode")
+		}
 		return s.cfg.DialContext(dialCtx, "tcp", targetAddr)
 	})
 }

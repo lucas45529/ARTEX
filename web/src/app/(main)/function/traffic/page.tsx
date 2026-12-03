@@ -161,8 +161,27 @@ export default function TrafficPage() {
       setSelectedHosts([]);
       setHarSummary(null);
       setHarError(null);
+      setSelected(null);
+      setHost("");
+      setHostQ("");
+      setQuery("");
+      setQueryQ("");
+      setBody("");
+      setBodyQ("");
+      setPath("");
+      setPathQ("");
+      setMethod("all");
+      setStatusFilter("all");
+      setRewrittenFilter("all");
+      setRespMin("");
+      setRespMinQ("");
+      setRespMax("");
+      setRespMaxQ("");
+      setDeleteMode(null);
+      setPickerOpen(false);
+      setDetailLoading(false);
     });
-  }, []);
+  }, [setSelected]);
 
   // Debounce both filters so we don't refetch on every keystroke.
   React.useEffect(() => {
@@ -655,7 +674,7 @@ export default function TrafficPage() {
           </PopoverContent>
         </Popover>
         <div className="relative w-48">
-          <Input placeholder="host…" value={host} onChange={(e) => setHost(e.target.value)} className="h-8" />
+          <Input autoComplete="off" placeholder="host…" value={host} onChange={(e) => setHost(e.target.value)} className="h-8" />
         </div>
         <Button
           variant="destructive"
@@ -684,6 +703,7 @@ export default function TrafficPage() {
         <div className="relative max-w-sm flex-1">
           <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
+            autoComplete="off"
             placeholder={t("Search everything (URL / method / type / status…)")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -749,6 +769,7 @@ export default function TrafficPage() {
         <span className="pl-1 text-xs font-medium text-muted-foreground">{t("Advanced filters")}</span>
         <div className="relative w-56">
           <Input
+            autoComplete="off"
             placeholder={t("Response content (body keyword, ≥3 chars)")}
             value={body}
             onChange={(e) => setBody(e.target.value)}
@@ -757,6 +778,7 @@ export default function TrafficPage() {
         </div>
         <div className="relative w-52">
           <Input
+            autoComplete="off"
             placeholder={t("Path (e.g. /api/user/…)")}
             value={path}
             onChange={(e) => setPath(e.target.value)}

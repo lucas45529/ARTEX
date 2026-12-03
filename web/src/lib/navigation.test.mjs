@@ -6,6 +6,8 @@ function browser(href) {
   const entries = [href];
   let index = 0;
   let notifications = 0;
+  globalThis.__artexPrivateMode = false;
+  globalThis.__artexStorageSuppressed = false;
   globalThis.window = {
     location: { href },
     history: {
@@ -101,7 +103,7 @@ test("finding return destinations are local and preserve the task context", () =
   assert.equal(findingReturnHref("x&tab=report"), "/function/tasks/detail?id=x%26tab%3Dreport&tab=findings");
 });
 
-test("updateQuery uses replaceState instead of pushState while private mode is active", () => {
+test("updateQuery uses replaceState instead of pushState while private mode or unknown status is active", () => {
   const b = browser("https://artex.test/chat");
   globalThis.__artexPrivateMode = true;
   try {
@@ -113,4 +115,16 @@ test("updateQuery uses replaceState instead of pushState while private mode is a
   } finally {
     globalThis.__artexPrivateMode = false;
   }
+
+  globalThis.__artexPrivateMode = undefined;
+  globalThis.__artexStorageSuppressed = undefined;
+  updateQuery({ c: "14" });
+  assert.equal(b.entries.length, 1);
+  assert.equal(readQuery(b.search, "c", ""), "14");
+
+  globalThis.__artexPrivateMode = false;
+  globalThis.__artexStorageSuppressed = true;
+  updateQuery({ c: "15" });
+  assert.equal(b.entries.length, 1);
+  assert.equal(readQuery(b.search, "c", ""), "15");
 });

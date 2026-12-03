@@ -25,6 +25,7 @@ import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
+import { usePrivateSession } from "@/lib/private-session-context";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingReportState, FindingStatus, Severity } from "@/lib/types";
 import { intlLocale, t } from "@/i18n";
@@ -65,6 +66,8 @@ function FieldRow({ label, children }: { label: string; children: React.ReactNod
 }
 
 function FindingDetailInner() {
+  const { privateMode, statusKnown } = usePrivateSession();
+  const replaceHistory = privateMode || !statusKnown;
   const searchParams = useSearchParams();
   const id = searchParams.get("id") ?? "";
   const backHref = findingReturnHref(searchParams.get("from_task") ?? searchParams.get("context_task"));
@@ -145,7 +148,7 @@ function FindingDetailInner() {
         <p className="text-muted-foreground">{loaded ? t("Finding {id} not found", { id }) : t("Loading…")}</p>
         {loaded && (
           <Button asChild variant="outline">
-            <Link href={backHref}>
+            <Link replace={replaceHistory} href={backHref}>
               <ArrowLeftIcon /> {t("Back to findings")}
             </Link>
           </Button>
@@ -163,7 +166,7 @@ function FindingDetailInner() {
         <div className="flex flex-wrap items-center gap-2">
           <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
-            <Link href={backHref}>
+            <Link replace={replaceHistory} href={backHref}>
               <ArrowLeftIcon />
             </Link>
           </Button>
@@ -392,6 +395,7 @@ function FindingDetailInner() {
                 <FieldRow label={t("Task")}>
                   {finding.task_id ? (
                     <Link
+                      replace={replaceHistory}
                       href={`/function/tasks/detail?id=${finding.task_id}`}
                       className="inline-flex max-w-[16rem] items-center gap-1 text-primary hover:underline"
                       title={finding.task_description}

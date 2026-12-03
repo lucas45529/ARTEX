@@ -67,8 +67,15 @@ export default function CommandsPage() {
       setCommands([]);
       setTotal(0);
       setStats([]);
+      setQuery("");
+      setQueryQ("");
+      setTaskFilter("");
+      setSelected(null);
+      setStatsOpen(false);
+      setLoading(false);
+      setStatsLoading(false);
     });
-  }, []);
+  }, [setSelected]);
 
   // Debounce search input.
   React.useEffect(() => {
@@ -142,6 +149,7 @@ export default function CommandsPage() {
         <div className="relative max-w-sm flex-1">
           <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
+            autoComplete="off"
             placeholder={t("Search tools / arguments...")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -149,6 +157,7 @@ export default function CommandsPage() {
           />
         </div>
         <Input
+          autoComplete="off"
           placeholder={t("Task ID")}
           className="h-8 w-28"
           value={taskFilter}

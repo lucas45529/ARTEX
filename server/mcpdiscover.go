@@ -101,6 +101,19 @@ func mcpStdioLaunch(ctx context.Context, priv ExecPrivilege, m *db.MCPServer) (c
 			}
 		}
 	}
+	if isPrivateMode() {
+		if mergedEnv == nil {
+			mergedEnv = map[string]string{}
+		}
+		for _, kv := range privateShellHygieneEnvVars {
+			name, value, ok := strings.Cut(kv, "=")
+			if ok {
+				if _, exists := mergedEnv[name]; !exists {
+					mergedEnv[name] = value
+				}
+			}
+		}
+	}
 	// The drop shim rebuilds the environment from the allowlist; the configured
 	// variables of the server are named so it keeps them.
 	return command, args, withScopeEnv(priv, withExecKeep(priv, mergedEnv)), nil
@@ -109,7 +122,15 @@ func mcpStdioLaunch(ctx context.Context, priv ExecPrivilege, m *db.MCPServer) (c
 // discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
 // names to mcp_tools_cache so the UI shows them without a live connection.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
-	dial, _, revoke := browserMCPForRun(ctx, s.browser, m, agent.RunInfo{}, "discover")
+	dataDir := ""
+	if s.m != nil {
+		dataDir = s.m.dir
+	}
+	dial, _, revoke, err := browserMCPForRun(ctx, s.browser, m, agent.RunInfo{}, "discover", dataDir)
+	if err != nil {
+		_ = s.m.pg.UpdateMCPHealth(m.ID, false, err.Error())
+		return err
+	}
 	if revoke != nil {
 		defer revoke()
 	}

@@ -165,7 +165,8 @@ func SkillDir() (string, error) {
 // PostgresDSN resolves the connection string with precedence:
 //
 //	env ARTEX_PG_DSN
-//	  >  env ARTEX_PG_HOST / ARTEX_PG_PORT / ARTEX_PG_USER / ARTEX_PG_PASSWORD /
+//	  >  env ARTEX_PG_HOST / ARTEX_PG_PORT / ARTEX_PG_USER /
+//	     ARTEX_PG_PASSWORD (or ARTEX_PG_PASSWORD_FILE when empty) /
 //	     ARTEX_PG_DBNAME / ARTEX_PG_SSLMODE
 //	  >  config file (database.dsn, or assembled from fields)
 //
@@ -206,11 +207,19 @@ func postgresDSNFromEnv() (dsn string, ok bool, err error) {
 	host := strings.TrimSpace(os.Getenv("ARTEX_PG_HOST"))
 	user := strings.TrimSpace(os.Getenv("ARTEX_PG_USER"))
 	password := os.Getenv("ARTEX_PG_PASSWORD")
+	passwordFile := strings.TrimSpace(os.Getenv("ARTEX_PG_PASSWORD_FILE"))
 	dbname := strings.TrimSpace(os.Getenv("ARTEX_PG_DBNAME"))
 	portStr := strings.TrimSpace(os.Getenv("ARTEX_PG_PORT"))
 	ssl := strings.TrimSpace(os.Getenv("ARTEX_PG_SSLMODE"))
-	if host == "" && user == "" && password == "" && dbname == "" && portStr == "" && ssl == "" {
+	if host == "" && user == "" && password == "" && passwordFile == "" && dbname == "" && portStr == "" && ssl == "" {
 		return "", false, nil
+	}
+	if password == "" && passwordFile != "" {
+		raw, readErr := os.ReadFile(passwordFile)
+		if readErr != nil {
+			return "", true, fmt.Errorf("read ARTEX_PG_PASSWORD_FILE %q: %w", passwordFile, readErr)
+		}
+		password = strings.TrimSpace(string(raw))
 	}
 	port := 0
 	if portStr != "" {

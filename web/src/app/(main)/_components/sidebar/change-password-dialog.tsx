@@ -16,7 +16,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { t } from "@/i18n";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
+import { isUnauthorizedError } from "@/lib/private-session";
 
 export function ChangePasswordDialog({
   open,
@@ -39,6 +40,15 @@ export function ChangePasswordDialog({
     }
   }, [open]);
 
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      setOldPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setSaving(false);
+    });
+  }, []);
+
   function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!oldPassword || !newPassword) {
@@ -56,7 +66,9 @@ export function ChangePasswordDialog({
         toast.success(t("Password changed"));
         onOpenChange(false);
       })
-      .catch((err) => toast.error(t("Change failed: {error}", { error: (err as Error).message })))
+      .catch((err) => {
+        if (!isUnauthorizedError(err)) toast.error(t("Change failed: {error}", { error: (err as Error).message }));
+      })
       .finally(() => setSaving(false));
   }
 

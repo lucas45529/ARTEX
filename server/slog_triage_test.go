@@ -30,7 +30,7 @@ func TestTriageRefusedBaseURLLogsSlogWarn(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	s := &Server{}
-	if c := s.triageHTTPClient("http://127.0.0.1:9999"); c != nil {
+	if c := s.triageHTTPClient("http://127.0.0.1:9999", ""); c != nil {
 		t.Fatalf("expected nil client for loopback base_url, got %v", c)
 	}
 	cap.mu.Lock()

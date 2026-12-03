@@ -72,4 +72,34 @@ func TestAgentProcessEnv(t *testing.T) {
 	if len(agentProcessEnv(ExecPrivilege{Enabled: true})) == 0 && os.Getenv("PATH") != "" {
 		t.Fatal("PATH must cross")
 	}
+
+	// SecretEnv must be filtered even when !p.Enabled.
+	t.Setenv("OPENAI_API_KEY", "sk-secret")
+	t.Setenv("POSTGRES_PASSWORD", "pg-secret")
+	t.Setenv("SSLKEYLOGFILE", "/tmp/sslkeys.log")
+	for _, kv := range agentProcessEnv(ExecPrivilege{}) {
+		for _, k := range []string{"OPENAI_API_KEY=", "POSTGRES_PASSWORD=", "SSLKEYLOGFILE="} {
+			if strings.HasPrefix(kv, k) {
+				t.Fatalf("agentProcessEnv leaked %s when !p.Enabled", k)
+			}
+		}
+	}
+
+	// Private mode injects shell/tool history suppression vars and allowlists them.
+	t.Setenv("ARTEX_PRIVATE_MODE", "1")
+	have := map[string]string{}
+	for _, kv := range agentProcessEnv(ExecPrivilege{}) {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			have[k] = v
+		}
+	}
+	for _, kv := range privateShellHygieneEnvVars {
+		k, wv, _ := strings.Cut(kv, "=")
+		if !executorEnvAllowed(k) {
+			t.Errorf("hygiene var %s not on executorEnvNames allowlist", k)
+		}
+		if gv, ok := have[k]; !ok || gv != wv {
+			t.Errorf("agentProcessEnv in private mode %s = (%q, %v), want (%q, true)", k, gv, ok, wv)
+		}
+	}
 }

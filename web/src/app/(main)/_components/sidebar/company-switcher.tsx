@@ -21,6 +21,9 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { isRemoteMediaSrc } from "@/lib/http-href";
+import { isPrivateStorageSuppressed } from "@/lib/private-session";
+import { usePrivateSession } from "@/lib/private-session-context";
 import type { Company } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useCompanyStore } from "@/stores/company/company-store";
@@ -29,6 +32,7 @@ import { useCompanyStore } from "@/stores/company/company-store";
 // the default and the way back out; it is never persisted as a sentinel, the
 // store holds null for it.
 export function CompanySwitcher() {
+  usePrivateSession();
   const { isMobile, setOpenMobile } = useSidebar();
   const companyId = useCompanyStore((s) => s.companyId);
   const companyName = useCompanyStore((s) => s.companyName);
@@ -81,7 +85,9 @@ export function CompanySwitcher() {
             >
               {active ? (
                 <Avatar className="size-8 shrink-0 rounded-md">
-                  {active.logo ? <AvatarImage src={active.logo} alt={active.name} /> : null}
+                  {active.logo && !(isPrivateStorageSuppressed() && isRemoteMediaSrc(active.logo)) ? (
+                    <AvatarImage src={active.logo} alt={active.name} referrerPolicy="no-referrer" />
+                  ) : null}
                   <AvatarFallback className="rounded-md text-xs">
                     {(active.name.trim()[0] ?? "?").toUpperCase()}
                   </AvatarFallback>
@@ -106,7 +112,7 @@ export function CompanySwitcher() {
           </PopoverTrigger>
           <PopoverContent className="w-64 p-0" align="start">
             <Command>
-              <CommandInput placeholder={t("Search company…")} />
+              <CommandInput autoComplete="off" placeholder={t("Search company…")} />
               <CommandList>
                 <CommandEmpty>{error ? t("Failed to load companies") : t("No company found")}</CommandEmpty>
                 <CommandGroup>

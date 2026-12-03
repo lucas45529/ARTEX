@@ -422,6 +422,7 @@ export default function ToolsPage() {
         <div className="relative w-64">
           <SearchIcon className="text-muted-foreground absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2" />
           <Input
+            autoComplete="off"
             className="h-8 pl-8 text-sm"
             placeholder={t("Search tool name, description, agent…")}
             value={query}
@@ -768,7 +769,7 @@ function CustomToolDialog({
               </div>
               <div className="grid gap-1.5">
                 <Label className="text-xs">{t("Headers (JSON, may contain {param})")}</Label>
-                <Textarea className="font-mono text-xs" rows={2} value={ex.headers}
+                <Textarea autoComplete="off" className="font-mono text-xs" rows={2} value={ex.headers}
                   placeholder={'{"Authorization": "Bearer {token}"}'} onChange={(e) => setEx({ ...ex, headers: e.target.value })} />
               </div>
               <div className="grid gap-1.5">

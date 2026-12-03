@@ -253,6 +253,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		defer s.cfgMu.Unlock()
 		return s.llmOn
 	})
+	priv := s.privateMode || isPrivateMode()
 	// Wire DB-stored prompt templates into the agents (new design plan §3.3 / §5a). With no
 	// override row, agents keep their built-in defaults — behavior is unchanged.
 	if m.pg != nil {
@@ -305,32 +306,38 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 				OperatorLockTimeout: s.sharedBrowserLockTimeout,
 			})
 		}
-		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.execPriv, s.browser) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
+		wireAgentAugmentWithDataDir(m.pg, s.skillDir, m.dir, s.hostTools, s.execPriv, s.browser) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		domainReg := s.buildDomainReg()
-		wireTools(m.pg, domainReg)   // built-in tools table: filter per agent + override description/schema + inject defaults
-		seedPrompts(m.pg)            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
-		warnBrokenSkills(s.skillDir) // surface skills whose frontmatter silently failed to parse
-		s.seedOrchestrationTools()   // seed P2 cross-task orchestration tools into the tools table (bindable per agent)
+		wireTools(m.pg, domainReg)                                    // built-in tools table: filter per agent + override description/schema + inject defaults
+		seedPrompts(m.pg)                                             // seed built-in agent default prompt bodies into agent_prompts (only when empty)
+		warnBrokenSkills(s.skillDir, privateTempRoot(m.dir))          // surface skills whose frontmatter silently failed to parse
+		s.seedOrchestrationTools()                                    // seed P2 cross-task orchestration tools into the tools table (bindable per agent)
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
-		s.seedPythonInterpreter()     // custom script tool: detect the python interpreter at boot and store it (only when empty)
-		go newScheduler(s).Run(s.ctx) // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
+		s.seedPythonInterpreter() // custom script tool: detect the python interpreter at boot and store it (only when empty)
+		if !priv {
+			go newScheduler(s).Run(s.ctx) // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
+		}
 		// Vulnerability IM push delivery engine. Sits beside the Scheduler but independent: push latency demands (3s)
 		// differ from the triggers' business cadence, and neither's failures drag the other down — a stuck push must not affect agent triggers.
-		go newNotifier(s).Run(s.ctx)
+		if !priv || (envBool("ARTEX_PRIVATE_ALLOW_NOTIFY") && !envBool("ARTEX_TOR_STRICT")) {
+			go newNotifier(s).Run(s.ctx)
+		}
 		// Stops what a paused, finished or deleted task left running (execreap.go).
 		s.scopeReapKick = make(chan struct{}, 1)
 		go s.runScopeReaper(s.ctx)
 		s.kickScopeReaper()
-		// Inbound chat bridges: an operator drives ARTEX from a chat app. Off until a bridge is enabled,
-		// and only allowlisted chats are served; long polling only, so no inbound port is opened.
-		s.chatBridges = newChatBridgeRunner(m.pg)
-		s.chatBridges.handlers = s.chatBridgeHandlers
-		go s.chatBridges.Run(s.ctx)
-		if m.interceptor != nil {
-			go s.runChatBridgeApprovals(s.ctx) // approval requests pushed with Allow/Block buttons
+		if !priv {
+			// Inbound chat bridges: an operator drives ARTEX from a chat app. Off until a bridge is enabled,
+			// and only allowlisted chats are served; long polling only, so no inbound port is opened.
+			s.chatBridges = newChatBridgeRunner(m.pg)
+			s.chatBridges.handlers = s.chatBridgeHandlers
+			go s.chatBridges.Run(s.ctx)
+			if m.interceptor != nil {
+				go s.runChatBridgeApprovals(s.ctx) // approval requests pushed with Allow/Block buttons
+			}
 		}
 		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
 	}
@@ -359,12 +366,16 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if s.scrubSecrets {
 		ScrubSecretEnv()
 	}
-	// Fill the tool cache for any enabled MCP that has none yet (notably the
-	// seeded browser MCP on first run). Async so it never blocks startup.
-	go s.discoverEmptyMCPsOnStartup()
-	s.restoreTaskRuntimes()
-	go s.reconcileConcurrency()
-	s.startTaskArchiveWorker()
+	if !priv {
+		// Fill the tool cache for any enabled MCP that has none yet (notably the
+		// seeded browser MCP on first run). Async so it never blocks startup.
+		go s.discoverEmptyMCPsOnStartup()
+		s.restoreTaskRuntimes()
+		go s.reconcileConcurrency()
+		s.startTaskArchiveWorker()
+	} else {
+		go s.reconcileConcurrency()
+	}
 	s.wireInterceptReviewer() // LLM fallback approval: commands that hit no interception rule go to the model for judgment
 	return s
 }
@@ -424,10 +435,17 @@ func (s *Server) Wait(ctx context.Context) error {
 			return err
 		}
 	}
+	sideRunsDone := s.cancelAllSideRuns()
 	done := make(chan struct{})
 	go func() {
 		s.archiveWG.Wait()
 		s.chatWG.Wait()
+		for _, ch := range sideRunsDone {
+			<-ch
+		}
+		if s.side != nil && s.side.done != nil {
+			<-s.side.done
+		}
 		close(done)
 	}()
 	select {
@@ -1158,7 +1176,7 @@ func (s *Server) Handler() http.Handler {
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (public — auth is enforced client-side and on the API). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
-	api := cors(s.requireAuth(mux))
+	api := s.corsMiddleware(s.requireAuth(mux))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	webui := s.webuiHandler()
@@ -2662,7 +2680,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stage, err := os.MkdirTemp("", "artex-finding-export-")
+	stage, err := os.MkdirTemp(privateTempRoot(s.dataDirOrEmpty()), "artex-finding-export-")
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -4210,6 +4228,16 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "noa_compaction cannot be enabled in private mode")
 			return
 		}
+		if req.NotifyEnabled != nil && *req.NotifyEnabled && (!envBool("ARTEX_PRIVATE_ALLOW_NOTIFY") || envBool("ARTEX_TOR_STRICT")) {
+			writeErr(w, http.StatusForbidden, "notify_enabled cannot be enabled in private mode")
+			return
+		}
+	}
+	if envBool("ARTEX_TOR_STRICT") {
+		if req.NotifyEnabled != nil && *req.NotifyEnabled {
+			writeErr(w, http.StatusForbidden, "notify_enabled cannot be enabled in strict Tor mode")
+			return
+		}
 	}
 	// Validated before any other field is written, so a bad value changes nothing.
 	var noise egress.Profile
@@ -4248,6 +4276,16 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	// A masked placeholder echoed back keeps the stored secret, like null.
 	req.BraveKey, req.TavilyKey, req.KeenableKey = keepIfMasked(req.BraveKey), keepIfMasked(req.TavilyKey), keepIfMasked(req.KeenableKey)
 	req.WebSearchProxy, req.GlobalProxy = keepIfMasked(req.WebSearchProxy), keepIfMasked(req.GlobalProxy)
+	if envBool("ARTEX_TOR_STRICT") {
+		if req.GlobalProxy != nil && strings.TrimSpace(*req.GlobalProxy) == "" {
+			writeErr(w, http.StatusForbidden, "global_proxy cannot be cleared in strict Tor mode")
+			return
+		}
+		if req.WebSearchProxy != nil && strings.TrimSpace(*req.WebSearchProxy) == "" {
+			writeErr(w, http.StatusForbidden, "web_search_proxy cannot be cleared in strict Tor mode")
+			return
+		}
+	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
 			writeErr(w, 500, err.Error())
@@ -4885,15 +4923,23 @@ func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 // loopback target, so a remote page cannot read the API through it. sameOrigin
 // is the same check requireAuth applies to cookie sessions and stays strict.
 func cors(next http.Handler) http.Handler {
+	return corsWithPrivate(isPrivateMode(), next)
+}
+
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
+	return corsWithPrivate((s != nil && s.privateMode) || isPrivateMode(), next)
+}
+
+func corsWithPrivate(private bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		allowed := origin != "" && (originMatchesRequest(r) || loopbackOrigin(r))
+		allowed := origin != "" && (originMatchesRequest(r) || (!private && loopbackOrigin(r)))
 		if origin != "" {
 			w.Header().Add("Vary", "Origin")
 		}
 		if allowed {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Last-Event-ID")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(204)

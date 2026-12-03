@@ -25,7 +25,8 @@
     "test:private-session": "node --test src/lib/private-session.test.mjs scripts/private-storage.test.mjs",
     "test:navigation": "node --test src/lib/navigation.test.mjs",
     "test:chat-filter": "node --test src/lib/chat-agent-filter.test.mjs",
-    "test:openai-compatible": "node --test src/lib/openai-compatible.test.mjs"
+    "test:openai-compatible": "node --test src/lib/openai-compatible.test.mjs",
+    "test:all": "node --test scripts/*.test.mjs src/lib/*.test.mjs && node scripts/check-i18n.mjs"
   },
   "lint-staged": {
     "*.{js,ts,jsx,tsx}": [

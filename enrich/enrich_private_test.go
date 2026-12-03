@@ -184,3 +184,19 @@ func TestDoDNSSkipsDirectExternalQueriesInPrivateOrTorStrictMode(t *testing.T) {
 		}
 	})
 }
+
+func TestNewSkipsDNSXInStrictPrivateEgress(t *testing.T) {
+	for _, envKey := range []string{"ARTEX_PRIVATE_MODE", "ARTEX_TOR_STRICT"} {
+		t.Run(envKey, func(t *testing.T) {
+			t.Setenv("ARTEX_PRIVATE_MODE", "")
+			t.Setenv("ARTEX_TOR_STRICT", "")
+			t.Setenv(envKey, "1")
+
+			e := New(deadAssetStore(t), nil, 1)
+			t.Cleanup(e.Close)
+			if e.resolv != nil {
+				t.Fatalf("%s=1: New initialized dnsx resolver, want nil", envKey)
+			}
+		})
+	}
+}

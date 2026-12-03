@@ -44,7 +44,8 @@ import {
 } from "@/components/ui/dialog";
 import { formatBytes, formatShortDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
+import { usePrivateSession } from "@/lib/private-session-context";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
 import { t } from "@/i18n";
 
@@ -56,13 +57,35 @@ type EditState = {
 };
 
 export default function WorkspacePage() {
-  const [path, setPath] = useQueryState("path", "");
+  const { privateMode, statusKnown } = usePrivateSession();
+  const suppressUrlState = privateMode || !statusKnown;
+  const [queryPath, setQueryPath] = useQueryState("path", "");
+  const [localPath, setLocalPath] = React.useState("");
+  const path = suppressUrlState ? localPath : queryPath;
+  const setPath = React.useCallback(
+    (next: string) => {
+      if (suppressUrlState) setLocalPath(next);
+      else setQueryPath(next);
+    },
+    [suppressUrlState, setQueryPath],
+  );
   const [entries, setEntries] = React.useState<WorkspaceEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [edit, setEdit] = React.useState<EditState | null>(null);
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [mkdirName, setMkdirName] = React.useState("");
   const uploadRef = React.useRef<HTMLInputElement>(null);
+
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      setEntries([]);
+      setEdit(null);
+      setLocalPath("");
+      setMkdirOpen(false);
+      setMkdirName("");
+      setLoading(false);
+    });
+  }, []);
 
   const loadSequence = React.useRef(0);
   const load = React.useCallback(

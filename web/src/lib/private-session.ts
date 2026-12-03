@@ -74,6 +74,8 @@ function syncGlobalPrivacyFlags(state: PrivateSessionRuntimeState): void {
   flags.__artexStorageSuppressed = state.privateMode || !state.statusKnown;
 }
 
+syncGlobalPrivacyFlags(runtimeState);
+
 export function getPrivateSessionRuntime(): PrivateSessionRuntimeState {
   return runtimeState;
 }
@@ -131,7 +133,7 @@ export function formatShortSessionId(sessionId: string | null | undefined, lengt
 
 export function formatPrivateSessionBanner(sessionId: string | null | undefined): string {
   const short = formatShortSessionId(sessionId);
-  return short ? `ANONYM · NUR RAM · Sitzung #${short}` : "ANONYM · NUR RAM";
+  return short ? `ANONYM · VM-RAM · Sitzung #${short}` : "ANONYM · VM-RAM";
 }
 
 // Build a session-scoped React key so conversation IDs like #1 never collide across sessions.

@@ -40,7 +40,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { t } from "@/i18n";
 import { api, onUnauthorized } from "@/lib/api";
-import { usePrivateSessionConnection } from "@/lib/private-session-context";
+import { usePrivateSession, usePrivateSessionConnection } from "@/lib/private-session-context";
 import type { LLMProfile, Task } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -232,6 +232,8 @@ function TaskDetailInner() {
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const { privateMode, statusKnown } = usePrivateSession();
+  const replaceHistory = privateMode || !statusKnown;
   const connectionReporter = usePrivateSessionConnection();
 
   React.useEffect(() => {
@@ -342,7 +344,7 @@ function TaskDetailInner() {
     try {
       await api.archiveTask(task.id);
       toast.success(t("Task queued for archiving"));
-      router.push("/function/tasks");
+      router.replace("/function/tasks");
     } catch (error) {
       toast.error(t("Archive failed: {error}", { error: (error as Error).message }));
       setArchiving(false);
@@ -355,7 +357,7 @@ function TaskDetailInner() {
         <p className="text-muted-foreground">{loaded ? t("Task {id} was deleted, archived, or does not exist", { id }) : t("Loading…")}</p>
         {loaded && (
           <Button asChild variant="outline">
-            <Link href="/function/tasks">
+            <Link replace={replaceHistory} href="/function/tasks">
               <ArrowLeftIcon /> {t("Back to task list")}
             </Link>
           </Button>
@@ -406,7 +408,7 @@ function TaskDetailInner() {
         <div className="flex items-center gap-2">
           <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
-            <Link href="/function/tasks">
+            <Link replace={replaceHistory} href="/function/tasks">
               <ArrowLeftIcon />
             </Link>
           </Button>

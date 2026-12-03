@@ -14,6 +14,7 @@ import { Label } from "@/components/ui/label";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
+import { setPrivateSessionRuntime } from "@/lib/private-session";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -21,6 +22,8 @@ export default function LoginPage() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [checking, setChecking] = useState(true);
+  const [privateMode, setPrivateMode] = useState(false);
+  const [browserOverride, setBrowserOverride] = useState(false);
   const [agreed, setAgreed] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [readToEnd, setReadToEnd] = useState(false);
@@ -45,8 +48,25 @@ export default function LoginPage() {
     const checkBackend = () => {
       api
         .authStatus()
-        .then(({ initialized }) => {
-          if (!initialized) router.replace("/setup");
+        .then(async (status) => {
+          const isPriv = status.private_mode === true;
+          setPrivateSessionRuntime({
+            privateMode: isPriv,
+            sessionId: status.session_id ?? null,
+            statusKnown: true,
+            disconnected: false,
+          });
+          setPrivateMode(isPriv);
+          if (!status.initialized) {
+            router.replace("/setup");
+            return;
+          }
+          if (isPriv) {
+            const health = await api.health().catch(() => null);
+            if (health?.service === "artex") {
+              window.location.replace("/function/tasks");
+            }
+          }
         })
         .catch(() => setError(t("Unable to connect to the backend service")))
         .finally(() => setChecking(false));
@@ -106,6 +126,9 @@ export default function LoginPage() {
 
   // Keep the agreement sentence whole: the link text is placed through a placeholder so the word order can follow the locale.
   const [agreeBefore, agreeAfter = ""] = t("I have read and agree to {terms}").split("{terms}");
+  const isOpenCodePrivat = typeof navigator !== "undefined" && navigator.userAgent.includes("OpenCodePrivat");
+  const showNormalBrowserGate = privateMode && !isOpenCodePrivat;
+  const hideFormForGate = showNormalBrowserGate && !browserOverride;
 
   return (
     <div className="flex h-dvh">
@@ -125,54 +148,102 @@ export default function LoginPage() {
 
       {/* Right panel */}
       <div className="flex w-full items-center justify-center bg-background p-8 lg:w-2/3">
-        <div className="w-full max-w-md space-y-10 py-24 lg:py-32">
+        <div className="w-full max-w-md space-y-8 py-24 lg:py-32">
           <div className="space-y-4 text-center">
             <h2 className="text-2xl font-medium tracking-tight">{t("Sign in")}</h2>
             <p className="mx-auto max-w-xl text-muted-foreground">
               {t("Welcome back — enter your password to continue using ARTEX")}
             </p>
           </div>
-          <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="username">{t("Username")}</Label>
-              <Input id="username" value="ARTEX" readOnly className="bg-muted text-muted-foreground" />
+          {showNormalBrowserGate && (
+            <div
+              role="alert"
+              data-testid="private-mode-browser-warning"
+              className="space-y-3 rounded-lg border border-destructive/45 bg-amber-500/15 px-4 py-3.5 text-amber-950 text-xs leading-relaxed dark:text-amber-100"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+                <div className="space-y-1.5">
+                  <p className="font-semibold text-destructive">
+                    {t("Anonymous mode requires OpenCode Privat.app")}
+                  </p>
+                  <p>
+                    {t(
+                      "Private mode is active on this server. Use OpenCode Privat.app instead of a regular browser to avoid local browser history and caches.",
+                    )}
+                  </p>
+                  <p className="text-amber-900/90 dark:text-amber-200/90">
+                    {t(
+                      "Regular browsers expose localStorage, browsing history, disk caches, remote media requests, and screen capture. Open ARTEX through OpenCode Privat.app instead.",
+                    )}
+                  </p>
+                </div>
+              </div>
+              {!browserOverride && (
+                <div className="pl-6.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="private-mode-browser-override"
+                    onClick={() => setBrowserOverride(true)}
+                    className="border-destructive/40 bg-background text-destructive hover:bg-destructive/10"
+                  >
+                    {t("Sign in in regular browser anyway")}
+                  </Button>
+                </div>
+              )}
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="password">{t("Password")}</Label>
-              <Input
-                id="password"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={t("Enter your password")}
-                autoFocus
-                autoComplete="current-password"
-              />
-            </div>
-            <div className="flex items-start gap-2">
-              <Checkbox
-                id="agree-terms"
-                checked={agreed}
-                onCheckedChange={(v) => setAgreed(v === true)}
-                className="mt-0.5"
-              />
-              <Label htmlFor="agree-terms" className="text-sm font-normal leading-relaxed text-muted-foreground">
-                {agreeBefore}
-                <button
-                  type="button"
-                  onClick={() => setTermsOpen(true)}
-                  className="mx-0.5 font-medium text-primary underline-offset-4 hover:underline"
-                >
-                  {t("Terms of Use")}
-                </button>
-                {agreeAfter}
-              </Label>
-            </div>
-            {error && <p className="text-sm text-destructive">{error}</p>}
-            <Button type="submit" className="w-full" disabled={loading || !password || !agreed}>
-              {loading ? t("Signing in...") : t("Sign in")}
-            </Button>
-          </form>
+          )}
+          {!hideFormForGate && (
+            <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+              <div className="space-y-1.5">
+                <Label htmlFor="username">{t("Username")}</Label>
+                <Input id="username" value="ARTEX" readOnly className="bg-muted text-muted-foreground" />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="password">{t("Password")}</Label>
+                <Input
+                  id="password"
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={t("Enter your password")}
+                  autoFocus
+                  autoComplete="current-password"
+                />
+              </div>
+              <div className="flex items-start gap-2">
+                <Checkbox
+                  id="agree-terms"
+                  checked={agreed}
+                  onCheckedChange={(v) => setAgreed(v === true)}
+                  className="mt-0.5"
+                />
+                <div className="text-sm font-normal leading-relaxed text-muted-foreground">
+                  <Label htmlFor="agree-terms" className="inline cursor-pointer font-normal text-muted-foreground">
+                    {agreeBefore}
+                  </Label>
+                  <button
+                    type="button"
+                    onClick={() => setTermsOpen(true)}
+                    className="mx-0.5 inline font-medium text-primary underline-offset-4 hover:underline"
+                  >
+                    {t("Terms of Use")}
+                  </button>
+                  {agreeAfter ? (
+                    <Label htmlFor="agree-terms" className="inline cursor-pointer font-normal text-muted-foreground">
+                      {agreeAfter}
+                    </Label>
+                  ) : null}
+                </div>
+              </div>
+              {error && <p className="text-sm text-destructive">{error}</p>}
+              <Button type="submit" className="w-full" disabled={loading || !password || !agreed}>
+                {loading ? t("Signing in...") : t("Sign in")}
+              </Button>
+            </form>
+          )}
         </div>
       </div>
 

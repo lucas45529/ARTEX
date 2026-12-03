@@ -123,6 +123,7 @@ export function TrafficPickerDialog({
               <FieldLabel htmlFor="evidence-host">{t("Target host")}</FieldLabel>
               <Input
                 id="evidence-host"
+                autoComplete="off"
                 value={host}
                 placeholder={t("Domain or IP")}
                 onChange={(e) => {
@@ -159,6 +160,7 @@ export function TrafficPickerDialog({
               <FieldLabel htmlFor="evidence-query">{t("Keyword")}</FieldLabel>
               <Input
                 id="evidence-query"
+                autoComplete="off"
                 value={query}
                 placeholder={t("URL / body keyword")}
                 onChange={(e) => {

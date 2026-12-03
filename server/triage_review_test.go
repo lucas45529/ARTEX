@@ -18,14 +18,14 @@ import (
 func TestTriageHTTPClientGuard(t *testing.T) {
 	s := &Server{}
 	t.Setenv(LLMPrivateEndpointsEnv, "")
-	if c := s.triageHTTPClient("http://127.0.0.1:8099/v1"); c != nil {
+	if c := s.triageHTTPClient("http://127.0.0.1:8099/v1", ""); c != nil {
 		t.Fatal("private triage endpoint was accepted without an allow-list entry")
 	}
-	if c := s.triageHTTPClient("http://169.254.169.254/latest"); c != nil {
+	if c := s.triageHTTPClient("http://169.254.169.254/latest", ""); c != nil {
 		t.Fatal("metadata address was accepted as a triage endpoint")
 	}
 	t.Setenv(LLMPrivateEndpointsEnv, "127.0.0.1:8099")
-	if c := s.triageHTTPClient("http://127.0.0.1:8099/v1"); c == nil {
+	if c := s.triageHTTPClient("http://127.0.0.1:8099/v1", ""); c == nil {
 		t.Fatal("allow-listed private triage endpoint was refused")
 	}
 }

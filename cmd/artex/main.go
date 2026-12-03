@@ -90,6 +90,8 @@ func printBanner(addr string) {
 // main maps run's result onto the process exit code. The body lives in a
 // function that can *return* rather than os.Exit, so its own defers still run.
 func main() {
+	// Never write TLS key logs in any mode.
+	_ = os.Unsetenv("SSLKEYLOGFILE")
 	// Started as the Bash shim or as an MCP drop command: drop the identity and exec
 	// the real program. It returns only for an ordinary start.
 	server.RunExecShimIfRequested(os.Args)
@@ -222,13 +224,12 @@ func run() int {
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, shutdown := shutdownContext(sigCtx)
-	defer shutdown(agent.AbortShutdown)
 
 	mgr, err := server.NewManager(*dataDir, *proxy)
 	if err != nil {
+		shutdown(agent.AbortShutdown)
 		log.Fatalf("open stores: %v", err)
 	}
-	defer mgr.Close()
 	// The recording proxy and the SOCKS5 and transparent front ends take no
 	// credentials: tell them where the console listens so they never relay to it.
 	if tr := mgr.Traffic(); tr != nil {
@@ -236,7 +237,18 @@ func run() int {
 	}
 
 	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout))
-	defer srv.WipePrivateSession()
+	defer func() {
+		// Ordered teardown: cancel ctx and drain/stop active runs + clean DB rows
+		// while pg is still open, close SQLite/Traffic/MITM and pg cleanly, then
+		// remove private data directories so nothing writes after wipe.
+		shutdown(agent.AbortShutdown)
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = srv.Wait(drainCtx)
+		drainCancel()
+		srv.WipePrivateRuntimeAndDB()
+		_ = mgr.Close()
+		srv.WipePrivateDataDir()
+	}()
 	// ReadTimeout bounds how long the request headers and body may take to arrive.
 	// It does not limit how long a handler runs, so an event stream stays open.
 	// WriteTimeout is left unset: a write deadline would cut that stream.

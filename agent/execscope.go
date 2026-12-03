@@ -24,15 +24,30 @@ func SetRunScope(f func(runDir string) []string) {
 	runScope.Store(&f)
 }
 
+var privateShellHygieneVars = []string{
+	"HISTFILE=/dev/null",
+	"HISTSIZE=0",
+	"PYTHONDONTWRITEBYTECODE=1",
+	"LESSHISTFILE=-",
+	"NODE_REPL_HISTORY=",
+	"SQLITE_HISTORY=/dev/null",
+	"PYTHONHISTFILE=/dev/null",
+	"PSQL_HISTORY=/dev/null",
+	"MYSQL_HISTFILE=/dev/null",
+	"REDISCLI_HISTFILE=/dev/null",
+}
+
 // scopedBashEnv returns env, the environment of the run's Bash subcommands, with the
 // entries the scope hook names for runDir. They replace entries of env with the same
 // name: a scope can only come from the hook.
 func scopedBashEnv(env []string, runDir string) []string {
-	hook := runScope.Load()
-	if hook == nil {
-		return env
+	var extra []string
+	if privateModeEnabled() {
+		extra = append(extra, privateShellHygieneVars...)
 	}
-	extra := (*hook)(runDir)
+	if hook := runScope.Load(); hook != nil {
+		extra = append(extra, (*hook)(runDir)...)
+	}
 	if len(extra) == 0 {
 		return env
 	}

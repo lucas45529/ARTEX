@@ -194,6 +194,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
         <PopoverAnchor asChild>
           <div>
             <Control
+              autoComplete={props.autoComplete ?? "off"}
               {...props}
               ref={textarea}
               value={value}

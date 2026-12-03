@@ -126,6 +126,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if created {
+		s.trackPrivateConversation(conv.ID)
 		busyKey := s.convBusyKey(conv.ID)
 		s.chatMu.Lock()
 		s.chatBusy[busyKey] = true

@@ -163,6 +163,14 @@ test("localStorage, cookies, and studio sessionStorage are completely suppressed
   env.studioTextMod.clearStudioSelections();
   assert.equal(env.sessionMap.has("artex_studio_text_profile:42"), false);
   assert.equal(env.sessionMap.get("artex_logged_out"), "1");
+
+  // Fail-closed: if __artexStorageSuppressed is undefined (never initialized), studioTextMod still suppresses.
+  env.g.__artexPrivateMode = false;
+  env.g.__artexStorageSuppressed = undefined;
+  env.sessionMap.set("artex_studio_text_profile:77", "5");
+  assert.equal(env.studioTextMod.getStudioSelection(77), null);
+  env.studioTextMod.setStudioSelection(77, 8);
+  assert.equal(env.sessionWrites, 1);
 });
 
 test("useRecordHistory uses zero Web Storage and clears cached records on unauthorized or disconnect", () => {

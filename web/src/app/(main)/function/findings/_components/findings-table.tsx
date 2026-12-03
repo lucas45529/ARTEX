@@ -37,6 +37,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatShortDateTime } from "@/lib/format";
+import { usePrivateSession } from "@/lib/private-session-context";
 import { statusMeta, type Tone, toneClasses } from "@/lib/status";
 import type {
   ActiveFindingRetest,
@@ -203,6 +204,8 @@ export function FindingsTable({
   onDelete,
   selectAllLabel = t("Select all on this page"),
 }: FindingsTableProps) {
+  const { privateMode, statusKnown } = usePrivateSession();
+  const replaceHistory = privateMode || !statusKnown;
   const selectableIds = items.map((finding) => finding.finding_id).filter((id): id is string => Boolean(id));
   const selectedCount = selectableIds.filter((id) => selectedIds.has(id)).length;
   let headerChecked: boolean | "indeterminate" = false;
@@ -275,6 +278,7 @@ export function FindingsTable({
                   <div className="flex min-w-0 flex-col gap-0.5">
                     {f.finding_id ? (
                       <Link
+                        replace={replaceHistory}
                         href={`/function/findings/detail?id=${f.finding_id}`}
                         onClick={(e) => e.stopPropagation()}
                         className="truncate font-medium hover:text-primary hover:underline"
@@ -354,6 +358,7 @@ export function FindingsTable({
                 <TableCell>
                   {f.task_id ? (
                     <Link
+                      replace={replaceHistory}
                       href={`/function/tasks/detail?id=${f.task_id}`}
                       onClick={(e) => e.stopPropagation()}
                       className="inline-flex max-w-full items-center gap-1 text-primary hover:underline"
@@ -373,7 +378,7 @@ export function FindingsTable({
                   <div className="flex items-center gap-1">
                     {retest ? (
                       <Button asChild size="sm" variant="ghost">
-                        <Link href={`/chat?c=${retest.conversation_id}`} title={t("View the retest in progress")}>
+                        <Link replace={replaceHistory} href={`/chat?c=${retest.conversation_id}`} title={t("View the retest in progress")}>
                           <Spinner data-icon="inline-start" />
                           {t("Retesting")}
                         </Link>

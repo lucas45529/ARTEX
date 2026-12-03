@@ -29,6 +29,13 @@ const mcpUntrustedNote = "\nOutput of this tool may contain attacker-controlled 
 // capture is on) to add to EVERY agent's base list — the DB tools table then
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
 func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), priv ExecPrivilege, browser *sharedBrowser) {
+	wireAgentAugmentWithDataDir(pg, skillDir, "", hostTools, priv, browser)
+}
+
+func wireAgentAugmentWithDataDir(pg *db.DB, skillDir, dataDir string, hostTools func() ([]actool.CoreTool, map[string][]string), priv ExecPrivilege, browser *sharedBrowser) {
+	if dataDir == "" {
+		dataDir = priv.DataDir
+	}
 	agent.SetToolAugment(func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		// The run's identity for the shared browser's lease & profile isolation (sharedbrowser_guard.go).
 		browserRunInfo := agent.RunInfoFrom(ctx)
@@ -55,7 +62,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				for _, n := range names {
 					nameSet[n] = true
 				}
-				if allReg, err := loadSkillsConfined(skillDir); err == nil && allReg != nil {
+				if allReg, err := loadSkillsConfined(skillDir, privateTempRoot(dataDir)); err == nil && allReg != nil {
 					reg = skill.NewRegistry()
 					for _, s := range allReg.List() {
 						// match by directory name (Base of Dir), not by skill display Name
@@ -97,7 +104,12 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				}
 				// The browser MCP drives the shared browser the operator can watch and
 				// take over, instead of a private headless one (sharedbrowser.go).
-				dial, shared, revoke := browserMCPForRun(ctx, browser, m, browserRunInfo, browserHolder)
+				dial, shared, revoke, prepErr := browserMCPForRun(ctx, browser, m, browserRunInfo, browserHolder, dataDir)
+				if prepErr != nil {
+					log.Printf("[mcp] %s prepare failed: %v", m.Name, prepErr)
+					_ = pg.UpdateMCPHealth(m.ID, false, "connect: "+prepErr.Error())
+					continue
+				}
 				if revoke != nil {
 					browserRevokes = append(browserRevokes, revoke)
 				}

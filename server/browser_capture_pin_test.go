@@ -69,7 +69,7 @@ func pinFilesIn(t *testing.T, dir string) []string {
 	return out
 }
 
-// pinnedArgsOf reads the Chromium arguments out of a pin config file.
+// pinnedArgsOf reads the Chromium arguments out of a hardened pin config file.
 func pinnedArgsOf(t *testing.T, path string) []string {
 	t.Helper()
 	raw, err := os.ReadFile(path)
@@ -86,19 +86,63 @@ func pinnedArgsOf(t *testing.T, path string) []string {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatalf("pin config is not JSON: %v\n%s", err, raw)
 	}
-	// Nothing but the one launch argument: no setting that switches checking off.
 	var whole map[string]any
 	if err := json.Unmarshal(raw, &whole); err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Browser.LaunchOptions.Args) != 1 {
-		t.Fatalf("pin config carries %d launch arguments, want one: %s", len(cfg.Browser.LaunchOptions.Args), raw)
+	argsAny := make([]any, len(cfg.Browser.LaunchOptions.Args))
+	for i, a := range cfg.Browser.LaunchOptions.Args {
+		argsAny[i] = a
 	}
-	want := map[string]any{"browser": map[string]any{"launchOptions": map[string]any{"args": []any{cfg.Browser.LaunchOptions.Args[0]}}}}
+	want := map[string]any{"browser": map[string]any{"launchOptions": map[string]any{"args": argsAny}}}
 	if !reflect.DeepEqual(whole, want) {
-		t.Fatalf("pin config carries more than the pin: %s", raw)
+		t.Fatalf("pin config carries unexpected keys: %s", raw)
 	}
 	return cfg.Browser.LaunchOptions.Args
+}
+
+func assertHardenedLaunchArgs(t *testing.T, args []string, wantSPKI, wantProxyHost string) {
+	t.Helper()
+	required := []string{
+		"--disable-quic",
+		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+		"--disable-crash-reporter",
+		"--disable-breakpad",
+		"--disable-background-networking",
+		"--disable-component-update",
+		"--disable-sync",
+		"--disable-default-apps",
+		"--disable-features=" + browserDisabledFeatures,
+	}
+	if wantProxyHost != "" || isStrictPrivateEgress() {
+		required = append(required, "--host-resolver-rules="+browserHostResolverRules(wantProxyHost))
+	}
+	if wantSPKI != "" {
+		required = append(required, "--ignore-certificate-errors-spki-list="+wantSPKI)
+	}
+	have := make(map[string]int, len(args))
+	disableFeaturesCount := 0
+	for _, a := range args {
+		have[a]++
+		if strings.HasPrefix(a, "--disable-features=") {
+			disableFeaturesCount++
+		}
+	}
+	if disableFeaturesCount != 1 {
+		t.Fatalf("--disable-features count = %d, want 1 in %v", disableFeaturesCount, args)
+	}
+	for _, req := range required {
+		if have[req] == 0 {
+			t.Fatalf("missing required hardened flag %q in %v", req, args)
+		}
+	}
+	if wantSPKI == "" {
+		for _, a := range args {
+			if strings.HasPrefix(a, "--ignore-certificate-errors-spki-list=") {
+				t.Fatalf("unexpected SPKI pin %q when CA is absent", a)
+			}
+		}
+	}
 }
 
 var captureArgs = []string{"--headless", "--browser", "chromium", "--proxy-server", "http://127.0.0.1:8788"}
@@ -121,9 +165,7 @@ func TestPinCaptureCA(t *testing.T) {
 		if gotArgs := jsonStrSlice(got.Args); !reflect.DeepEqual(gotArgs, wantArgs) {
 			t.Fatalf("launch arguments\n got %q\nwant %q", gotArgs, wantArgs)
 		}
-		if pinned := pinnedArgsOf(t, path); !reflect.DeepEqual(pinned, []string{"--ignore-certificate-errors-spki-list=" + spki}) {
-			t.Fatalf("pinned %q, want the key of the capture CA %q", pinned, spki)
-		}
+		assertHardenedLaunchArgs(t, pinnedArgsOf(t, path), spki, "127.0.0.1")
 		// The executor reads the file and must not be able to change it.
 		st, err := os.Stat(path)
 		if err != nil {
@@ -178,9 +220,7 @@ func TestPinCaptureCA(t *testing.T) {
 		}
 		pinCaptureCA(row)
 		path := filepath.Join(dir, browserCapturePinFile)
-		if pinned := pinnedArgsOf(t, path); !reflect.DeepEqual(pinned, []string{"--ignore-certificate-errors-spki-list=" + second}) {
-			t.Fatalf("pinned %q after the CA changed, want %q", pinned, second)
-		}
+		assertHardenedLaunchArgs(t, pinnedArgsOf(t, path), second, "127.0.0.1")
 		if only := pinFilesIn(t, dir); !reflect.DeepEqual(only, []string{browserCapturePinFile}) {
 			t.Fatalf("files left beside the CA: %q", only)
 		}
@@ -245,7 +285,6 @@ func TestPinCaptureCA(t *testing.T) {
 		dir  string
 	}{
 		{"capture off", browserRow([]string{"--headless", "--browser", "chromium"}, map[string]string{}), dir},
-		{"a proxy without a capture CA", browserRow(captureArgs, map[string]string{}), dir},
 		{"a CA without a proxy", browserRow([]string{"--headless"}, map[string]string{"NODE_EXTRA_CA_CERTS": ca}), dir},
 		{"the operator's own --config", browserRow(append(append([]string{}, captureArgs...), "--config", "/etc/pw.json"), map[string]string{"NODE_EXTRA_CA_CERTS": ca}), dir},
 		{"the operator's own --config=", browserRow(append(append([]string{}, captureArgs...), "--config=/etc/pw.json"), map[string]string{"NODE_EXTRA_CA_CERTS": ca}), dir},
@@ -297,7 +336,25 @@ func TestBrowserMCPForRunPinsThePrivateBrowser(t *testing.T) {
 	ca := writeCaptureCA(t, dir)
 	row := browserRow(captureArgs, map[string]string{"NODE_EXTRA_CA_CERTS": ca})
 
-	dial, shared, revoke := browserMCPForRun(context.Background(), nil, row, agent.RunInfo{TaskID: 7}, "t7/auto")
+	t.Run("a proxy without a capture CA emits hardened config", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		row := browserRow([]string{"--headless", "--browser", "chromium", "--proxy-server", "socks5h://tor:9050"}, map[string]string{})
+		got, err := pinCaptureCAWithDir(row, cfgDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(cfgDir, browserCapturePinFile)
+		wantArgs := []string{"--headless", "--browser", "chromium", "--proxy-server", "socks5h://tor:9050", "--config", path}
+		if gotArgs := jsonStrSlice(got.Args); !reflect.DeepEqual(gotArgs, wantArgs) {
+			t.Fatalf("args = %q, want %q", gotArgs, wantArgs)
+		}
+		assertHardenedLaunchArgs(t, pinnedArgsOf(t, path), "", "tor")
+	})
+
+	dial, shared, revoke, err := browserMCPForRun(context.Background(), nil, row, agent.RunInfo{TaskID: 7}, "t7/auto")
+	if err != nil {
+		t.Fatalf("browserMCPForRun err = %v", err)
+	}
 	if shared || revoke != nil {
 		t.Fatalf("no shared browser: shared %v, revoke set %v", shared, revoke != nil)
 	}
@@ -307,7 +364,7 @@ func TestBrowserMCPForRunPinsThePrivateBrowser(t *testing.T) {
 	}
 
 	other := &db.MCPServer{ID: 9, Name: "notes", Transport: "stdio", Command: "notes-mcp", Args: encodeJSON([]string{"--x"})}
-	if dial, shared, revoke := browserMCPForRun(context.Background(), nil, other, agent.RunInfo{TaskID: 7}, "t7/auto"); dial != other || shared || revoke != nil {
-		t.Fatalf("another server was changed: %+v shared %v", dial, shared)
+	if dial, shared, revoke, err := browserMCPForRun(context.Background(), nil, other, agent.RunInfo{TaskID: 7}, "t7/auto"); err != nil || dial != other || shared || revoke != nil {
+		t.Fatalf("another server was changed: %+v shared %v err %v", dial, shared, err)
 	}
 }

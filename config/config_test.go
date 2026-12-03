@@ -12,7 +12,7 @@ func clearPGComponentEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"ARTEX_PG_HOST", "ARTEX_PG_PORT", "ARTEX_PG_USER", "ARTEX_PG_PASSWORD",
-		"ARTEX_PG_DBNAME", "ARTEX_PG_SSLMODE",
+		"ARTEX_PG_PASSWORD_FILE", "ARTEX_PG_DBNAME", "ARTEX_PG_SSLMODE",
 	} {
 		t.Setenv(k, "")
 	}
@@ -141,5 +141,57 @@ func TestMalformedConfigIsAnError(t *testing.T) {
 	}
 	if _, err := Load(); err == nil {
 		t.Fatal("Load: want a parse error")
+	}
+}
+
+func TestPostgresDSNPasswordFile(t *testing.T) {
+	clearPGComponentEnv(t)
+	t.Setenv("ARTEX_PG_DSN", "")
+	t.Setenv("ARTEX_CONFIG", filepath.Join(t.TempDir(), "nope.json"))
+
+	pwFile := filepath.Join(t.TempDir(), "pg_password")
+	if err := os.WriteFile(pwFile, []byte("  file-p@ss#1 \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_PG_HOST", "postgres")
+	t.Setenv("ARTEX_PG_USER", "artex")
+	t.Setenv("ARTEX_PG_DBNAME", "artex")
+	t.Setenv("ARTEX_PG_PASSWORD_FILE", pwFile)
+
+	got, _, err := PostgresDSN()
+	if err != nil {
+		t.Fatalf("PostgresDSN with password file: %v", err)
+	}
+	u, err := url.Parse(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pw, ok := u.User.Password(); !ok || pw != "file-p@ss#1" {
+		t.Fatalf("password = %q (ok=%v), want trimmed %q", pw, ok, "file-p@ss#1")
+	}
+
+	// ARTEX_PG_PASSWORD wins over ARTEX_PG_PASSWORD_FILE.
+	t.Setenv("ARTEX_PG_PASSWORD", "env-pass")
+	got, _, err = PostgresDSN()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ = url.Parse(got)
+	if pw, _ := u.User.Password(); pw != "env-pass" {
+		t.Fatalf("ARTEX_PG_PASSWORD did not take precedence, got %q", pw)
+	}
+
+	// ARTEX_PG_DSN still wins over everything.
+	t.Setenv("ARTEX_PG_DSN", "postgres://explicit/db")
+	if got, _, err := PostgresDSN(); err != nil || got != "postgres://explicit/db" {
+		t.Fatalf("ARTEX_PG_DSN precedence failed: %q err=%v", got, err)
+	}
+
+	// Missing password file fails loudly when ARTEX_PG_PASSWORD is empty.
+	t.Setenv("ARTEX_PG_DSN", "")
+	t.Setenv("ARTEX_PG_PASSWORD", "")
+	t.Setenv("ARTEX_PG_PASSWORD_FILE", filepath.Join(t.TempDir(), "missing"))
+	if _, _, err := PostgresDSN(); err == nil {
+		t.Fatal("expected error for unreadable ARTEX_PG_PASSWORD_FILE")
 	}
 }

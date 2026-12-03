@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -145,9 +146,21 @@ type studioTextProfileOption struct {
 	Format string `json:"format"`
 }
 
+func isLoopbackEndpointURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(strings.Trim(u.Hostname(), "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
 func (s *Server) studioTextProfileList(pin studioTextPin, rows []*db.LLMProfile, lookup func(int64) (*db.LLMProfile, error)) ([]studioTextProfileOption, error) {
 	out := make([]studioTextProfileOption, 0, len(rows))
 	if len(pin.digest) != sha256.Size {
+		return out, nil
+	}
+	if isStrictPrivateEgress() && !isLoopbackEndpointURL(pin.base) {
 		return out, nil
 	}
 	for _, row := range rows {
@@ -293,8 +306,13 @@ func (s *Server) serveStudioText(w http.ResponseWriter, r *http.Request, pin stu
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), studioTextTimeout)
 	defer cancel()
+	strictEgress := isStrictPrivateEgress()
+	if strictEgress && !isLoopbackEndpointURL(pin.base) {
+		writeErr(w, http.StatusForbidden, "Remote Studio text endpoints are disabled in private / strict Tor mode")
+		return
+	}
 	guard := newModelURLGuard(s)
-	_, err = guard.validateURL(ctx, pin.base, "Studio endpoint")
+	_, err = guard.validateURLWithOptions(ctx, pin.base, "Studio endpoint", strictEgress)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "The selected profile needs an explicit, permitted Studio endpoint")
 		return
@@ -304,7 +322,17 @@ func (s *Server) serveStudioText(w http.ResponseWriter, r *http.Request, pin stu
 	// recorder, task, or tool registry. Redirects and automatic retries are disabled.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: guard.blockDial}).DialContext
+	baseDial := (&net.Dialer{Timeout: 10 * time.Second, Control: guard.blockDial}).DialContext
+	dialCtx := baseDial
+	if strictEgress {
+		dialCtx = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if host, _, splitErr := net.SplitHostPort(addr); splitErr != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+				return nil, &modelURLRefusalError{msg: fmt.Sprintf("studio text: non-loopback direct dial to %s refused in strict private mode", addr)}
+			}
+			return baseDial(ctx, network, addr)
+		}
+	}
+	transport.DialContext = dialCtx
 	defer transport.CloseIdleConnections()
 	prov, err := llm.NewProvider(llm.Config{
 		Format: llm.FormatOpenAI, Model: p.Model, BaseURL: pin.base, APIKey: strings.TrimSpace(p.APIKey),

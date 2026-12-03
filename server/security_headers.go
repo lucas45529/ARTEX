@@ -8,6 +8,8 @@ import (
 
 const noStoreCacheControl = "no-store, no-cache, must-revalidate"
 
+const privateConsoleCSP = "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+
 // Security headers are split in two layers so the API and the operator console
 // each get what applies to them.
 
@@ -19,17 +21,25 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
+		private := s.isPrivateHeaders()
 		// Do not leak workspace paths and task ids to third parties.
-		h.Set("Referrer-Policy", "same-origin")
+		if private {
+			h.Set("Referrer-Policy", "no-referrer")
+		} else {
+			h.Set("Referrer-Policy", "same-origin")
+		}
 		// The API is JSON, but a proxied error page must still not be framed.
 		h.Set("X-Frame-Options", "SAMEORIGIN")
-		h.Set("Content-Security-Policy", "frame-ancestors 'self'")
+		if private && !isAPIRoute(r.URL.Path) {
+			h.Set("Content-Security-Policy", privateConsoleCSP)
+		} else {
+			h.Set("Content-Security-Policy", "frame-ancestors 'self'")
+		}
 		if s.isHTTPS(r) {
 			// Ignored by browsers over plain HTTP, so it only takes effect behind
 			// the TLS-terminating proxy this deployment is documented to use.
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
-		private := s.isPrivateHeaders()
 		if private || isAPIRoute(r.URL.Path) {
 			cw := &cacheHeaderWriter{ResponseWriter: w, force: private}
 			next.ServeHTTP(cw, r)

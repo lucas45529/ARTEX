@@ -129,6 +129,16 @@ func (s *Server) sideSnapshot(ctx context.Context, p sidequestion.Parent) (*side
 	return s.m.pg.SideSnapshot(ctx, p.Key())
 }
 
+func (s *Server) cancelAllSideRuns() []<-chan struct{} {
+	if s == nil || s.side == nil {
+		return nil
+	}
+	s.side.commands.Lock()
+	done := s.cancelSideWhere(func(sidequestion.Parent) bool { return true })
+	s.side.commands.Unlock()
+	return done
+}
+
 func (s *Server) cancelSideWhere(match func(sidequestion.Parent) bool) []<-chan struct{} {
 	if s.side == nil {
 		return nil

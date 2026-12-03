@@ -3,6 +3,9 @@
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import { httpHref, isRemoteMediaSrc } from "@/lib/http-href";
+import { isPrivateStorageSuppressed } from "@/lib/private-session";
+
 // Tailwind-styled element overrides (no typography plugin in this project, so we
 // style each element). `node` is stripped — it's not a valid DOM attribute.
 const components: Components = {
@@ -15,8 +18,29 @@ const components: Components = {
   ol: ({ node, ...p }) => <ol className="my-1 list-decimal space-y-0.5 pl-5" {...p} />,
   strong: ({ node, ...p }) => <strong className="font-semibold" {...p} />,
   a: ({ node, ...p }) => (
-    <a className="text-primary underline underline-offset-2" target="_blank" rel="noreferrer" {...p} />
+    <a className="text-primary underline underline-offset-2" {...p} target="_blank" rel="noopener noreferrer" />
   ),
+  img: ({ node, src, alt, ...p }) => {
+    if (isPrivateStorageSuppressed() && isRemoteMediaSrc(src)) {
+      const safeHref = typeof src === "string" ? httpHref(src) : undefined;
+      const label = alt || safeHref || (typeof src === "string" ? src : "") || "image";
+      if (safeHref) {
+        return (
+          <a
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-primary underline underline-offset-2"
+          >
+            {label}
+          </a>
+        );
+      }
+      return <span>{label}</span>;
+    }
+    /* biome-ignore lint/performance/noImgElement: markdown renders dynamic external/inline images */
+    return <img src={src} alt={alt ?? ""} {...p} referrerPolicy="no-referrer" />;
+  },
   hr: () => <hr className="my-2 border-border" />,
   blockquote: ({ node, ...p }) => (
     <blockquote className="my-1 border-l-2 border-border pl-2.5 text-muted-foreground" {...p} />

@@ -62,7 +62,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
-import { httpHref } from "@/lib/http-href";
+import { httpHref, isRemoteMediaSrc } from "@/lib/http-href";
+import { isPrivateStorageSuppressed } from "@/lib/private-session";
+import { usePrivateSession } from "@/lib/private-session-context";
 import { httpStatusTone } from "@/lib/status";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -615,7 +617,7 @@ export default function AssetsPage() {
                   <a
                     href={href}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="text-blue-600 hover:underline dark:text-blue-400"
                   >
                     {a.domain || a.url}
@@ -958,10 +960,12 @@ function Chips({ items, mono }: { items: string[]; mono?: boolean }) {
 }
 
 function CompanyAvatar({ name, logo }: { name: string; logo?: string }) {
+  usePrivateSession();
   const initial = (name.trim()[0] ?? "?").toUpperCase();
+  const showLogo = Boolean(logo) && !(isPrivateStorageSuppressed() && isRemoteMediaSrc(logo));
   return (
     <Avatar className="size-7 shrink-0">
-      {logo ? <AvatarImage src={logo} alt={name} /> : null}
+      {showLogo ? <AvatarImage src={logo} alt={name} referrerPolicy="no-referrer" /> : null}
       <AvatarFallback className="text-xs">{initial}</AvatarFallback>
     </Avatar>
   );

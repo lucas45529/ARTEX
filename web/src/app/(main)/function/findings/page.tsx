@@ -1079,6 +1079,7 @@ export default function FindingsPage() {
           <InputGroup className="w-full sm:w-72">
             <InputGroupInput
               type="search"
+              autoComplete="off"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               placeholder={t("Search findings")}
@@ -1380,6 +1381,7 @@ export default function FindingsPage() {
                         {group.task_id !== null && (
                           <Button size="icon-sm" variant="ghost" asChild>
                             <Link
+                              replace={privateMode || !statusKnown}
                               href={`/function/tasks/detail?id=${group.task_id}`}
                               aria-label={t("View task #{id}", { id: group.task_id })}
                             >

@@ -110,7 +110,8 @@ export function studioSelectionKey(conversationId: number) {
 }
 
 function studioStorageSuppressed(): boolean {
-  return (globalThis as { __artexStorageSuppressed?: boolean }).__artexStorageSuppressed === true;
+  const flags = globalThis as { __artexPrivateMode?: boolean; __artexStorageSuppressed?: boolean };
+  return flags.__artexPrivateMode === true || flags.__artexStorageSuppressed !== false;
 }
 
 export function getStudioSelection(conversationId: number): number | null {

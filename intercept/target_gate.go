@@ -4,11 +4,25 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
+
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func strictPrivateEgress() bool {
+	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
+}
 
 // Block codes of the gate decision. Like the codes of a target request they
 // are carried in the model-facing text of the blocked call. None of them opens
@@ -48,6 +62,9 @@ type targetStore interface {
 type dbTargetStore struct{ d *db.DB }
 
 func (s dbTargetStore) BlockRules(scope db.TargetScopeRef) ([]db.AssetInterceptRule, error) {
+	if s.d == nil {
+		return nil, nil
+	}
 	rules, err := s.d.ListAssetInterceptRules()
 	if err != nil || scope.TaskID == 0 {
 		return rules, err
@@ -60,10 +77,16 @@ func (s dbTargetStore) BlockRules(scope db.TargetScopeRef) ([]db.AssetInterceptR
 }
 
 func (s dbTargetStore) ActivePins(scope db.TargetScopeRef, host string, port int) ([]*db.TargetPin, error) {
+	if s.d == nil {
+		return nil, nil
+	}
 	return s.d.ActiveTargetPins(scope, host, port)
 }
 
 func (s dbTargetStore) Exemptions() ([]db.TargetExemption, string, error) {
+	if s.d == nil {
+		return nil, digestInput([]byte("[]")), nil
+	}
 	list, raw, err := s.d.TargetExemptions()
 	if raw == "" {
 		raw = "[]"
@@ -72,6 +95,9 @@ func (s dbTargetStore) Exemptions() ([]db.TargetExemption, string, error) {
 }
 
 func (s dbTargetStore) LogDecision(r db.TargetDecision) error {
+	if s.d == nil {
+		return nil
+	}
 	_, err := s.d.LogTargetDecision(r)
 	return err
 }
@@ -198,11 +224,9 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	proxied := i.upstreamProxy
 	toolProxy := i.toolProxy
 	i.mu.RUnlock()
-	// Behind a proxy the proxy chooses the address it connects to, so every pin
-	// is name-only for this call, whatever the pin row says: the proxy can be
-	// turned on after a pin was approved. The recording proxy, the global egress
-	// proxy and a custom tool's own proxy all count.
-	nameOnly := (proxied != nil && proxied()) || (toolProxy != nil && toolProxy(c.tool))
+	// Behind a proxy (or in private/strict-Tor mode) local DNS resolution is
+	// skipped and every pin is name-only for this call, whatever the pin row says.
+	nameOnly := strictPrivateEgress() || (proxied != nil && proxied()) || (toolProxy != nil && toolProxy(c.tool)) || (dialerFromContext(c.ctx, nil) != nil)
 
 	// Only then are the names resolved, and the rules matched on the addresses.
 	// A name the configuration exempts, or a call routed through an upstream/tool

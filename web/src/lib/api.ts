@@ -132,9 +132,30 @@ import type {
 // Combined file data per attachment upload; matches maxChatUpload in server/chatupload.go.
 const MAX_CHAT_UPLOAD_BYTES = 512 * 1024 * 1024;
 
+let ramToken: string | null = null;
+let endingSession: Promise<void> | null = null;
+
+function isPrivateMode(): boolean {
+  return (globalThis as { __artexPrivateMode?: boolean }).__artexPrivateMode === true;
+}
+
 function getToken(): string | null {
   if (typeof window === "undefined") return null;
-  return localStorage.getItem("artex_token");
+  if (isPrivateMode()) {
+    if (typeof localStorage !== "undefined") {
+      try {
+        const stored = localStorage.getItem("artex_token");
+        if (stored) {
+          ramToken = stored;
+          localStorage.removeItem("artex_token");
+        }
+      } catch {
+        // localStorage may be unavailable in test or restricted contexts.
+      }
+    }
+    return ramToken;
+  }
+  return (typeof localStorage !== "undefined" ? localStorage.getItem("artex_token") : null) ?? ramToken;
 }
 
 const SENSITIVE_LOCAL_KEYS = [
@@ -198,6 +219,7 @@ export function onUnauthorized(listener: () => void): () => void {
 }
 
 function notifyUnauthorized(): void {
+  ramToken = null;
   for (const listener of unauthorizedListeners) {
     try {
       listener();
@@ -219,25 +241,35 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 // cannot import auth.ts.
 async function endSession(): Promise<void> {
   if (typeof window === "undefined") return;
-  notifyUnauthorized();
-  if (typeof localStorage !== "undefined") {
-    localStorage.removeItem("artex_token");
-  }
-  clearSensitiveStorage();
-  try {
-    sessionStorage.setItem("artex_logged_out", "1");
-  } catch {
-    // sessionStorage may be unavailable in test or restricted contexts.
-  }
-  try {
-    await fetch("/api/auth/logout", { method: "POST", signal: AbortSignal.timeout(3000) });
-  } catch {
-    // The server was not reached, so the cookie stays in the browser. This is
-    // the 401 path: a cookie that carries the token the server just refused is
-    // refused and expired by the next API request that relies on it; any other
-    // cookie lasts until it expires or a later logout reaches the server.
-  }
-  navigateToLogin();
+  if (endingSession) return endingSession;
+  endingSession = (async () => {
+    try {
+      notifyUnauthorized();
+      if (typeof localStorage !== "undefined") {
+        localStorage.removeItem("artex_token");
+      }
+      clearSensitiveStorage();
+      if (!isPrivateMode()) {
+        try {
+          sessionStorage.setItem("artex_logged_out", "1");
+        } catch {
+          // sessionStorage may be unavailable in test or restricted contexts.
+        }
+      }
+      try {
+        await fetch("/api/auth/logout", { method: "POST", signal: AbortSignal.timeout(3000) });
+      } catch {
+        // The server was not reached, so the cookie stays in the browser. This is
+        // the 401 path: a cookie that carries the token the server just refused is
+        // refused and expired by the next API request that relies on it; any other
+        // cookie lasts until it expires or a later logout reaches the server.
+      }
+      navigateToLogin();
+    } finally {
+      endingSession = null;
+    }
+  })();
+  return endingSession;
 }
 
 // ApiError is what http() throws for a non-2xx response: the message is the
@@ -342,9 +374,18 @@ export function sseUrl(path: string): string {
 }
 
 export function openSSE(path: string): SSEStream {
-  return new SSEStream(sseUrl(path), getToken, () => {
+  const stream = new SSEStream(sseUrl(path), getToken, () => {
     void endSession();
   });
+  const origClose = typeof stream.close === "function" ? stream.close.bind(stream) : undefined;
+  const unsubscribe = onUnauthorized(() => {
+    stream.close?.();
+  });
+  stream.close = () => {
+    unsubscribe();
+    origClose?.();
+  };
+  return stream;
 }
 
 const get = <T>(p: string) => http<T>(p);

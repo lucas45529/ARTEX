@@ -72,3 +72,38 @@ func TestProxyEnvMarksOnlyTheRecordingProxy(t *testing.T) {
 	check(proxyEnv("http://127.0.0.1:8788", "/data/ca.pem"), "http://artex-pace:artex-pace@127.0.0.1:8788", "capture on")
 	check(proxyEnv("http://u:p@10.0.0.1:3128", ""), "http://u:p@10.0.0.1:3128", "capture off")
 }
+
+func TestProxyEnvNormalizesSOCKS5HAndScopedBashHygieneInPrivateMode(t *testing.T) {
+	t.Setenv("ARTEX_PRIVATE_MODE", "1")
+	env := proxyEnv("socks5://127.0.0.1:9050", "")
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "ALL_PROXY=") && kv != "ALL_PROXY=socks5h://127.0.0.1:9050" {
+			t.Fatalf("expected socks5h:// normalization in private mode, got %q", kv)
+		}
+	}
+
+	bashEnv := scopedBashEnv(env, "/tmp/run")
+	have := map[string]string{}
+	for _, kv := range bashEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			have[k] = v
+		}
+	}
+	wantHygiene := map[string]string{
+		"HISTFILE":                "/dev/null",
+		"HISTSIZE":                "0",
+		"PYTHONDONTWRITEBYTECODE": "1",
+		"LESSHISTFILE":            "-",
+		"NODE_REPL_HISTORY":       "",
+		"SQLITE_HISTORY":          "/dev/null",
+		"PYTHONHISTFILE":          "/dev/null",
+		"PSQL_HISTORY":            "/dev/null",
+		"MYSQL_HISTFILE":          "/dev/null",
+		"REDISCLI_HISTFILE":       "/dev/null",
+	}
+	for k, wv := range wantHygiene {
+		if gv, ok := have[k]; !ok || gv != wv {
+			t.Fatalf("scopedBashEnv %s = (%q, %v), want (%q, true)", k, gv, ok, wv)
+		}
+	}
+}

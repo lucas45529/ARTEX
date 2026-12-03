@@ -159,6 +159,30 @@ func TestSystemOneClient_NoCallWithoutInput(t *testing.T) {
 	}
 }
 
+func TestSystemOneClient_StrictTorFailsClosedWhenHTTPNil(t *testing.T) {
+	t.Setenv("ARTEX_TOR_STRICT", "1")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+	c := &SystemOneClient{BaseURL: "https://remote-triage.invalid/v1", APIKey: "k", Model: "decider"}
+	if _, err := c.Duplicate(context.Background(), triageCandidate(), triageExisting()); err == nil || !strings.Contains(err.Error(), "strict Tor") {
+		t.Fatalf("expected strict Tor refusal for remote BaseURL with HTTP==nil, got %v", err)
+	}
+
+	// Loopback server still works and ignores env HTTP_PROXY via quotaAwareHTTPClient("", "", "").
+	srv, _ := newTriageServer(t, map[string]any{
+		"duplicate_of": map[string]any{"type": "choice", "choice": "98", "confidence": 0.91},
+	}, http.StatusOK)
+	local := &SystemOneClient{BaseURL: srv.URL + "/v1", APIKey: "testkey", Model: "decider"}
+	ans, err := local.Duplicate(context.Background(), triageCandidate(), triageExisting())
+	if err != nil {
+		t.Fatalf("loopback triage with HTTP==nil failed in strict Tor mode: %v", err)
+	}
+	if ans.DuplicateOf != 98 {
+		t.Fatalf("DuplicateOf = %d, want 98", ans.DuplicateOf)
+	}
+}
+
 // Regression: FindingID lives in the findings table, not on the node. Building
 // candidates from nodes as they come out of the store dropped every entry
 // ("nodes=6, no usable existing findings" on a live run) and triage never fired.

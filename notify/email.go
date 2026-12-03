@@ -172,6 +172,9 @@ func emailDial(ctx context.Context, addr, host string, implicitTLS bool) (*smtp.
 	if privateModeNotifyBlocked() {
 		return nil, errors.New("outbound notifications disabled in private mode (set ARTEX_PRIVATE_ALLOW_NOTIFY=1 to allow)")
 	}
+	if err := strictTorCheckHostPort(addr); err != nil {
+		return nil, err
+	}
 	d := &net.Dialer{Timeout: emailDialTimeout, Control: blockInternalDial}
 	var conn net.Conn
 	var err error

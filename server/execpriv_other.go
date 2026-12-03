@@ -20,7 +20,24 @@ func serverIsRoot() bool { return false }
 
 func applyExecCredential(c *exec.Cmd, p ExecPrivilege) {}
 
-func agentProcessEnv(p ExecPrivilege) []string { return os.Environ() }
+func agentProcessEnv(p ExecPrivilege) []string {
+	env := withoutSecretEnv(os.Environ())
+	if isPrivateMode() {
+		env = append(env,
+			"HISTFILE=/dev/null",
+			"HISTSIZE=0",
+			"PYTHONDONTWRITEBYTECODE=1",
+			"LESSHISTFILE=-",
+			"NODE_REPL_HISTORY=",
+			"SQLITE_HISTORY=/dev/null",
+			"PYTHONHISTFILE=/dev/null",
+			"PSQL_HISTORY=/dev/null",
+			"MYSQL_HISTFILE=/dev/null",
+			"REDISCLI_HISTFILE=/dev/null",
+		)
+	}
+	return env
+}
 
 func withExecKeep(p ExecPrivilege, env map[string]string) map[string]string { return env }
 

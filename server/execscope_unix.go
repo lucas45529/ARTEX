@@ -165,9 +165,16 @@ func (p ExecPrivilege) runScopeEnv(dir string) []string {
 		return []string{envExecDeny + "=" + err.Error()}
 	}
 	if sp.Home == "" {
+		if isPrivateMode() {
+			return append([]string(nil), privateShellHygieneEnvVars...)
+		}
 		return nil
 	}
-	return []string{envExecGID + "=" + execIDString(sp.GID), envExecHome + "=" + sp.Home, envExecRun + "=1"}
+	out := []string{envExecGID + "=" + execIDString(sp.GID), envExecHome + "=" + sp.Home, envExecRun + "=1"}
+	if isPrivateMode() {
+		out = append(out, privateShellHygieneEnvVars...)
+	}
+	return out
 }
 
 // withScopeEnv adds the scope of p to the environment entries of an MCP stdio server:

@@ -71,7 +71,7 @@ function browser({ protocol = "http:", fetch } = {}) {
   return { storage, sessionMap, cookieWrites, fetches, window, document, localStorage, sessionStorage, fetch: fetchStub };
 }
 
-function loadAuth(b, { env = {}, withSessionStorage = true } = {}) {
+function loadAuth(b, { env = {}, withSessionStorage = true, privateMode = false } = {}) {
   const exports = {};
   vm.runInNewContext(authOutput, {
     exports,
@@ -83,11 +83,12 @@ function loadAuth(b, { env = {}, withSessionStorage = true } = {}) {
     fetch: b.fetch,
     AbortSignal,
     Event,
+    __artexPrivateMode: privateMode,
   });
   return exports.auth;
 }
 
-function loadApi(b, { onSSE } = {}) {
+function loadApi(b, { onSSE, privateMode = false } = {}) {
   const exports = {};
   vm.runInNewContext(apiOutput, {
     exports,
@@ -99,6 +100,7 @@ function loadApi(b, { onSSE } = {}) {
     fetch: b.fetch,
     AbortSignal,
     URLSearchParams,
+    __artexPrivateMode: privateMode,
     FormData: class {
       append() {
         // Test stub.
@@ -111,7 +113,11 @@ function loadApi(b, { onSSE } = {}) {
         return {
           SSEStream: class {
             constructor(url, getToken, unauthorized) {
-              onSSE?.({ url, getToken, unauthorized });
+              this.closed = false;
+              this.close = () => {
+                this.closed = true;
+              };
+              onSSE?.(this, { url, getToken, unauthorized });
             }
           },
         };
@@ -391,7 +397,7 @@ test("a 401 on the HAR download ends the session through the server", async () =
 test("an unauthorized event stream ends the session through the server", async () => {
   let stream;
   const b = browser();
-  const { openSSE } = loadApi(b, { onSSE: (s) => (stream = s) });
+  const { openSSE } = loadApi(b, { onSSE: (_instance, s) => (stream = s) });
   b.storage.set("artex_token", "synthetic-session");
   openSSE("/api/exploration/activity/stream");
   assert.equal(stream.getToken(), "synthetic-session");
@@ -571,4 +577,56 @@ test("all direct fetch endpoints end the session on HTTP 401", async () => {
     assert.equal(b.storage.has("artex.chat.last-conversation"), false);
     assert.equal(b.window.location.replaced, "/login");
   }
+});
+
+test("private mode keeps tokens in RAM only, absorbs injected storage, and skips artex_logged_out", async () => {
+  // 1. Pre-injected localStorage["artex_token"] (e.g. OpenCode Privat.app WebView) is absorbed
+  // into RAM and removed from localStorage as soon as private_mode=true is confirmed.
+  const b = browser({
+    fetch: async (url) => {
+      if (url === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => ({ initialized: true, private_mode: true, session_id: "priv-1" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  b.storage.set("artex_token", "injected-priv-token");
+  const auth = loadAuth(b);
+  const status = await auth.getAuthStatus();
+  assert.equal(status.private_mode, true);
+  assert.equal(b.storage.has("artex_token"), false, "artex_token must be removed from localStorage in private mode");
+  assert.equal(auth.getToken(), "injected-priv-token", "token remains accessible from RAM");
+
+  // 2. setToken in private mode stores in RAM only and never writes localStorage or sessionStorage.
+  auth.setToken("new-priv-token", { explicit: true });
+  assert.equal(b.storage.has("artex_token"), false);
+  assert.equal(auth.getToken(), "new-priv-token");
+
+  // 3. clearToken in private mode wipes RAM token and skips writing artex_logged_out.
+  await auth.clearToken();
+  assert.equal(auth.getToken(), null);
+  assert.equal(b.sessionMap.has("artex_logged_out"), false);
+
+  // 4. endSession in private mode also skips writing artex_logged_out and single-flights concurrent 401s.
+  const b401 = browser({
+    fetch: async (url) => (url === "/api/auth/logout" ? { ok: true, status: 200 } : { ok: false, status: 401, json: async () => ({}) }),
+  });
+  const instances = [];
+  const { http, openSSE } = loadApi(b401, {
+    privateMode: true,
+    onSSE: (instance) => instances.push(instance),
+  });
+  b401.storage.set("artex_token", "priv-tok-2");
+  const s1 = openSSE("/api/logs/stream");
+  const s2 = openSSE("/api/logs/stream");
+  s2.close();
+  assert.equal(s2.closed, true);
+  await Promise.all([
+    assert.rejects(http("/tasks"), /Unauthorized/),
+    assert.rejects(http("/conversations"), /Unauthorized/),
+  ]);
+  assert.equal(s1.closed, true, "open SSE stream must auto-close on 401");
+  assert.equal(logouts(b401).length, 1, "concurrent 401s must single-flight /api/auth/logout");
+  assert.equal(b401.storage.has("artex_token"), false);
+  assert.equal(b401.sessionMap.has("artex_logged_out"), false);
 });

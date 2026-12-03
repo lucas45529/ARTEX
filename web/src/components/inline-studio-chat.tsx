@@ -7,7 +7,7 @@ import { Composer } from "@/components/chat-composer";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { t } from "@/i18n";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
 import { studioProfiles, type StudioProfile, type StudioTurn } from "@/lib/studio-text";
 
 type Turns = StudioTurn[];
@@ -80,6 +80,18 @@ export function InlineStudioChat({ profile, state, onDraftChange, onSubmit, foot
     return () => profileCheck.current?.abort();
   }, [loadProfile]);
   React.useEffect(() => () => inFlight.current?.abort(), []);
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      profileCheck.current?.abort();
+      profileCheck.current = null;
+      inFlight.current?.abort();
+      inFlight.current = null;
+      setVerified(null);
+      setValidationError("");
+      setPending(null);
+      setError("");
+    });
+  }, []);
   const ready = verified !== null && verified.id === id && verified.model === model;
 
   async function send() {

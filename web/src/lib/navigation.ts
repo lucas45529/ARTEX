@@ -10,9 +10,10 @@ export function updateQuery(values: Record<string, string | null>, mode: "push" 
   if (url.href === window.location.href) return;
   // Next patches these native methods to retain its router state and update
   // useSearchParams. Do not copy private Next history flags into a new entry.
-  // In private mode, never push extra history entries carrying sensitive query IDs.
+  // In private mode or before session status is confirmed, never push extra history entries carrying sensitive query IDs.
+  const flags = globalThis as { __artexPrivateMode?: boolean; __artexStorageSuppressed?: boolean };
   const effectiveMode =
-    (globalThis as { __artexPrivateMode?: boolean }).__artexPrivateMode === true ? "replace" : mode;
+    flags.__artexPrivateMode !== false || flags.__artexStorageSuppressed !== false ? "replace" : mode;
   window.history[effectiveMode === "push" ? "pushState" : "replaceState"](null, "", url);
   window.dispatchEvent(new Event(NAVIGATION_EVENT));
 }

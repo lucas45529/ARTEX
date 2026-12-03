@@ -47,7 +47,7 @@ import type {
   InterceptRisk,
 } from "@/lib/types";
 import { formatShortDateTime } from "@/lib/format";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 import { setVisibleInterval } from "@/lib/polling";
 import { t } from "@/i18n";
 
@@ -89,7 +89,7 @@ function ApprovalOrigin({ row, detail = false }: { row: InterceptApprovalRow; de
         setLocating(true);
         try {
           await api.interceptExecution(row.id, row.conversation_id ?? undefined);
-          window.location.assign(href);
+          window.location.replace(href);
         } catch (error) {
           toast.error((error as Error).message || t("Unable to locate the corresponding execution"));
           setLocating(false);
@@ -177,10 +177,10 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
 
 function CodeBlock({ label, text, truncated = false }: { label: string; text: string; truncated?: boolean }) {
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyText(text);
+    if (ok) {
       toast.success(t("Copied"));
-    } catch {
+    } else {
       toast.error(t("Copy failed; select the content manually to copy"));
     }
   }

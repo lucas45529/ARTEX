@@ -78,6 +78,7 @@ import {
   DISCONNECT_BANNER_TEXT,
   hasPrivateSessionTransition,
   INITIAL_POLL_STATE,
+  isUnauthorizedError,
   type PollConnectionState,
   parseAuthStatus,
   recordPollFailure,
@@ -317,6 +318,7 @@ function DraftChat({
   } | null>(null);
   React.useEffect(() => {
     return onUnauthorized(() => {
+      setLlmProfileId(null);
       setInput("");
       setStudioDraft(null);
       setSending(false);
@@ -379,7 +381,7 @@ function DraftChat({
       await api.sendConversationMessage(c.id, msg);
       onStarted(c);
     } catch (e) {
-      toast.error(t("Send failed: {error}", { error: (e as Error).message }));
+      if (!isUnauthorizedError(e)) toast.error(t("Send failed: {error}", { error: (e as Error).message }));
       setSending(false);
     }
   }
@@ -397,7 +399,7 @@ function DraftChat({
       const r = await api.chatUpload("session", `conv-${c.id}`, files);
       onStarted(c, { input, attachments: r.attachments });
     } catch (e) {
-      toast.error(t("Upload failed: {error}", { error: (e as Error).message }));
+      if (!isUnauthorizedError(e)) toast.error(t("Upload failed: {error}", { error: (e as Error).message }));
       setUploading(false);
     }
   }
@@ -527,6 +529,7 @@ function ChatView({
   onDraftChange,
   profileChanging,
   privateMode,
+  statusKnown,
   disconnected,
   onConnectionLost,
   onPollSuccess,
@@ -543,11 +546,13 @@ function ChatView({
   onDraftChange: (draft: AgentComposerState) => void;
   profileChanging: boolean;
   privateMode: boolean;
+  statusKnown: boolean;
   disconnected: boolean;
   onConnectionLost: () => void;
   onPollSuccess: () => void;
   onWipeAndLogout: () => void;
 }) {
+  const connectionReporter = usePrivateSessionConnection();
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
   const [messages, setMessages] = React.useState<Activity[]>([]);
   const [running, setRunning] = React.useState(false);
@@ -577,6 +582,15 @@ function ChatView({
     setInput("");
     setAttachments([]);
     setRunning(false);
+    setSending(false);
+    setStopping(false);
+    setUploading(false);
+    setHasMore(false);
+    setHistoryLoaded(false);
+    cursorRef.current = 0;
+    earliestRef.current = 0;
+    hasMoreRef.current = false;
+    loadingMoreRef.current = false;
   }, []);
 
   React.useEffect(() => {
@@ -627,6 +641,7 @@ function ChatView({
       })
       .catch((error) => {
         if (!live) return;
+        connectionReporter.reportFailure(error);
         const transition = recordPollFailure(pollStateRef.current, error, privateMode);
         pollStateRef.current = transition.state;
         if (transition.shouldWipeAndLogout) {
@@ -645,7 +660,7 @@ function ChatView({
     return () => {
       live = false;
     };
-  }, [conv.id, privateMode, clearLocalViewState, onConnectionLost, onPollSuccess, onWipeAndLogout]);
+  }, [conv.id, privateMode, clearLocalViewState, connectionReporter, onConnectionLost, onPollSuccess, onWipeAndLogout]);
 
   // A trigger or another tab may start a turn while this conversation is open.
   // A false list snapshot must not stop the tail before its final messages load.
@@ -680,6 +695,7 @@ function ChatView({
       })
       .catch((error) => {
         if (!live) return;
+        connectionReporter.reportFailure(error);
         const transition = recordPollFailure(pollStateRef.current, error, privateMode);
         pollStateRef.current = transition.state;
         if (transition.shouldWipeAndLogout) {
@@ -695,7 +711,7 @@ function ChatView({
     return () => {
       live = false;
     };
-  }, [disconnected, conv.id, conv.running, privateMode, clearLocalViewState, onConnectionLost, onPollSuccess, onTitleMaybeChanged, onWipeAndLogout]);
+  }, [disconnected, conv.id, conv.running, privateMode, clearLocalViewState, connectionReporter, onConnectionLost, onPollSuccess, onTitleMaybeChanged, onWipeAndLogout]);
 
   // poll while a turn is running: pull new steps after the cursor.
   React.useEffect(() => {
@@ -718,6 +734,7 @@ function ChatView({
         if (!r.running) onTitleMaybeChanged(); // first-turn auto-title landed
       } catch (error) {
         if (!live) return;
+        connectionReporter.reportFailure(error);
         const transition = recordPollFailure(pollStateRef.current, error, privateMode);
         pollStateRef.current = transition.state;
         if (transition.shouldWipeAndLogout) {
@@ -741,7 +758,7 @@ function ChatView({
       live = false;
       clearTimeout(timer);
     };
-  }, [running, conv.id, privateMode, clearLocalViewState, onConnectionLost, onPollSuccess, onTitleMaybeChanged, onWipeAndLogout]);
+  }, [running, conv.id, privateMode, clearLocalViewState, connectionReporter, onConnectionLost, onPollSuccess, onTitleMaybeChanged, onWipeAndLogout]);
 
   const loadFocusPage = React.useCallback((before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE), [conv.id]);
   const mergeFocusPage = React.useCallback((page: { items: Activity[]; hasMore: boolean }) => {
@@ -896,7 +913,7 @@ function ChatView({
     }
   }
 
-  const hideTranscript = shouldHidePrivateContent(privateMode, disconnected);
+  const hideTranscript = shouldHidePrivateContent(privateMode, disconnected) || (!statusKnown && disconnected);
 
   return (
     <SideQuestionWorkspace side={side} label={agent?.name ?? conv.agent_key} composerLayout="inline">
@@ -999,6 +1016,12 @@ function SelectedChat({ retryProfiles, studioDrafts, agentDrafts, profileVersion
   }, [agentDrafts, conv.id]);
   const [override, setOverride] = React.useState<number | null>(() => getStudioSelection(conv.id));
   const [saving, setSaving] = React.useState(false);
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      setOverride(null);
+      setSaving(false);
+    });
+  }, []);
   const agent = agents.find((item) => item.key === conv.agent_key);
   const selected = conversationProfileSelection(profiles, conv.llm_profile_id, override, conv.agent_key);
   const resolved = chatProfileRoute(profiles, selected, agent);
@@ -1049,7 +1072,8 @@ function SelectedChat({ retryProfiles, studioDrafts, agentDrafts, profileVersion
       onChange={(id) => { void changeProfile(id); }} />;
     if (route.mode === "unavailable") return <UnavailableProfile footer={footer(false)} retry={retryProfiles} />;
     const role = studioChatRole(conv.agent_key);
-    const hideStudioTranscript = shouldHidePrivateContent(props.privateMode, props.disconnected);
+    const hideStudioTranscript =
+      shouldHidePrivateContent(props.privateMode, props.disconnected) || (!props.statusKnown && props.disconnected);
     return <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" inert={saving}>
       <div className={cn("contents", hideStudioTranscript && "invisible select-none")} aria-hidden={hideStudioTranscript || undefined}>
         <SavedStudioChat id={conv.id} role={role} onFirstExchangeSaved={props.onTitleMaybeChanged}
@@ -1352,8 +1376,17 @@ export default function ChatPage() {
   >({});
 
   const clearAllChatState = React.useCallback(() => {
+    setAgents([]);
+    setProfiles([]);
     setConvs([]);
     setConvsLoaded(false);
+    setAgentFilter(null);
+    setRenamingId(null);
+    setRenameText("");
+    setSelectionMode(false);
+    setBulkDeleteOpen(false);
+    setBulkDeleting(false);
+    setCollapsedAgents(new Set());
     setPendingByConv({});
     setSelectedConversationIds(new Set());
     setDraftGeneration((current) => current + 1);
@@ -1896,6 +1929,7 @@ export default function ChatPage() {
               profileVersions={profileVersions.current}
               retryProfiles={reloadProfiles}
               privateMode={privateMode}
+              statusKnown={statusKnown}
               disconnected={disconnected}
               onConnectionLost={handleChatConnectionLost}
               onPollSuccess={handleChatPollSuccess}

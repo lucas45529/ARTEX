@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
+import { setPrivateSessionRuntime } from "@/lib/private-session";
 
 export default function SetupPage() {
   const router = useRouter();
@@ -26,8 +27,14 @@ export default function SetupPage() {
   useEffect(() => {
     api
       .authStatus()
-      .then(({ initialized }) => {
-        if (initialized) router.replace("/login");
+      .then((status) => {
+        setPrivateSessionRuntime({
+          privateMode: status.private_mode === true,
+          sessionId: status.session_id ?? null,
+          statusKnown: true,
+          disconnected: false,
+        });
+        if (status.initialized) router.replace("/login");
       })
       .catch((err) => {
         setError(err instanceof Error ? err.message : t("Unable to connect to the backend service"));

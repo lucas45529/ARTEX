@@ -54,6 +54,37 @@ func privateModeNotifyBlocked() bool {
 	return (envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")) && !envBool("ARTEX_PRIVATE_ALLOW_NOTIFY")
 }
 
+func strictTorNotifyHostAllowed(host string) bool {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if h == "" {
+		return false
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func strictTorCheckURL(rawURL string) error {
+	if !envBool("ARTEX_TOR_STRICT") {
+		return nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !strictTorNotifyHostAllowed(u.Hostname()) {
+		return errors.New("outbound clearnet notifications are disabled in strict Tor mode (ARTEX_TOR_STRICT=1)")
+	}
+	return nil
+}
+
+func strictTorCheckHostPort(addr string) error {
+	if !envBool("ARTEX_TOR_STRICT") {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || !strictTorNotifyHostAllowed(host) {
+		return errors.New("outbound clearnet notifications are disabled in strict Tor mode (ARTEX_TOR_STRICT=1)")
+	}
+	return nil
+}
+
 // isBlockedDialIP reports whether the target IP belongs to the ranges "not
 // allowed for delivery by default".
 //
@@ -122,6 +153,9 @@ var notifyTransport = func() *http.Transport {
 		if privateModeNotifyBlocked() {
 			return nil, errors.New("outbound notifications disabled in private mode (set ARTEX_PRIVATE_ALLOW_NOTIFY=1 to allow)")
 		}
+		if err := strictTorCheckHostPort(addr); err != nil {
+			return nil, err
+		}
 		return baseDial(ctx, network, addr)
 	}
 	return clone
@@ -169,9 +203,12 @@ const respBodyLimit = 8 << 10
 // Error classification is a core responsibility of this function: network-layer
 // failures and 5xx/408/429 are "retryable"; the remaining 4xx are "permanent
 // failures" — retrying a 403 just logs the same error 3 times.
-func doJSON(ctx context.Context, method, url string, headers map[string]string, payload any) ([]byte, error) {
+func doJSON(ctx context.Context, method, rawURL string, headers map[string]string, payload any) ([]byte, error) {
 	if privateModeNotifyBlocked() {
 		return nil, Permanent(errors.New("outbound notifications disabled in private mode (set ARTEX_PRIVATE_ALLOW_NOTIFY=1 to allow)"))
+	}
+	if err := strictTorCheckURL(rawURL); err != nil {
+		return nil, Permanent(err)
 	}
 	var body io.Reader
 	if payload != nil {
@@ -183,12 +220,12 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 		}
 		body = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
 		// Invalid URL — most likely the user mistyped the address; a permanent
 		// failure. err must not be passed through here either: url.Parse's error
 		// text contains the full address.
-		return nil, Permanent(fmt.Errorf("invalid request URL: %s", redactRequestTarget(url)))
+		return nil, Permanent(fmt.Errorf("invalid request URL: %s", redactRequestTarget(rawURL)))
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
@@ -326,10 +363,24 @@ func redactURLsInText(s string) string {
 // NewGuardedClient returns a client with the delivery dial guard and redirect
 // policy and its own timeout. Long polling needs a timeout longer than the
 // 15 seconds a delivery gets.
+type torStrictNotifyTransport struct{ base http.RoundTripper }
+
+func (t torStrictNotifyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if privateModeNotifyBlocked() {
+		return nil, errors.New("outbound notifications disabled in private mode (set ARTEX_PRIVATE_ALLOW_NOTIFY=1 to allow)")
+	}
+	if r != nil && r.URL != nil {
+		if err := strictTorCheckURL(r.URL.String()); err != nil {
+			return nil, err
+		}
+	}
+	return t.base.RoundTrip(r)
+}
+
 func NewGuardedClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:       timeout,
-		Transport:     notifyTransport,
+		Transport:     torStrictNotifyTransport{base: notifyTransport},
 		CheckRedirect: httpClient.CheckRedirect,
 	}
 }

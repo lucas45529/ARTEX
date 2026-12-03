@@ -2,6 +2,25 @@ const TOKEN_KEY = "artex_token";
 const LOGGED_OUT_KEY = "artex_logged_out";
 export const SESSION_CLEARED_EVENT = "artex:session-cleared";
 
+let ramToken: string | null = null;
+
+function isPrivateMode(): boolean {
+  return (globalThis as { __artexPrivateMode?: boolean }).__artexPrivateMode === true;
+}
+
+function absorbPrivateTokenFromStorage(): void {
+  if (!isPrivateMode() || typeof localStorage === "undefined") return;
+  try {
+    const stored = localStorage.getItem(TOKEN_KEY);
+    if (stored) {
+      ramToken = stored;
+      localStorage.removeItem(TOKEN_KEY);
+    }
+  } catch {
+    // localStorage may be unavailable in test or restricted contexts.
+  }
+}
+
 const SENSITIVE_LOCAL_KEYS = [
   "artex.chat.last-conversation",
   "artex.chat.collapsed-agents",
@@ -42,15 +61,33 @@ export interface CurrentUser {
 export const auth = {
   getToken(): string | null {
     if (typeof window === "undefined") return null;
+    if (isPrivateMode()) {
+      absorbPrivateTokenFromStorage();
+      return ramToken ?? (process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null);
+    }
+    const stored = typeof localStorage !== "undefined" ? localStorage.getItem(TOKEN_KEY) : null;
     // Mock demo: no real login; return a fake token so the route guard allows going straight into the main UI.
-    return localStorage.getItem(TOKEN_KEY) ?? (process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null);
+    return stored ?? ramToken ?? (process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null);
   },
 
   // The session cookie (for the Next.js route guard and plain navigations) is
   // set by the server as HttpOnly on login and init; a script never writes it.
   // Only explicit interactive form login/setup clears the logged-out flag so
   // external auto-login scripts (e.g. WKWebView) cannot override an explicit logout.
+  // In private mode, the bearer token stays in module-scoped RAM only.
   setToken(token: string, options?: { explicit?: boolean }): void {
+    if (isPrivateMode()) {
+      ramToken = token;
+      if (typeof localStorage !== "undefined") {
+        try {
+          localStorage.removeItem(TOKEN_KEY);
+        } catch {
+          // localStorage may be unavailable in test or restricted contexts.
+        }
+      }
+      return;
+    }
+    ramToken = null;
     localStorage.setItem(TOKEN_KEY, token);
     if (options?.explicit) {
       try {
@@ -91,14 +128,17 @@ export const auth = {
   // HttpOnly cookie, which a script cannot remove itself. Settles even when
   // the server cannot be reached or does not answer in time.
   async clearToken(): Promise<void> {
+    ramToken = null;
     if (typeof localStorage !== "undefined") {
       localStorage.removeItem(TOKEN_KEY);
     }
     this.clearClientStorage();
-    try {
-      sessionStorage.setItem(LOGGED_OUT_KEY, "1");
-    } catch {
-      // sessionStorage may be unavailable in test or restricted contexts.
+    if (!isPrivateMode()) {
+      try {
+        sessionStorage.setItem(LOGGED_OUT_KEY, "1");
+      } catch {
+        // sessionStorage may be unavailable in test or restricted contexts.
+      }
     }
     if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
       try {
@@ -139,7 +179,12 @@ export const auth = {
       if (!r.ok) return null;
       const data: unknown = await r.json();
       if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-      return data as AuthStatus;
+      const status = data as AuthStatus;
+      (globalThis as { __artexPrivateMode?: boolean }).__artexPrivateMode = status.private_mode === true;
+      if (status.private_mode === true) {
+        absorbPrivateTokenFromStorage();
+      }
+      return status;
     } catch (error) {
       if (error && typeof error === "object" && (error as { status?: unknown }).status === 401) {
         throw error;

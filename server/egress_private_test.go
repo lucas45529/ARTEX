@@ -2,12 +2,17 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -147,5 +152,118 @@ func TestLLMModelsAnthropicFallbackSkipsLocalDNSAndStrictTorFailsClosed(t *testi
 	errMsg, _ := strictResp["error"].(string)
 	if !strings.Contains(errMsg, "proxy required in strict Tor mode") {
 		t.Fatalf("strict Tor without proxy error = %q, want proxy required refusal (full resp=%v)", errMsg, strictResp)
+	}
+}
+
+func startCaptureSOCKS5HServer(t *testing.T) (addr string, atyp *atomic.Int32, gotHost *string, gotPort *uint16, mu *sync.Mutex) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var a atomic.Int32
+	var h string
+	var p uint16
+	var m sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+				var greet [2]byte
+				if _, err := io.ReadFull(conn, greet[:]); err != nil {
+					return
+				}
+				methods := make([]byte, greet[1])
+				if _, err := io.ReadFull(conn, methods); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00})
+				var hdr [4]byte
+				if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+					return
+				}
+				a.Store(int32(hdr[3]))
+				if hdr[3] == 0x03 {
+					var l [1]byte
+					_, _ = io.ReadFull(conn, l[:])
+					b := make([]byte, l[0])
+					_, _ = io.ReadFull(conn, b)
+					var pb [2]byte
+					_, _ = io.ReadFull(conn, pb[:])
+					m.Lock()
+					h = string(b)
+					p = binary.BigEndian.Uint16(pb[:])
+					m.Unlock()
+				}
+				_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), &a, &h, &p, &m
+}
+
+func TestPGListModelsAndTriageSOCKS5hATYP03(t *testing.T) {
+	socksAddr, atyp, gotHost, gotPort, mu := startCaptureSOCKS5HServer(t)
+	t.Setenv(LLMPrivateEndpointsEnv, socksAddr)
+
+	var lookupCalls atomic.Int32
+	s := &Server{
+		modelLookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			lookupCalls.Add(1)
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+	}
+
+	_ = postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
+		"provider": "openai",
+		"base_url": "http://api.hidden-models.example:8080/v1",
+		"proxy":    "socks5h://" + socksAddr,
+		"api_key":  "sk-test",
+	})
+	if lookupCalls.Load() != 0 {
+		t.Fatalf("modelLookupIP called %d times, want 0", lookupCalls.Load())
+	}
+	if atyp.Load() != 0x03 {
+		t.Fatalf("SOCKS5 ATYP = 0x%02x, want 0x03 (domain name)", atyp.Load())
+	}
+	mu.Lock()
+	h, p := *gotHost, *gotPort
+	mu.Unlock()
+	if h != "api.hidden-models.example" || p != 8080 {
+		t.Fatalf("SOCKS5h destination = %s:%d, want api.hidden-models.example:8080", h, p)
+	}
+
+	// Triage client also forwards domain via SOCKS5h ATYP=0x03 with zero local DNS,
+	// and fails closed without a proxy under ARTEX_TOR_STRICT=1.
+	atyp.Store(0)
+	cl := s.triageHTTPClient("http://triage-hidden.example:9000/v1", "socks5h://"+socksAddr)
+	if cl == nil {
+		t.Fatal("expected non-nil triageHTTPClient with socks5h proxy")
+	}
+	_, _ = cl.Get("http://triage-hidden.example:9000/v1/systemone")
+	if lookupCalls.Load() != 0 {
+		t.Fatalf("triage triggered %d local DNS lookups, want 0", lookupCalls.Load())
+	}
+	if atyp.Load() != 0x03 {
+		t.Fatalf("triage SOCKS5 ATYP = 0x%02x, want 0x03", atyp.Load())
+	}
+
+	t.Setenv("ARTEX_TOR_STRICT", "1")
+	strictCl := s.triageHTTPClient("https://api.public.example/v1", "")
+	if strictCl == nil {
+		t.Fatal("expected guarded triage client (loopback-only dialer) with skipDNS=true")
+	}
+	if lookupCalls.Load() != 0 {
+		t.Fatalf("strict Tor triage validation called DNS %d times, want 0", lookupCalls.Load())
+	}
+	if _, err := strictCl.Get("https://api.public.example/v1/systemone"); err == nil {
+		t.Fatal("expected strict Tor triage client without proxy to refuse remote clearnet dial")
 	}
 }

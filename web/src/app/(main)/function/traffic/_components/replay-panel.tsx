@@ -143,6 +143,7 @@ export function ReplayPanel({
       <div className="flex gap-2">
         <Input
           aria-label={t("Method")}
+          autoComplete="off"
           lang="en"
           className="w-32 font-mono uppercase"
           list={methodListId}
@@ -156,6 +157,7 @@ export function ReplayPanel({
         </datalist>
         <Input
           aria-label="URL"
+          autoComplete="off"
           className="flex-1 font-mono"
           value={form.url}
           onChange={(e) => update({ url: e.target.value })}
@@ -184,6 +186,7 @@ export function ReplayPanel({
           <div key={row.key} className="flex items-center gap-2">
             <Input
               aria-label={t("Header name")}
+              autoComplete="off"
               className={cn("w-48 font-mono text-xs", ignored.has(row.name.trim().toLowerCase()) && "line-through")}
               placeholder={t("Name")}
               value={row.name}
@@ -191,6 +194,7 @@ export function ReplayPanel({
             />
             <Input
               aria-label={t("Header value")}
+              autoComplete="off"
               className="flex-1 font-mono text-xs"
               placeholder={t("Value")}
               value={row.value}
@@ -221,6 +225,7 @@ export function ReplayPanel({
           <>
             <Textarea
               aria-label={t("Body")}
+              autoComplete="off"
               className="font-mono text-xs"
               value={form.body}
               onChange={(e) => update({ body: e.target.value })}

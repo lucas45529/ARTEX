@@ -151,22 +151,28 @@ func (t *sharedBrowserTool) AcceptsRawInput() bool {
 // isolated task/session profile, issues a per-run authenticated CDP proxy token,
 // and returns a copy of the MCP row pointed at that authenticated endpoint plus
 // a revoke callback for cleanup. ok is false when the browser could not start.
-func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPServer, ri agent.RunInfo, holder string) (*db.MCPServer, bool, func()) {
+func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPServer, ri agent.RunInfo, holder string) (*db.MCPServer, bool, func(), error) {
 	args := jsonStrSlice(m.Args)
 	proxy, caCertPath := browserMCPProxy(args, jsonStrMap(m.Env))
 	scope := browserProfileScope(ri)
 	if err := b.Ensure(ctx, scope, proxy, caCertPath, holder); err != nil {
+		if isStrictPrivateEgress() {
+			return nil, false, nil, err
+		}
 		logSharedBrowserFallback(err)
-		return m, false, nil
+		return m, false, nil, err
 	}
 	endpoint, revoke, err := b.IssueMCPEndpoint(holder)
 	if err != nil {
+		if isStrictPrivateEgress() {
+			return nil, false, nil, err
+		}
 		logSharedBrowserFallback(err)
-		return m, false, nil
+		return m, false, nil, err
 	}
 	cp := *m
 	cp.Args = encodeJSON(sharedBrowserMCPArgs(args, endpoint))
-	return &cp, true, revoke
+	return &cp, true, revoke, nil
 }
 
 // logSharedBrowserFallback logs a failed shared-browser start once per distinct

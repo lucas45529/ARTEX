@@ -680,9 +680,14 @@ func (s *socks5Server) dialTarget(host string, port int, targetAddr string) (net
 		defer dialCancel()
 		if s.t != nil {
 			if u := s.t.upstream.Load(); u != nil {
-				switch u.Scheme {
+				switch strings.ToLower(u.Scheme) {
 				case "socks5", "socks5h":
-					return dialSOCKS5(dialCtx, u, "tcp", targetAddr)
+					if err := s.t.checkDest(dialCtx, host, port, false); err != nil {
+						return nil, err
+					}
+					dialCtx = intercept.WithDialer(dialCtx, func(ctx context.Context, network, addr string) (net.Conn, error) {
+						return dialSOCKS5(ctx, u, network, addr)
+					})
 				default:
 					if strictPrivateEgress() {
 						return nil, fmt.Errorf("traffic/socks5: upstream scheme %q unsupported for raw SOCKS5 in private mode", u.Scheme)

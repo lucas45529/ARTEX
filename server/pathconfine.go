@@ -219,10 +219,22 @@ func resolveSkillFile(skillDir, name, relFile string) (skillExists bool, cp conf
 	return true, fileCP, nil
 }
 
+func privateTempRoot(dataDir string) string {
+	if !isPrivateMode() || strings.TrimSpace(dataDir) == "" {
+		return ""
+	}
+	tmpRoot := filepath.Join(dataDir, ".tmp")
+	if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
+		return ""
+	}
+	_ = os.Chmod(tmpRoot, 0o700)
+	return tmpRoot
+}
+
 // loadSkillsConfined loads skills from dir using skill.LoadDir while refusing
 // to follow symlinks whose real target leaves dir (or leaves its skill
 // subdirectory for <dir>/<name>/SKILL.md).
-func loadSkillsConfined(dir string) (*skill.Registry, error) {
+func loadSkillsConfined(dir string, tmpRoots ...string) (*skill.Registry, error) {
 	realRoot, err := resolveRealRoot(dir)
 	if err != nil {
 		return nil, err
@@ -295,7 +307,11 @@ func loadSkillsConfined(dir string) (*skill.Registry, error) {
 	if len(safe) == 0 {
 		return skill.NewRegistry(), nil
 	}
-	tmp, err := os.MkdirTemp("", "artex-skills-*")
+	tmpRoot := ""
+	if len(tmpRoots) > 0 {
+		tmpRoot = strings.TrimSpace(tmpRoots[0])
+	}
+	tmp, err := os.MkdirTemp(tmpRoot, "artex-skills-*")
 	if err != nil {
 		return nil, err
 	}

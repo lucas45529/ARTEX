@@ -943,6 +943,8 @@ var shellEnvDefaultNames = nameSet(
 	"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
 	"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY",
 	"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
+	"HISTFILE", "HISTSIZE", "PYTHONDONTWRITEBYTECODE", "LESSHISTFILE", "NODE_REPL_HISTORY",
+	"SQLITE_HISTORY", "PYTHONHISTFILE", "PSQL_HISTORY", "MYSQL_HISTFILE", "REDISCLI_HISTFILE",
 )
 
 // publishShellEnvDefault records env, the proxy and CA trust entries the agents are
@@ -1056,8 +1058,17 @@ func enterExecutor(uid, gid int) error {
 		return fmt.Errorf("no_new_privs must be set before the executor identity is applied: %w", err)
 	}
 	if os.Getuid() != uid || os.Getgid() != gid {
+		privMode := isPrivateMode()
 		if err := sealExecutorEnv(); err != nil {
 			return err
+		}
+		if privMode {
+			for _, kv := range privateShellHygieneEnvVars {
+				k, v, _ := strings.Cut(kv, "=")
+				if err := os.Setenv(k, v); err != nil {
+					return err
+				}
+			}
 		}
 		for _, kv := range execHomeEnv() {
 			k, v, _ := strings.Cut(kv, "=")

@@ -90,6 +90,9 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			"instructions": strParam("Markdown body instructions (optional)"),
 		}, "name", "description"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if s.skillMutationBlockedInPrivate() {
+				return actool.Errorf("skill modifications outside private data directory are disabled in private mode"), nil
+			}
 			var a struct{ Name, Description, Instructions string }
 			_ = json.Unmarshal(in, &a)
 			if !validSkillName(a.Name) {
@@ -136,6 +139,9 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 			"content": strParam("full file content"),
 		}, "name", "content"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if s.skillMutationBlockedInPrivate() {
+				return actool.Errorf("skill modifications outside private data directory are disabled in private mode"), nil
+			}
 			var a struct{ Name, File, Content string }
 			_ = json.Unmarshal(in, &a)
 			if !validSkillName(a.Name) {

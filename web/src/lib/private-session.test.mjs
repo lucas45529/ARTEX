@@ -50,8 +50,8 @@ test("formatShortSessionId and formatPrivateSessionBanner produce expected Germa
   assert.equal(formatShortSessionId(null), "");
   assert.equal(formatShortSessionId("abcdef123456"), "abcdef12");
   assert.equal(formatShortSessionId("abc"), "abc");
-  assert.equal(formatPrivateSessionBanner(null), "ANONYM · NUR RAM");
-  assert.equal(formatPrivateSessionBanner("abcdef123456"), "ANONYM · NUR RAM · Sitzung #abcdef12");
+  assert.equal(formatPrivateSessionBanner(null), "ANONYM · VM-RAM");
+  assert.equal(formatPrivateSessionBanner("abcdef123456"), "ANONYM · VM-RAM · Sitzung #abcdef12");
 });
 
 test("conversationReactKey isolates conversation IDs across sessions", () => {
@@ -140,6 +140,7 @@ test("hasPrivateSessionTransition detects work <-> private mode changes and sess
 });
 
 test("runtime privacy flags suppress storage until confirmed work mode and always in private mode", () => {
+  assert.equal(globalThis.__artexStorageSuppressed, true);
   resetPrivateSessionRuntime();
   assert.equal(isPrivateModeActive(), false);
   assert.equal(isPrivateStorageSuppressed(), true);

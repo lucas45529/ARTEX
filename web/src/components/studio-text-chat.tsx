@@ -7,7 +7,7 @@ import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
-import { api } from "@/lib/api";
+import { api, onUnauthorized } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { preferredStudioProfile, studioProfiles, studioContext, type StudioMessage, type StudioProfile } from "@/lib/studio-text";
 
@@ -67,6 +67,23 @@ export function StudioTextChat({ selected, initial, onEdit }: {
       inFlight.current = null;
     };
   }, [loadProfiles]);
+
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      profileRequest.current?.abort();
+      profileRequest.current = null;
+      inFlight.current?.abort();
+      inFlight.current = null;
+      setProfiles(null);
+      setProfileId("");
+      setProfileError("");
+      setTurns([]);
+      setDraft("");
+      setPending(false);
+      setSendError("");
+      setOmitted(0);
+    });
+  }, []);
 
   React.useEffect(() => {
     if (turns.length) latest.current?.scrollIntoView({ block: "nearest" });
@@ -151,7 +168,7 @@ export function StudioTextChat({ selected, initial, onEdit }: {
       </div>
       <form onSubmit={(event) => { void send(event); }} className="space-y-2">
         <label htmlFor="studio-text-input" className="text-sm font-medium">{t("User message")}</label>
-        <Textarea id="studio-text-input" value={draft} disabled={pending || !profileId}
+        <Textarea id="studio-text-input" autoComplete="off" value={draft} disabled={pending || !profileId}
           onKeyDown={(event) => {
             if (!shouldSubmitOnKey(event, sendMode)) return;
             event.preventDefault();

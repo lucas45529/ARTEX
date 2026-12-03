@@ -13,6 +13,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
+import { usePrivateSession } from "@/lib/private-session-context";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus } from "@/lib/types";
@@ -46,10 +47,12 @@ function Row({
   f,
   contextTaskId,
   onStatus,
+  replaceHistory,
 }: {
   f: Finding;
   contextTaskId: string;
   onStatus: (f: Finding, next: FindingStatus) => void;
+  replaceHistory: boolean;
 }) {
   const [open, setOpen] = React.useState(false);
   return (
@@ -114,6 +117,7 @@ function Row({
         </span>
         {f.finding_id && (
           <Link
+            replace={replaceHistory}
             href={
               f.inherited
                 ? `/function/findings/detail?id=${f.finding_id}&context_task=${contextTaskId}&from_task=${contextTaskId}`
@@ -140,6 +144,8 @@ function Row({
 }
 
 export function FindingsTab({ taskId }: { taskId: string }) {
+  const { privateMode, statusKnown } = usePrivateSession();
+  const replaceHistory = privateMode || !statusKnown;
   const [findings, setFindings] = React.useState<Finding[]>([]);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     FINDING_SORT_PREFERENCE_KEY,
@@ -218,7 +224,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
           </button>
         </div>
         {items.map((f) => (
-          <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} />
+          <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} replaceHistory={replaceHistory} />
         ))}
         {items.length === 0 && (
           <p className="px-4 py-8 text-center text-sm text-muted-foreground">{t("No confirmed findings yet for this task or its directly linked tasks.")}</p>

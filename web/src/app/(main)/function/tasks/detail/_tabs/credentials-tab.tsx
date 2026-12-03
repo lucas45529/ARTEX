@@ -119,18 +119,21 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
           </div>
         )}
         <div className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
-          <Input placeholder={t("domain (e.g. target.example.com)")} value={domain} onChange={(e) => setDomain(e.target.value)} />
-          <Input placeholder={t("email or username")} value={username} onChange={(e) => setUsername(e.target.value)} />
+          <Input autoComplete="off" placeholder={t("domain (e.g. target.example.com)")} value={domain} onChange={(e) => setDomain(e.target.value)} />
+          <Input autoComplete="off" placeholder={t("email or username")} value={username} onChange={(e) => setUsername(e.target.value)} />
           <Input
             placeholder={t("password (empty = agent generates)")}
-            type="text"
+            type="password"
+            autoComplete="new-password"
+            data-1p-ignore="true"
+            data-lpignore="true"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
           />
           <Button variant="outline" disabled={adding || !domain.trim() || !username.trim()} onClick={add}>
             <PlusIcon /> {t("Add")}
           </Button>
-          <Input className="sm:col-span-4" placeholder={t("note (optional, e.g. program alias account)")} value={note} onChange={(e) => setNote(e.target.value)} />
+          <Input autoComplete="off" className="sm:col-span-4" placeholder={t("note (optional, e.g. program alias account)")} value={note} onChange={(e) => setNote(e.target.value)} />
         </div>
       </CardContent>
     </Card>

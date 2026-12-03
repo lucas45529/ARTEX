@@ -4,11 +4,13 @@ import type { ReactNode } from "react";
 import * as React from "react";
 
 import { ShieldCheck } from "lucide-react";
+import { toast } from "sonner";
 
 import { AppSidebar } from "@/app/(main)/_components/sidebar/app-sidebar";
 import { PrivateDisconnectOverlay } from "@/components/private-disconnect-overlay";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { clearRecordHistoryCache } from "@/hooks/use-record-history";
+import { api, onUnauthorized } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { getClientCookie } from "@/lib/cookie.client";
 import { MOCK } from "@/lib/mock/enabled";
@@ -77,11 +79,23 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
   const wipeAndLogout = React.useCallback(async () => {
     if (wipingRef.current) return;
     wipingRef.current = true;
+    setAuthed(false);
+    toast.dismiss();
     clearRecordHistoryCache();
     resetCompanyStore();
     resetPrivateSessionRuntime();
     await auth.clearToken();
     window.location.replace("/login");
+  }, []);
+
+  React.useEffect(() => {
+    return onUnauthorized(() => {
+      setAuthed(false);
+      toast.dismiss();
+      clearRecordHistoryCache();
+      resetCompanyStore();
+      resetPrivateSessionRuntime();
+    });
   }, []);
 
   const applyAuthStatus = React.useCallback(
@@ -181,34 +195,56 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
     [wipeAndLogout],
   );
 
+  const enterUnreachableState = React.useCallback(() => {
+    // Backend unreachable on boot: suppress persistent storage and show disconnect redaction until confirmed.
+    const unreachableState: PrivateSessionRuntimeState = {
+      privateMode: false,
+      sessionId: null,
+      statusKnown: false,
+      disconnected: true,
+    };
+    pollRef.current = { consecutiveFailures: 2, disconnected: true };
+    setPrivateSessionRuntime(unreachableState);
+    setPrivateSession(unreachableState);
+  }, []);
+
   React.useEffect(() => {
-    if (!auth.getToken()) {
-      void wipeAndLogout();
-      return;
-    }
     if (synced.current) return;
     synced.current = true;
     void (async () => {
       try {
-        const result = await auth.resumeSession();
-        if (result === "rejected") {
-          void wipeAndLogout();
-          return;
-        }
-        const status = await auth.getAuthStatus();
-        if (status) {
-          applyAuthStatus(status);
+        const token = auth.getToken();
+        if (token) {
+          const result = await auth.resumeSession();
+          if (result === "rejected") {
+            void wipeAndLogout();
+            return;
+          }
+          const status = await auth.getAuthStatus();
+          if (status) {
+            applyAuthStatus(status);
+          } else {
+            enterUnreachableState();
+          }
         } else {
-          // Backend unreachable on boot: suppress persistent storage and show disconnect redaction until confirmed.
-          const unreachableState: PrivateSessionRuntimeState = {
-            privateMode: false,
-            sessionId: null,
-            statusKnown: false,
-            disconnected: true,
-          };
-          pollRef.current = { consecutiveFailures: 2, disconnected: true };
-          setPrivateSessionRuntime(unreachableState);
-          setPrivateSession(unreachableState);
+          // Private mode keeps bearer tokens in module-scoped RAM only; after a full navigation or reload,
+          // check whether an HttpOnly private-mode session cookie is already valid.
+          const status = await auth.getAuthStatus();
+          if (!status) {
+            enterUnreachableState();
+            if (!wipingRef.current) setAuthed(true);
+            return;
+          }
+          if (status.private_mode !== true) {
+            void wipeAndLogout();
+            return;
+          }
+          const health = await api.health().catch(() => null);
+          if (health?.service !== "artex") {
+            void wipeAndLogout();
+            return;
+          }
+          applyAuthStatus(status);
         }
         if (!wipingRef.current) setAuthed(true);
       } catch (error) {
@@ -216,10 +252,11 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
           void wipeAndLogout();
           return;
         }
+        enterUnreachableState();
         if (!wipingRef.current) setAuthed(true);
       }
     })();
-  }, [applyAuthStatus, wipeAndLogout]);
+  }, [applyAuthStatus, enterUnreachableState, wipeAndLogout]);
 
   React.useEffect(() => {
     if (!authed || MOCK) return;
@@ -234,6 +271,14 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
     return setVisibleInterval(() => void poll(), 2000);
   }, [authed, applyAuthStatus, connectionReporter]);
 
+  const hidePrivateContent =
+    shouldHidePrivateContent(privateSession.privateMode, privateSession.disconnected) ||
+    (!privateSession.statusKnown && privateSession.disconnected);
+
+  React.useEffect(() => {
+    if (hidePrivateContent) toast.dismiss();
+  }, [hidePrivateContent]);
+
   if (!authed) return null;
 
   const defaultOpen = typeof document === "undefined" ? true : getClientCookie("sidebar_state") !== "false";
@@ -247,9 +292,6 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
     SIDEBAR_COLLAPSIBLE_VALUES,
     PREFERENCE_DEFAULTS.sidebar_collapsible,
   );
-  const hidePrivateContent =
-    shouldHidePrivateContent(privateSession.privateMode, privateSession.disconnected) ||
-    (!privateSession.statusKnown && privateSession.disconnected);
 
   return (
     <PrivateSessionContext.Provider value={privateSession}>
@@ -257,6 +299,9 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
         <PrivateSessionConnectionContext.Provider value={connectionReporter}>
           <SidebarProvider
             defaultOpen={defaultOpen}
+            inert={hidePrivateContent}
+            aria-hidden={hidePrivateContent || undefined}
+            className={cn(hidePrivateContent && "invisible select-none")}
             style={
               {
                 "--sidebar-width": "calc(var(--spacing) * 68)",

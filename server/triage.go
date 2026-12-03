@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -33,7 +34,7 @@ func (s *Server) triageClient() agent.TriageClient {
 	if strings.TrimSpace(p.BaseURL) == "" || strings.TrimSpace(p.Model) == "" {
 		return nil
 	}
-	client := s.triageHTTPClient(p.BaseURL)
+	client := s.triageHTTPClient(p.BaseURL, p.Proxy)
 	if client == nil {
 		return nil
 	}
@@ -43,15 +44,25 @@ func (s *Server) triageClient() agent.TriageClient {
 
 // triageHTTPClient builds the HTTP client for the decision endpoint under the same
 // endpoint guard the model-list path uses (ARTEX_LLM_PRIVATE_ENDPOINTS, private and
-// metadata addresses refused, redirects not followed). A triage profile is a stored
-// base_url: without the guard, pointing it at an internal host makes the server dial
-// that host on every report_finding. A refused base_url returns nil and triage stays
-// off — the same fail-open path as every other triage failure.
-func (s *Server) triageHTTPClient(baseURL string) *http.Client {
+// metadata addresses refused, redirects not followed), including optional profile
+// proxy and strict Tor / private egress controls. A refused URL returns nil and
+// triage stays off — the same fail-open path as every other triage failure.
+func (s *Server) triageHTTPClient(baseURL, proxy string) *http.Client {
 	g := newModelURLGuard(s)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := g.validateURL(ctx, baseURL, "triage"); err != nil {
+	var proxyURL *url.URL
+	if p := strings.TrimSpace(proxy); p != "" {
+		var err error
+		proxyURL, err = g.validateURL(ctx, p, "proxy")
+		if err != nil {
+			slog.Warn("[triage] proxy refused, dedup stays off", "err", err)
+			return nil
+		}
+	}
+	strictTorDirect := envBool("ARTEX_TOR_STRICT") && proxyURL == nil
+	skipDNS := strictTorDirect || (proxyURL != nil && (strings.EqualFold(proxyURL.Scheme, "socks5h") || isStrictPrivateEgress()))
+	if _, err := g.validateURLWithOptions(ctx, baseURL, "triage", skipDNS); err != nil {
 		slog.Warn("[triage] base_url refused, dedup stays off", "err", err)
 		return nil
 	}
@@ -61,8 +72,21 @@ func (s *Server) triageHTTPClient(baseURL string) *http.Client {
 	} else {
 		tr = &http.Transport{}
 	}
-	tr.Proxy = nil // a proxy fetches the target itself and would bypass the dial guard
-	tr.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: g.blockDial}).DialContext
+	tr.Proxy = nil
+	if proxyURL != nil {
+		tr.Proxy = http.ProxyURL(proxyURL)
+	}
+	baseDial := (&net.Dialer{Timeout: 10 * time.Second, Control: g.blockDial}).DialContext
+	dialCtx := baseDial
+	if strictTorDirect {
+		dialCtx = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if host, _, err := net.SplitHostPort(addr); err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+				return nil, &modelURLRefusalError{msg: fmt.Sprintf("triage: proxy required in strict Tor mode (refusing direct dial to %s)", addr)}
+			}
+			return baseDial(ctx, network, addr)
+		}
+	}
+	tr.DialContext = dialCtx
 	return &http.Client{
 		Transport: tr,
 		Timeout:   agent.TriageHTTPTimeout,

@@ -22,9 +22,11 @@ import (
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"golang.org/x/net/http/httpproxy"
 )
 
 type Config struct {
@@ -49,13 +51,38 @@ func strictPrivateEgress() bool {
 	return envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")
 }
 
-func hasEnvProxy() bool {
-	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
-		if strings.TrimSpace(os.Getenv(k)) != "" {
-			return true
-		}
+func isLoopbackHost(host string) bool {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
 	}
 	return false
+}
+
+func firstNonEmptyEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func resolveArchiveS3Proxy(u *url.URL) (*url.URL, error) {
+	if u == nil {
+		return nil, errors.New("missing archive S3 endpoint URL")
+	}
+	cfg := httpproxy.FromEnvironment()
+	if cfg.HTTPSProxy == "" && cfg.HTTPProxy == "" && strictPrivateEgress() {
+		if all := firstNonEmptyEnv("ALL_PROXY", "all_proxy"); all != "" {
+			cfg.HTTPSProxy = all
+			cfg.HTTPProxy = all
+		}
+	}
+	return cfg.ProxyFunc()(u)
 }
 
 // FromEnv returns nil for the default local backend. A configured but invalid
@@ -91,8 +118,13 @@ func New(c Config) (*Store, error) {
 		(u.Scheme != "https" && !(u.Scheme == "http" && loopback)) {
 		return nil, errors.New("archive S3 endpoint must be an HTTPS origin (HTTP allowed only on loopback)")
 	}
-	if strictPrivateEgress() && !loopback && !hasEnvProxy() {
-		return nil, errors.New("archive S3 requires an HTTP(S)/ALL_PROXY or loopback endpoint in private mode")
+	strict := strictPrivateEgress()
+	proxyURL, proxyErr := resolveArchiveS3Proxy(u)
+	if proxyErr != nil {
+		return nil, fmt.Errorf("invalid archive S3 proxy: %w", proxyErr)
+	}
+	if strict && !loopback && proxyURL == nil {
+		return nil, errors.New("archive S3 requires an effective HTTPS_PROXY/ALL_PROXY (not bypassed by NO_PROXY) or loopback endpoint in private mode")
 	}
 	c.Prefix = strings.Trim(c.Prefix, "/")
 	if c.Prefix == "" {
@@ -130,9 +162,46 @@ func New(c Config) (*Store, error) {
 	// Load shared AWS settings (including custom CAs) for both credential modes.
 	httpClient := awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
 		t.ResponseHeaderTimeout = 60 * time.Second
+		if strict {
+			t.Proxy = func(req *http.Request) (*url.URL, error) {
+				if req != nil && req.URL != nil {
+					if isLoopbackHost(req.URL.Hostname()) {
+						return nil, nil
+					}
+					p, perr := resolveArchiveS3Proxy(req.URL)
+					if perr != nil {
+						return nil, perr
+					}
+					if p != nil {
+						return p, nil
+					}
+				}
+				return nil, errors.New("archive S3: direct egress refused in private mode (no proxy applies)")
+			}
+			if proxyURL == nil {
+				baseDial := t.DialContext
+				if baseDial == nil {
+					baseDial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+				}
+				t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					host, _, splitErr := net.SplitHostPort(addr)
+					if splitErr != nil {
+						return nil, errors.New("archive S3: invalid direct dial address in private mode")
+					}
+					ip := net.ParseIP(strings.Trim(host, "[]"))
+					if ip == nil || !ip.IsLoopback() {
+						return nil, fmt.Errorf("archive S3: direct dial to non-loopback %s refused in private mode", addr)
+					}
+					return baseDial(ctx, network, addr)
+				}
+			}
+		}
 	})
 	options := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(c.Region), awsconfig.WithHTTPClient(httpClient),
+	}
+	if strict {
+		options = append(options, awsconfig.WithEC2IMDSClientEnableState(imds.ClientDisabled))
 	}
 	if explicitCredentials {
 		options = append(options, awsconfig.WithCredentialsProvider(

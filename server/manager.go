@@ -472,7 +472,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// Behind any proxy in the path (the recording proxy, the global egress proxy,
 	// or a custom tool's own proxy) the proxy chooses the address, so a target
 	// approval is name-only.
-	m.interceptor.SetUpstreamProxyCheck(func() bool { return m.ProxyAddr() != "" })
+	m.interceptor.SetUpstreamProxyCheck(func() bool { return m.ProxyAddr() != "" || isStrictPrivateEgress() })
 	m.interceptor.SetToolProxyCheck(m.toolUsesProxy)
 	// The platform's own endpoints need no target approval.
 	m.interceptor.SetDerivedExemptions(m.targetGateEndpoints)
@@ -849,6 +849,28 @@ func (m *Manager) syncBrowserMCPProxy() {
 			env["NODE_EXTRA_CA_CERTS"] = cert
 			env["SSL_CERT_FILE"] = cert
 		}
+	}
+	strict := isStrictPrivateEgress()
+	if proxy != "" || strict {
+		if !hasExternalBrowserConfigArg(args) && (strings.TrimSpace(env[browserMCPConfigEnv]) == "" || isGeneratedBrowserPinPath(env[browserMCPConfigEnv])) {
+			spki := ""
+			if cert != "" {
+				if h, err := certSPKIHash(cert); err == nil {
+					spki = h
+				}
+			}
+			cfgDir := m.dir
+			if cert != "" {
+				cfgDir = filepath.Dir(cert)
+			}
+			if cfgDir != "" {
+				if path, err := writeBrowserCapturePinConfig(cfgDir, proxy, spki, proxy != "" || strict); err == nil {
+					env[browserMCPConfigEnv] = path
+				}
+			}
+		}
+	} else if isGeneratedBrowserPinPath(env[browserMCPConfigEnv]) {
+		delete(env, browserMCPConfigEnv)
 	}
 	srv.Args = encodeJSON(args)
 	srv.Env = encodeJSON(env)

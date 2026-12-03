@@ -47,7 +47,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { formatShortDateTime, formatTokens } from "@/lib/format";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 import { t } from "@/i18n";
 import { api, onUnauthorized } from "@/lib/api";
 import type { LLMRecordItem, LLMRecordDetail, LLMTask } from "@/lib/types";
@@ -74,19 +74,8 @@ function CopyButton({ text }: { text: string }) {
   const disabled = !text;
   const copy = async () => {
     if (disabled) return;
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      // navigator.clipboard is unavailable in non-secure contexts (e.g. http LAN); fall back to execCommand.
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      try { document.execCommand("copy"); } catch { /* ignore: stay silent if unsupported */ }
-      document.body.removeChild(ta);
-    }
+    const ok = await copyText(text);
+    if (!ok) return;
     setCopied(true);
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(false), 1500);
@@ -160,8 +149,18 @@ export default function LLMRecordsPage() {
       setTotal(0);
       setDetail(null);
       setTasks([]);
+      setSession("");
+      setSessionQ("");
+      setModel("");
+      setSelected(null);
+      setPickedTask("");
+      setDeleteOpen(false);
+      setDeleting(false);
+      setDetailLoading(false);
+      setLoading(false);
+      setRawView(false);
     });
-  }, []);
+  }, [setSelected]);
 
   // Load recording toggle state on mount.
   React.useEffect(() => {
@@ -275,6 +274,7 @@ export default function LLMRecordsPage() {
         <div className="relative max-w-sm flex-1">
           <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
+            autoComplete="off"
             placeholder={t("Search Session ID...")}
             value={session}
             onChange={(e) => setSession(e.target.value)}
@@ -282,6 +282,7 @@ export default function LLMRecordsPage() {
           />
         </div>
         <Input
+          autoComplete="off"
           placeholder={t("Model")}
           className="h-8 w-48"
           value={model}

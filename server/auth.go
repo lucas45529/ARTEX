@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 )
@@ -474,6 +476,8 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	if s.refuseCrossSite(w, r) {
 		return
 	}
+	priv := s.privateMode || isPrivateMode()
+	authed := s.sessionOK(extractToken(r))
 	s.sessionMu.Lock()
 	gen := s.sessionGen.Add(1)
 	s.clearSessionCookie(w, r)
@@ -481,6 +485,13 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 		_ = s.m.pg.SetSetting(authSessionGenKey, strconv.FormatInt(gen, 10))
 	}
 	s.sessionMu.Unlock()
+	if priv {
+		w.Header().Set("Clear-Site-Data", `"cache", "cookies", "storage"`)
+		if authed {
+			logSink.Clear()
+			s.stopActivePrivateRuns()
+		}
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1019,10 +1030,39 @@ func (s *Server) loadSessionGen() {
 	}
 }
 
+func (s *Server) stopActivePrivateRuns() []<-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	if s.browser != nil {
+		s.browser.Stop()
+	}
+	s.chatMu.Lock()
+	cancels := make([]context.CancelCauseFunc, 0, len(s.chatCancel))
+	for _, cancel := range s.chatCancel {
+		if cancel != nil {
+			cancels = append(cancels, cancel)
+		}
+	}
+	s.chatMu.Unlock()
+	for _, cancel := range cancels {
+		cancel(agent.AbortChatStoppedByUser)
+	}
+	return s.cancelAllSideRuns()
+}
+
 // WipePrivateSession scrubs ephemeral signing material, invalidates active
-// sessions, clears the in-memory log ring, and removes private session data/files
-// on exit.
+// sessions, stops active runs, cleans up private DB rows, clears the in-memory
+// log ring, and removes private session data/files on exit.
 func (s *Server) WipePrivateSession() {
+	s.WipePrivateRuntimeAndDB()
+	s.WipePrivateDataDir()
+}
+
+// WipePrivateRuntimeAndDB stops active browser/task/chat/side runs, scrubs
+// in-memory signing keys, clears the log ring, and deletes private database rows
+// while PostgreSQL is still open.
+func (s *Server) WipePrivateRuntimeAndDB() {
 	if s == nil {
 		return
 	}
@@ -1048,6 +1088,32 @@ func (s *Server) WipePrivateSession() {
 	}
 	logSink.Clear()
 
+	sideDone := s.stopActivePrivateRuns()
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if s.engine != nil {
+		_ = s.engine.Wait(waitCtx)
+	}
+	drained := make(chan struct{})
+	go func() {
+		s.archiveWG.Wait()
+		s.chatWG.Wait()
+		for _, ch := range sideDone {
+			<-ch
+		}
+		if s.side != nil && s.side.done != nil {
+			select {
+			case <-s.side.done:
+			case <-waitCtx.Done():
+			}
+		}
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-waitCtx.Done():
+	}
+
 	s.chatMu.Lock()
 	convIDs := make([]int64, 0, len(s.privateConvs))
 	for id := range s.privateConvs {
@@ -1062,9 +1128,22 @@ func (s *Server) WipePrivateSession() {
 		}
 		s.removeConversationFiles(id)
 	}
+}
+
+// WipePrivateDataDir removes private session directories and temporary files.
+// Callers running alongside an open Manager should call this after mgr.Close().
+func (s *Server) WipePrivateDataDir() {
+	if s == nil || (!s.privateMode && !isPrivateMode()) {
+		return
+	}
 	if s.m != nil && s.m.dir != "" {
-		for _, sub := range []string{"drafts", "sessions", "transcripts", "noa", sharedBrowserProfileDir, filepath.Join("spill", "sessions")} {
+		for _, sub := range []string{
+			"drafts", "sessions", "transcripts", "noa", sharedBrowserProfileDir,
+			"traffic", "evidence", "tasks", "spill", "archives",
+			"exec-home", "exec-scope", "exec-scripts", ".tmp",
+		} {
 			_ = os.RemoveAll(filepath.Join(s.m.dir, sub))
 		}
 	}
+	_ = os.RemoveAll(filepath.Join(os.TempDir(), "norma"))
 }

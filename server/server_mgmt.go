@@ -1179,9 +1179,28 @@ type skillFileNode struct {
 	LastUsed *time.Time `json:"last_used,omitempty"`
 }
 
+func (s *Server) skillMutationBlockedInPrivate() bool {
+	if s == nil || (!s.privateMode && !isPrivateMode()) {
+		return false
+	}
+	if s.m == nil || strings.TrimSpace(s.m.dir) == "" || strings.TrimSpace(s.skillDir) == "" {
+		return true
+	}
+	realData, err1 := resolveRealRoot(s.m.dir)
+	realSkill, err2 := resolveRealRoot(s.skillDir)
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	return !isWithinRoot(realData, realSkill)
+}
+
 func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	_ = os.MkdirAll(s.skillDir, 0o755)
-	allReg, _ := loadSkillsConfined(s.skillDir)
+	var dataDir string
+	if s.m != nil {
+		dataDir = s.m.dir
+	}
+	allReg, _ := loadSkillsConfined(s.skillDir, privateTempRoot(dataDir))
 	metaByDir := map[string]skill.Skill{}
 	if allReg != nil {
 		for _, sk := range allReg.List() {
@@ -1282,6 +1301,10 @@ func cleanStrs(in []string) []string {
 }
 
 func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
+	if s.skillMutationBlockedInPrivate() {
+		writeErr(w, http.StatusForbidden, "skill modifications outside private data directory are disabled in private mode")
+		return
+	}
 	var body struct {
 		Name          string   `json:"name"`
 		Description   string   `json:"description"`   // required per agentskills.io spec
@@ -1355,7 +1378,7 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 	// Verify with the real parser: a description containing ": " (or any value that
 	// is not plain-safe YAML) used to break the whole frontmatter silently, leaving
 	// a skill whose fields were all empty and whose name came from the directory.
-	if err := verifySkillFile(skillPath, body.Name, cleanStrs(body.MCPs)); err != nil {
+	if err := verifySkillFile(skillPath, body.Name, cleanStrs(body.MCPs), privateTempRoot(s.dataDirOrEmpty())); err != nil {
 		_ = os.RemoveAll(skillPath)
 		writeErr(w, 400, "generated SKILL.md does not round-trip through the skill parser: "+err.Error())
 		return
@@ -1369,6 +1392,10 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 // fields are left as-is (the whole frontmatter is reconstructed from the
 // parsed values, so the write is a clean replace, not a line-patch).
 func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
+	if s.skillMutationBlockedInPrivate() {
+		writeErr(w, http.StatusForbidden, "skill modifications outside private data directory are disabled in private mode")
+		return
+	}
 	name := r.PathValue("name")
 	if !validSkillName(name) {
 		writeErr(w, 400, "invalid skill name")
@@ -1424,10 +1451,17 @@ func yamlScalar(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
+func (s *Server) dataDirOrEmpty() string {
+	if s == nil || s.m == nil {
+		return ""
+	}
+	return s.m.dir
+}
+
 // verifySkillFile re-loads a written SKILL.md with the real skill parser and
 // asserts the name and the mcps list survived the round trip.
-func verifySkillFile(skillPath, wantName string, wantMCPs []string) error {
-	reg, err := loadSkillsConfined(skillPath)
+func verifySkillFile(skillPath, wantName string, wantMCPs []string, tmpRoots ...string) error {
+	reg, err := loadSkillsConfined(skillPath, tmpRoots...)
 	if err != nil {
 		return fmt.Errorf("load: %s", safeFSErr(err))
 	}
@@ -1449,8 +1483,8 @@ func verifySkillFile(skillPath, wantName string, wantMCPs []string) error {
 // warnBrokenSkills logs skills whose parsed name does not match their directory
 // name: the signature of frontmatter that failed to parse and silently fell back
 // (fields empty, mcps gate lost). Best-effort, startup only.
-func warnBrokenSkills(dir string) {
-	reg, err := loadSkillsConfined(dir)
+func warnBrokenSkills(dir string, tmpRoots ...string) {
+	reg, err := loadSkillsConfined(dir, tmpRoots...)
 	if err != nil {
 		return
 	}
@@ -1580,6 +1614,10 @@ func skillNameFromFrontmatter(md []byte) string {
 // of size/count caps guard against zip bombs. POST ?overwrite=true replaces an
 // existing skill of the same name.
 func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
+	if s.skillMutationBlockedInPrivate() {
+		writeErr(w, http.StatusForbidden, "skill modifications outside private data directory are disabled in private mode")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxSkillZipBytes)
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
@@ -1748,6 +1786,10 @@ func readZipEntry(f *zip.File) ([]byte, error) {
 }
 
 func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
+	if s.skillMutationBlockedInPrivate() {
+		writeErr(w, http.StatusForbidden, "skill modifications outside private data directory are disabled in private mode")
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -1930,6 +1972,10 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
+	if s.skillMutationBlockedInPrivate() {
+		writeErr(w, http.StatusForbidden, "skill modifications outside private data directory are disabled in private mode")
+		return
+	}
 	name := r.PathValue("name")
 	if !validSkillName(name) {
 		writeErr(w, 400, "invalid skill name")
@@ -1973,6 +2019,10 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
+	if s.skillMutationBlockedInPrivate() {
+		writeErr(w, http.StatusForbidden, "skill modifications outside private data directory are disabled in private mode")
+		return
+	}
 	name := r.PathValue("name")
 	if !validSkillName(name) {
 		writeErr(w, 400, "invalid skill name")
@@ -2011,6 +2061,10 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
+	if s.skillMutationBlockedInPrivate() {
+		writeErr(w, http.StatusForbidden, "skill modifications outside private data directory are disabled in private mode")
+		return
+	}
 	name := r.PathValue("name")
 	if !validSkillName(name) {
 		writeErr(w, 400, "invalid skill name")

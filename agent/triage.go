@@ -8,7 +8,9 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -134,6 +136,11 @@ func (c *SystemOneClient) http() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
+	cl, err := quotaAwareHTTPClient("", "", "")
+	if err == nil && cl != nil {
+		cl.Timeout = TriageHTTPTimeout
+		return cl
+	}
 	return &http.Client{Timeout: TriageHTTPTimeout}
 }
 
@@ -144,6 +151,17 @@ func (c *SystemOneClient) Duplicate(ctx context.Context, cand TriageCandidate, e
 	}
 	if len(existing) == 0 || strings.TrimSpace(cand.Summary) == "" {
 		return DuplicateAnswer{}, nil
+	}
+	targetURL := strings.TrimRight(c.BaseURL, "/") + "/systemone"
+	if c.HTTP == nil && envBool("ARTEX_TOR_STRICT") {
+		u, parseErr := url.Parse(targetURL)
+		if parseErr != nil {
+			return DuplicateAnswer{}, fmt.Errorf("triage: invalid base_url in strict Tor mode: %w", parseErr)
+		}
+		ip := net.ParseIP(strings.Trim(u.Hostname(), "[]"))
+		if ip == nil || !ip.IsLoopback() {
+			return DuplicateAnswer{}, fmt.Errorf("triage: proxy-configured HTTP client required in strict Tor mode (refusing non-loopback host %q)", u.Hostname())
+		}
 	}
 	body, err := json.Marshal(map[string]any{
 		"model": c.Model,
@@ -159,8 +177,7 @@ func (c *SystemOneClient) Duplicate(ctx context.Context, cand TriageCandidate, e
 	if err != nil {
 		return DuplicateAnswer{}, err
 	}
-	url := strings.TrimRight(c.BaseURL, "/") + "/systemone"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return DuplicateAnswer{}, err
 	}

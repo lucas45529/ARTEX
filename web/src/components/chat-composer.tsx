@@ -130,6 +130,7 @@ export function Composer({
               <Textarea
                 className="max-h-40 min-h-10 min-w-0 flex-1 resize-none"
                 rows={1}
+                autoComplete="off"
                 aria-label={t("User message")}
                 placeholder={hint}
                 value={value}

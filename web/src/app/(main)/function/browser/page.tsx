@@ -22,8 +22,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { t } from "@/i18n";
-import { api, openSSE } from "@/lib/api";
+import { api, onUnauthorized, openSSE } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
+import { usePrivateSessionConnection } from "@/lib/private-session-context";
 import type { SharedBrowserAction, SharedBrowserInput, SharedBrowserStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -81,6 +82,7 @@ export default function SharedBrowserPage() {
   const lastMove = React.useRef(0);
   const operatorRef = React.useRef(false);
   operatorRef.current = status.operator;
+  const connectionReporter = usePrivateSessionConnection();
 
   const viewedTab = status.tabs.find((tab) => tab.id === status.viewed);
 
@@ -94,10 +96,37 @@ export default function SharedBrowserPage() {
     if (MOCK) return;
     let es: ReturnType<typeof openSSE> | null = null;
     let closed = false;
+    const clearPendingInput = () => {
+      queue.current = [];
+      if (flushTimer.current) {
+        clearTimeout(flushTimer.current);
+        flushTimer.current = null;
+      }
+      pressed.current = false;
+    };
+    const offUnauthorized = onUnauthorized(() => {
+      closed = true;
+      es?.close();
+      es = null;
+      clearPendingInput();
+      setStatus(EMPTY);
+      setFrame("");
+      setAddress("");
+      setEditingAddress(false);
+      setBusy(false);
+      setError("");
+      setConnected(false);
+    });
     const open = () => {
       es = openSSE("/api/browser/stream");
-      es.onopen = () => setConnected(true);
-      es.onerror = () => setConnected(false); // The stream reconnects by itself.
+      es.onopen = () => {
+        setConnected(true);
+        connectionReporter.reportSuccess();
+      };
+      es.onerror = () => {
+        setConnected(false); // The stream reconnects by itself.
+        connectionReporter.reportFailure(new Error("Browser stream disconnected"));
+      };
       es.onmessage = (e) => {
         try {
           const ev = JSON.parse(e.data) as
@@ -121,9 +150,11 @@ export default function SharedBrowserPage() {
       .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
     return () => {
       closed = true;
+      offUnauthorized();
       es?.close();
+      clearPendingInput();
     };
-  }, []);
+  }, [connectionReporter]);
 
   const run = React.useCallback(async (fn: () => Promise<SharedBrowserStatus | undefined>) => {
     setBusy(true);
@@ -352,6 +383,7 @@ export default function SharedBrowserPage() {
           </Button>
           <form className="min-w-56 flex-1" onSubmit={submitAddress}>
             <Input
+              autoComplete="off"
               className="h-8 font-mono text-xs"
               value={address}
               placeholder={t("Address")}

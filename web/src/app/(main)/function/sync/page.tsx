@@ -177,6 +177,9 @@ function DataSourceCard({
                 <Label>{t("API Key (X-API-Key; leave empty to keep the current value)")}</Label>
                 <Input
                   type="password"
+                  autoComplete="new-password"
+                  data-1p-ignore="true"
+                  data-lpignore="true"
                   placeholder="ssk_..."
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
@@ -388,6 +391,7 @@ function SyncWorkbench() {
           <div className="relative max-w-xs flex-1">
             <SearchIcon className="absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
+              autoComplete="off"
               className="pl-8"
               placeholder={dimension === "project" ? t("Search project names") : t("Search task names")}
               value={search}

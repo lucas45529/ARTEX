@@ -28,6 +28,26 @@ import (
 // baseDial opens a connection with the dialer settings of http.DefaultTransport.
 var baseDial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 
+type dialerContextKey struct{}
+
+// WithDialer attaches an upstream dialer (such as a SOCKS5 upstream proxy dialer)
+// to ctx for PinnedDialer and DialSOCKS5 to invoke after target-gate checks pass.
+func WithDialer(ctx context.Context, dial func(ctx context.Context, network, addr string) (net.Conn, error)) context.Context {
+	if dial == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, dialerContextKey{}, dial)
+}
+
+func dialerFromContext(ctx context.Context, fallback func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if ctx != nil {
+		if dial, ok := ctx.Value(dialerContextKey{}).(func(ctx context.Context, network, addr string) (net.Conn, error)); ok && dial != nil {
+			return dial
+		}
+	}
+	return fallback
+}
+
 // PinnedDialer returns the DialContext of a platform-owned HTTP client run by
 // the tool toolName. The scope is read from the context net/http passes to the
 // dial, which carries the values of the request's context: the scope the hook,
@@ -45,12 +65,12 @@ func PinnedDialer(toolName string, scoped bool) func(ctx context.Context, networ
 		case !ok && scoped:
 			return nil, &dialError{code: TargetGateUnavailable, target: addr, reason: "the target scope of the session did not reach the connection"}
 		case !ok:
-			return baseDial(ctx, network, addr)
+			return dialerFromContext(ctx, baseDial)(ctx, network, addr)
 		case scope.Enabled == nil || !scope.Enabled():
 			if scope.Interceptor != nil {
-				return scope.Interceptor.baseDialer()(ctx, network, addr)
+				return dialerFromContext(ctx, scope.Interceptor.baseDialer())(ctx, network, addr)
 			}
-			return baseDial(ctx, network, addr)
+			return dialerFromContext(ctx, baseDial)(ctx, network, addr)
 		case scope.Interceptor == nil:
 			return nil, &dialError{code: TargetGateUnavailable, target: addr, reason: "the session's target scope carries no gate"}
 		}
@@ -105,8 +125,11 @@ func (i *Interceptor) dialTarget(ctx context.Context, scope TargetScope, toolNam
 	}
 	switch ct := c.checked[0]; ct.cover {
 	case coverDerived, coverNameOnly:
-		return i.baseDialer()(ctx, network, addr)
+		return dialerFromContext(ctx, i.baseDialer())(ctx, network, addr)
 	default:
+		if d := dialerFromContext(ctx, nil); d != nil {
+			return d(ctx, network, addr)
+		}
 		return i.dialAddrs(ctx, network, ct.ips, t.Port)
 	}
 }
@@ -216,9 +239,19 @@ func IsTargetBlocked(err error) (string, bool) {
 //     passed those rules.
 func (i *Interceptor) DialSOCKS5(ctx context.Context, network, addr string) (net.Conn, error) {
 	if i == nil {
-		return baseDial(ctx, network, addr)
+		if strictPrivateEgress() && dialerFromContext(ctx, nil) == nil {
+			if t, err := addrTarget(network, addr); err != nil || t.Kind == TargetDomain {
+				return nil, &dialError{code: TargetGateUnavailable, target: addr, reason: "local DNS resolution is disabled in private mode; configure an upstream SOCKS5 proxy"}
+			}
+		}
+		return dialerFromContext(ctx, baseDial)(ctx, network, addr)
 	}
 	if scope, ok := TargetScopeFromContext(ctx); ok && scope.Enabled != nil && scope.Enabled() {
+		if strictPrivateEgress() && dialerFromContext(ctx, nil) == nil {
+			if t, err := addrTarget(network, addr); err == nil && t.Kind == TargetDomain {
+				return nil, &dialError{code: TargetGateUnavailable, target: t.String(), reason: "local DNS resolution is disabled in private mode; configure an upstream SOCKS5 proxy"}
+			}
+		}
 		return i.dialTarget(ctx, scope, "socks5", network, addr)
 	}
 	t, err := addrTarget(network, addr)
@@ -226,7 +259,10 @@ func (i *Interceptor) DialSOCKS5(ctx context.Context, network, addr string) (net
 		return nil, &dialError{code: TargetGateUnavailable, target: addr, reason: "the address of the connection could not be read (" + err.Error() + ")"}
 	}
 	if i.targets == nil {
-		return i.baseDialer()(ctx, network, addr)
+		if strictPrivateEgress() && t.Kind == TargetDomain && dialerFromContext(ctx, nil) == nil {
+			return nil, &dialError{code: TargetGateUnavailable, target: t.String(), reason: "local DNS resolution is disabled in private mode; configure an upstream SOCKS5 proxy"}
+		}
+		return dialerFromContext(ctx, i.baseDialer())(ctx, network, addr)
 	}
 	rules, err := i.targets.BlockRules(db.TargetScopeRef{})
 	if err != nil {
@@ -240,6 +276,12 @@ func (i *Interceptor) DialSOCKS5(ctx context.Context, network, addr string) (net
 		return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
 	}
 	if t.Kind == TargetDomain {
+		if d := dialerFromContext(ctx, nil); d != nil {
+			return d(ctx, network, addr)
+		}
+		if strictPrivateEgress() {
+			return nil, &dialError{code: TargetGateUnavailable, target: t.String(), reason: "local DNS resolution is disabled in private mode; configure an upstream SOCKS5 proxy"}
+		}
 		c := &targetCheck{i: i, ctx: ctx, tool: "socks5", fresh: true}
 		c.resolve(ct, true)
 		if ct.err != nil {
@@ -248,6 +290,9 @@ func (i *Interceptor) DialSOCKS5(ctx context.Context, network, addr string) (net
 		if rule, hit := blockRule(rules, ct); hit {
 			return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
 		}
+	}
+	if d := dialerFromContext(ctx, nil); d != nil {
+		return d(ctx, network, addr)
 	}
 	return i.dialAddrs(ctx, network, ct.ips, t.Port)
 }
@@ -306,6 +351,9 @@ func (i *Interceptor) ResolveUDP4(ctx context.Context, addr string) (*net.UDPAdd
 		return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
 	}
 	if t.Kind == TargetDomain {
+		if strictPrivateEgress() {
+			return nil, &dialError{code: TargetGateUnavailable, target: t.String(), reason: "local UDP DNS resolution is disabled in private mode"}
+		}
 		c := &targetCheck{i: i, ctx: ctx, tool: "socks5-udp", fresh: true}
 		c.resolve(ct, true)
 		if ct.err != nil {
@@ -375,6 +423,9 @@ func resolvePlainUDP4(ctx context.Context, addr string) (*net.UDPAddr, error) {
 			return nil, &net.AddrError{Err: "IPv6 UDP destination not supported", Addr: addr}
 		}
 		return &net.UDPAddr{IP: ip4, Port: port}, nil
+	}
+	if strictPrivateEgress() {
+		return nil, &dialError{code: TargetGateUnavailable, target: addr, reason: "local UDP DNS resolution is disabled in private mode"}
 	}
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	if err != nil {

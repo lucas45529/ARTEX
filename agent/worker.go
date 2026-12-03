@@ -247,6 +247,9 @@ func proxyEnv(proxyAddr, caCert string) []string {
 	if proxyAddr == "" {
 		return nil
 	}
+	if strictPrivateEgress() && len(proxyAddr) >= len("socks5://") && strings.EqualFold(proxyAddr[:len("socks5://")], "socks5://") {
+		proxyAddr = "socks5h://" + proxyAddr[len("socks5://"):]
+	}
 	if caCert != "" {
 		proxyAddr = egress.MarkProxyURL(proxyAddr)
 	}

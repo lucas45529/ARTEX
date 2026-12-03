@@ -18,6 +18,8 @@ import {
   CommandSeparator,
 } from "@/components/ui/command";
 import { t } from "@/i18n";
+import { shouldHidePrivateContent } from "@/lib/private-session";
+import { usePrivateSession } from "@/lib/private-session-context";
 import type { NavMainItem } from "@/navigation/sidebar/sidebar-items";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
@@ -82,9 +84,20 @@ export function SearchDialog() {
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const router = useRouter();
+  const { privateMode, statusKnown, disconnected } = usePrivateSession();
+  const hidePrivateContent =
+    shouldHidePrivateContent(privateMode, disconnected) || (!statusKnown && disconnected);
+
+  React.useEffect(() => {
+    if (hidePrivateContent) {
+      setOpen(false);
+      setQuery("");
+    }
+  }, [hidePrivateContent]);
 
   React.useEffect(() => {
     const down = (e: KeyboardEvent) => {
+      if (hidePrivateContent) return;
       if (e.key === "j" && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         setOpen((prev) => !prev);
@@ -92,20 +105,21 @@ export function SearchDialog() {
     };
     document.addEventListener("keydown", down);
     return () => document.removeEventListener("keydown", down);
-  }, []);
+  }, [hidePrivateContent]);
 
   const handleOpenChange = (value: boolean) => {
+    if (value && hidePrivateContent) return;
     setOpen(value);
     if (!value) setQuery("");
   };
 
   const handleSelect = (item: SearchItem) => {
-    if (item.disabled) return;
+    if (item.disabled || hidePrivateContent) return;
     handleOpenChange(false);
     if (item.newTab) {
       window.open(item.url, "_blank", "noopener,noreferrer");
     } else {
-      router.push(item.url);
+      router.replace(item.url);
     }
   };
 
@@ -146,7 +160,7 @@ export function SearchDialog() {
       </Button>
       <CommandDialog open={open} onOpenChange={handleOpenChange}>
         <Command>
-          <CommandInput placeholder={t("Search dashboards, users, and more…")} value={query} onValueChange={setQuery} />
+          <CommandInput autoComplete="off" placeholder={t("Search dashboards, users, and more…")} value={query} onValueChange={setQuery} />
           <CommandList>
             <CommandEmpty>{t("No results found.")}</CommandEmpty>
             {query ? renderGroups(searchItems) : renderGroups(recommendations)}

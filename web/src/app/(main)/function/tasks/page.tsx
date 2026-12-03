@@ -327,6 +327,13 @@ export default function TasksPage() {
       setTasks([]);
       setCategories([]);
       setCategoriesLoaded(false);
+      setQuery("");
+      setStatusFilter("all");
+      setCategoryFilter("all");
+      setSelectedIds(new Set());
+      lastRef.current = "";
+      setBatchControlling(null);
+      setMovingCategory(false);
     });
   }, []);
 
@@ -1238,6 +1245,8 @@ const TaskRow = React.memo(function TaskRow({
   selected: boolean;
   onSelectedChange: (id: string, checked: boolean) => void;
 }) {
+  const { privateMode, statusKnown } = usePrivateSession();
+  const replaceHistory = privateMode || !statusKnown;
   return (
     <TableRow className="group border-border/60" data-state={selected ? "selected" : undefined}>
       <TableCell>
@@ -1259,6 +1268,7 @@ const TaskRow = React.memo(function TaskRow({
       </TableCell>
       <TableCell className="text-muted-foreground max-w-40">
         <Link
+          replace={replaceHistory}
           href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
           className="block truncate rounded-sm hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           title={task.description}
@@ -1348,7 +1358,7 @@ const TaskRow = React.memo(function TaskRow({
       <TableCell className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted/50">
         <div className="flex items-center justify-end gap-0.5">
           <Button size="icon" variant="ghost" asChild aria-label={t("View task details")} title={t("View task details")}>
-            <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
+            <Link replace={replaceHistory} href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
               <EyeIcon />
             </Link>
           </Button>
@@ -1363,6 +1373,8 @@ const TaskRow = React.memo(function TaskRow({
 });
 
 function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task, name: string) => Promise<void> }) {
+  const { privateMode, statusKnown } = usePrivateSession();
+  const replaceHistory = privateMode || !statusKnown;
   const [editing, setEditing] = React.useState(false);
   const [name, setName] = React.useState(task.name ?? "");
   const [saving, setSaving] = React.useState(false);
@@ -1432,6 +1444,7 @@ function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task,
   return (
     <div className="flex min-w-0 items-center gap-1">
       <Link
+        replace={replaceHistory}
         href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
         className="min-w-0 truncate rounded-sm hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         title={task.name?.trim() ? task.name : task.description}
@@ -1758,6 +1771,18 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   }, [onChanged, page, pageSize, query, stateFilter]);
 
   React.useEffect(() => {
+    return onUnauthorized(() => {
+      setArchives([]);
+      setQuery("");
+      setStateFilter("all");
+      setTotal(0);
+      setSelected(new Set());
+      pendingRestoreIDs.current.clear();
+      setLoading(false);
+    });
+  }, []);
+
+  React.useEffect(() => {
     void load();
     const stopPolling = setVisibleInterval(() => void load(), 2_000);
     return stopPolling;
@@ -1860,6 +1885,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
           <div className="relative w-full sm:max-w-xs">
             <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
+              autoComplete="off"
               value={query}
               onChange={(event) => {
                 setQuery(event.target.value);
@@ -2758,6 +2784,8 @@ function CategoryDropTarget({
 }
 
 function DraggableCategoryTask({ task, disabled, moving }: { task: Task; disabled: boolean; moving: boolean }) {
+  const { privateMode, statusKnown } = usePrivateSession();
+  const replaceHistory = privateMode || !statusKnown;
   const { attributes, isDragging, listeners, setNodeRef } = useDraggable({
     id: `task:${task.id}`,
     disabled,
@@ -2786,7 +2814,7 @@ function DraggableCategoryTask({ task, disabled, moving }: { task: Task; disable
       </ItemMedia>
       <ItemContent className="min-w-0">
         <ItemTitle className="w-full min-w-0">
-          <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`} className="truncate hover:underline">
+          <Link replace={replaceHistory} href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`} className="truncate hover:underline">
             {task.name?.trim() || task.description || t("Task #{id}", { id: task.id })}
           </Link>
         </ItemTitle>
@@ -3216,6 +3244,12 @@ function CreateTaskSheet({
       setGoal("");
       setCredentials([]);
       setInterceptRules([]);
+      setProfiles([]);
+      setCompanies([]);
+      setSourceTaskIDs([]);
+      setCompanyIDs([]);
+      setLLMProfileIDs([]);
+      setSelectedTemplateID(null);
       draftIdRef.current = "";
       uploadedNamesRef.current = [];
       setUploadCount(0);

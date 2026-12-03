@@ -37,8 +37,23 @@ var executorEnvNames = nameSet(
 	"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
 	"PLAYWRIGHT_BROWSERS_PATH",
 	"NO_UPDATE_NOTIFIER",
+	"HISTFILE", "HISTSIZE", "PYTHONDONTWRITEBYTECODE", "LESSHISTFILE", "NODE_REPL_HISTORY",
+	"SQLITE_HISTORY", "PYTHONHISTFILE", "PSQL_HISTORY", "MYSQL_HISTFILE", "REDISCLI_HISTFILE",
 	envExecBash, envExecUID, envExecGID, envExecHome,
 )
+
+var privateShellHygieneEnvVars = []string{
+	"HISTFILE=/dev/null",
+	"HISTSIZE=0",
+	"PYTHONDONTWRITEBYTECODE=1",
+	"LESSHISTFILE=-",
+	"NODE_REPL_HISTORY=",
+	"SQLITE_HISTORY=/dev/null",
+	"PYTHONHISTFILE=/dev/null",
+	"PSQL_HISTORY=/dev/null",
+	"MYSQL_HISTFILE=/dev/null",
+	"REDISCLI_HISTFILE=/dev/null",
+}
 
 func nameSet(names ...string) map[string]bool {
 	m := make(map[string]bool, len(names))
@@ -97,12 +112,19 @@ func sealExecutorEnv() error {
 }
 
 // agentProcessEnv is the base environment of a custom tool: the allowlist when it
-// runs as the executor, the server's environment otherwise.
+// runs as the executor, and the server's environment with secretEnv scrubbed
+// otherwise. In private mode, shell/tool history suppression vars are appended.
 func agentProcessEnv(p ExecPrivilege) []string {
+	var env []string
 	if !p.Enabled {
-		return os.Environ()
+		env = withoutSecretEnv(os.Environ())
+	} else {
+		env = executorEnv(os.Environ(), nil)
 	}
-	return executorEnv(os.Environ(), nil)
+	if isPrivateMode() {
+		env = append(env, privateShellHygieneEnvVars...)
+	}
+	return env
 }
 
 // withExecKeep adds envExecKeep to the configured environment of an MCP stdio

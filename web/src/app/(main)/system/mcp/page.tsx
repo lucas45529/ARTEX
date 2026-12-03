@@ -336,6 +336,7 @@ export default function MCPPage() {
           </Label>
           <Textarea
             id="m-env"
+            autoComplete="off"
             className="font-mono"
             placeholder={
               form.transport !== "stdio" ? "Authorization=Bearer xxxx" : "API_KEY=xxxx\nFOO=bar"

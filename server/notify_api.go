@@ -181,7 +181,18 @@ type notifyChannelRequest struct {
 	RatePerMin *int           `json:"rate_per_min"`
 }
 
+func (s *Server) privateModeNotifyForbidden() bool {
+	if envBool("ARTEX_TOR_STRICT") {
+		return true
+	}
+	return (s != nil && s.privateMode || isPrivateMode()) && !envBool("ARTEX_PRIVATE_ALLOW_NOTIFY")
+}
+
 func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
+	if s.privateModeNotifyForbidden() {
+		writeErr(w, http.StatusForbidden, "notification channels cannot be created in private mode")
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -419,6 +430,10 @@ func (s *Server) notifyDeleteChannel(w http.ResponseWriter, r *http.Request) {
 // endpoint is therefore **synchronous**, with the timeout bounded by the notify
 // package's HTTP client (15 seconds).
 func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
+	if s.privateModeNotifyForbidden() {
+		writeErr(w, http.StatusForbidden, "notification channel testing is disabled in private mode")
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return

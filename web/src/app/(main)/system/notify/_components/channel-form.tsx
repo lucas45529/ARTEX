@@ -106,11 +106,15 @@ export function ConfigField({
         />
       );
     }
+    const secretField = def.kind === "password" || isSecret;
     return (
       <Input
         id={id}
         className={def.kind === "text" ? "font-mono" : ""}
         type={inputType(def.kind)}
+        autoComplete={secretField ? "new-password" : "off"}
+        data-1p-ignore={secretField ? "true" : undefined}
+        data-lpignore={secretField ? "true" : undefined}
         placeholder={def.placeholder}
         value={masked ? "" : raw}
         onChange={(e) => onChange(e.target.value)}

@@ -172,6 +172,7 @@ function SidePanel({
         <InputGroup className={inlineComposer ? "min-h-10" : "min-h-9"}>
           <InputGroupTextarea
             rows={1}
+            autoComplete="off"
             className={cn("overflow-y-auto", inlineComposer ? "max-h-40 min-h-0" : "max-h-36 min-h-9")}
             aria-label={t("Side question")}
             placeholder={t("Ask about the current context…")}
