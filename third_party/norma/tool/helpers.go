@@ -32,19 +32,19 @@ const captureNoticeSlack = 4096
 
 // Capture bounds a tool's textual output for the model. When the output exceeds
 // the limit (ToolContext.MaxOutputChars, default 30000) and the host configured
-// an OutputDir, the FULL output is written to a file there and a tight head + a
-// pointer to that file is returned — so the model can read slices on demand
-// (grep/sed) instead of losing the overflow. Without an OutputDir it falls back
-// to a head+tail truncation (the overflow is discarded). Tools that produce
-// potentially large output should return Capture(tc, output) rather than the raw
-// string.
+// an OutputDir, the FULL output is written to a file there and a head+tail
+// preview + a pointer to that file is returned — so the model can read slices
+// on demand (grep/sed) instead of losing the overflow. Without an OutputDir it
+// falls back to a head+tail truncation (the overflow is discarded). Tools that
+// produce potentially large output should return Capture(tc, output) rather than
+// the raw string.
 //
 // The pointer is always an ABSOLUTE path: a relative one only resolves from the
 // working directory it was computed against, and the reader is often somewhere
 // else — a later command after a `cd`, a resumed session with a different
-// WorkingDir, or an out-of-band tool (grep/sed) the model runs itself. Heads cut
-// by Capture and tail-fallbacks in truncate() are aligned to UTF-8 rune
-// boundaries, so a bounded result never carries a half-encoded character.
+// WorkingDir, or an out-of-band tool (grep/sed) the model runs itself. Heads and
+// tails cut by Capture and truncate() are aligned to UTF-8 rune boundaries, so
+// a bounded result never carries a half-encoded character.
 func Capture(tc *ToolContext, s string) string {
 	max := maxOut(tc)
 	if len(s) <= max {
@@ -53,9 +53,10 @@ func Capture(tc *ToolContext, s string) string {
 	if tc != nil && tc.OutputDir != "" {
 		if path, err := spillOutput(tc.OutputDir, s); err == nil {
 			lines := strings.Count(s, "\n") + 1
-			return cutHead(s, max) + fmt.Sprintf(
-				"\n\n... <persisted-output>[Output too large: full %d bytes / %d lines.Full output saved to  %s </persisted-output>",
-				len(s), lines, path)
+			half := max / 2
+			return cutHead(s, half) + fmt.Sprintf(
+				"\n\n... <persisted-output>[Output too large: full %d bytes / %d lines. Full output saved to  %s </persisted-output> ...\n\n",
+				len(s), lines, path) + cutTail(s, half)
 		}
 	}
 	return truncate(s, max)
