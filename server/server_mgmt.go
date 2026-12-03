@@ -2828,6 +2828,8 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	strictTorDirect := envBool("ARTEX_TOR_STRICT") && proxyURL == nil
+	skipCandidateDNS := strictTorDirect || (proxyURL != nil && (strings.EqualFold(proxyURL.Scheme, "socks5h") || isStrictPrivateEgress()))
 	if defaultOllama {
 		// The built-in Ollama default is code-owned, not caller input: allow
 		// dialing its exact host:port without relaxing caller-supplied URLs.
@@ -2839,7 +2841,6 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		skipCandidateDNS := proxyURL != nil && (strings.EqualFold(proxyURL.Scheme, "socks5h") || isStrictPrivateEgress())
 		for _, c := range candidates {
 			if _, err := guard.validateURLWithOptions(r.Context(), c.url, "endpoint", skipCandidateDNS); err != nil {
 				writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
@@ -2867,9 +2868,17 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		transport.TLSClientConfig.RootCAs = s.modelRootCAs
 	}
-	dialCtx := (&net.Dialer{Timeout: 10 * time.Second, Control: guard.blockDial}).DialContext
+	baseDialCtx := (&net.Dialer{Timeout: 10 * time.Second, Control: guard.blockDial}).DialContext
+	dialCtx := baseDialCtx
 	if s.modelDialContext != nil {
 		dialCtx = s.modelDialContext
+	} else if strictTorDirect {
+		dialCtx = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if host, _, err := net.SplitHostPort(addr); err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+				return nil, &modelURLRefusalError{msg: fmt.Sprintf("llm models: proxy required in strict Tor mode (refusing direct dial to %s)", addr)}
+			}
+			return baseDialCtx(ctx, network, addr)
+		}
 	}
 	transport.DialContext = dialCtx
 	defer transport.CloseIdleConnections()
@@ -2891,8 +2900,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			skipRedirectDNS := proxyURL != nil && (strings.EqualFold(proxyURL.Scheme, "socks5h") || isStrictPrivateEgress())
-			if _, err := guard.validateURLWithOptions(req.Context(), req.URL.String(), "redirect", skipRedirectDNS); err != nil {
+			if _, err := guard.validateURLWithOptions(req.Context(), req.URL.String(), "redirect", skipCandidateDNS); err != nil {
 				return err
 			}
 			return nil
@@ -2904,7 +2912,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	emptyOK := false
 	for i, c := range candidates {
 		if i > 0 && !defaultOllama {
-			if _, err := guard.validateURL(r.Context(), c.url, "endpoint"); err != nil {
+			if _, err := guard.validateURLWithOptions(r.Context(), c.url, "endpoint", skipCandidateDNS); err != nil {
 				writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
 				return
 			}

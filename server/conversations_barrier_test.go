@@ -12,6 +12,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -131,4 +132,72 @@ func TestChatAgentChatSkipsDirsWhenContextCancelled(t *testing.T) {
 	}
 	assertPathMissing(t, filepath.Join(workDir, "sessions", "conv-99"))
 	assertPathMissing(t, filepath.Join(workDir, "transcripts", "conv-99.jsonl"))
+}
+
+func TestSideQuestionRespectsDeleteBarrierAndDrainsLateRun(t *testing.T) {
+	s, _, _ := newCleanupTestServer(t, 41)
+	s.side = &sideQuestionState{runs: map[string]sideRun{}}
+	setRetestProvider(s, retestProvider{})
+
+	// 1. Delete barrier rejects conversation side-question POST/GET/DELETE with 409.
+	if !s.beginConversationDelete(41) {
+		t.Fatal("expected delete barrier to install")
+	}
+	parent := sidequestion.Parent{ConversationID: 41}
+	req := httptest.NewRequest(http.MethodPost, "/api/conversations/41/side-questions", strings.NewReader(`{"question":"hi","client_request_id":"req-1"}`))
+	rec := httptest.NewRecorder()
+	if s.beginConversationOperation(parent.ConversationID) {
+		t.Fatal("beginConversationOperation succeeded while deleting")
+	}
+	s.handleSideQuestions(rec, req, parent)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("handleSideQuestions while deleting got %d want 409: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. waitConversationQuiescent also drains late side runs launched before inflight hit zero.
+	sideDone := make(chan struct{})
+	sideCancelled := make(chan struct{})
+	var cancelOnce sync.Once
+	s.side.mu.Lock()
+	s.side.runs["req-901"] = sideRun{
+		key:    parent.Key(),
+		parent: parent,
+		cancel: func() { cancelOnce.Do(func() { close(sideCancelled) }) },
+		done:   sideDone,
+	}
+	s.side.mu.Unlock()
+	t.Cleanup(func() {
+		s.side.mu.Lock()
+		delete(s.side.runs, "req-901")
+		s.side.mu.Unlock()
+	})
+
+	quiesced := make(chan error, 1)
+	go func() {
+		quiesced <- s.waitConversationQuiescent(context.Background(), 41, nil)
+	}()
+
+	select {
+	case <-sideCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitConversationQuiescent did not cancel late side run")
+	}
+	select {
+	case err := <-quiesced:
+		t.Fatalf("waitConversationQuiescent returned early before sideDone closed: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	s.side.mu.Lock()
+	delete(s.side.runs, "req-901")
+	s.side.mu.Unlock()
+	close(sideDone)
+	select {
+	case err := <-quiesced:
+		if err != nil {
+			t.Fatalf("waitConversationQuiescent error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitConversationQuiescent did not finish after sideDone closed")
+	}
+	s.endConversationDelete(41)
 }

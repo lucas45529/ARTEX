@@ -108,3 +108,44 @@ func TestLLMModelsAcceptsSOCKS5HWithoutLocalDNS(t *testing.T) {
 		t.Fatalf("socks5h:// proxy rejected: %v", resp)
 	}
 }
+
+func TestLLMModelsAnthropicFallbackSkipsLocalDNSAndStrictTorFailsClosed(t *testing.T) {
+	var lookupCalls atomic.Int32
+	s := &Server{
+		modelLookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			lookupCalls.Add(1)
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+	}
+
+	// Anthropic URLs ending in /anthropic generate fallback candidates (i=1,2).
+	// All candidates must skip local DNS when using socks5h:// even on retries.
+	resp := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
+		"provider": "anthropic",
+		"base_url": "https://api.public.example/anthropic",
+		"proxy":    "socks5h://127.0.0.1:1",
+		"api_key":  "sk-ant-test",
+	})
+	if lookupCalls.Load() != 0 {
+		t.Fatalf("modelLookupIP called %d time(s) across Anthropic fallback candidates with socks5h://, want 0", lookupCalls.Load())
+	}
+	if ok, _ := resp["ok"].(bool); ok {
+		t.Fatalf("expected closed port 127.0.0.1:1 to fail, got ok=true: %v", resp)
+	}
+
+	// Under ARTEX_TOR_STRICT=1 without a proxy, direct clearnet dials and local DNS must fail closed.
+	t.Setenv("ARTEX_TOR_STRICT", "1")
+	lookupCalls.Store(0)
+	strictResp := postJSON(t, s.pgListModels, "/api/llm/models", map[string]any{
+		"provider": "anthropic",
+		"base_url": "https://api.public.example/anthropic",
+		"api_key":  "sk-ant-test",
+	})
+	if lookupCalls.Load() != 0 {
+		t.Fatalf("modelLookupIP called %d time(s) in strict Tor mode without proxy, want 0", lookupCalls.Load())
+	}
+	errMsg, _ := strictResp["error"].(string)
+	if !strings.Contains(errMsg, "proxy required in strict Tor mode") {
+		t.Fatalf("strict Tor without proxy error = %q, want proxy required refusal (full resp=%v)", errMsg, strictResp)
+	}
+}

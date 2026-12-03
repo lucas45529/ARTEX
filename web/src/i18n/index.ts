@@ -87,7 +87,8 @@ export function t(key: string, vars?: TVars): string {
 export function setLocale(next: Locale) {
   if (next === locale) return;
   try {
-    if ((globalThis as { __artexPrivateMode?: boolean }).__artexPrivateMode !== true) {
+    const flags = globalThis as { __artexPrivateMode?: boolean; __artexStorageSuppressed?: boolean };
+    if (flags.__artexPrivateMode !== true && flags.__artexStorageSuppressed !== true) {
       window.localStorage.setItem(STORAGE_KEY, next);
     }
   } catch {

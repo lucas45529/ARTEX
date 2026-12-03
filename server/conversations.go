@@ -291,13 +291,30 @@ func (s *Server) endConversationOperation(id int64) {
 	s.chatMu.Unlock()
 }
 
+func (s *Server) isConversationDeleting(id int64) bool {
+	if id <= 0 {
+		return false
+	}
+	busyKey := s.convBusyKey(id)
+	s.chatMu.Lock()
+	deleting := s.chatDeleting[busyKey]
+	s.chatMu.Unlock()
+	return deleting
+}
+
 func (s *Server) waitConversationQuiescent(ctx context.Context, id int64, sideDone []<-chan struct{}) error {
-	for _, ch := range sideDone {
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return ctx.Err()
+	drainSide := func(channels []<-chan struct{}) error {
+		for _, ch := range channels {
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
+		return nil
+	}
+	if err := drainSide(sideDone); err != nil {
+		return err
 	}
 	busyKey := s.convBusyKey(id)
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -309,7 +326,14 @@ func (s *Server) waitConversationQuiescent(ctx context.Context, id int64, sideDo
 		inflight := s.convInflight[id]
 		s.chatMu.Unlock()
 		if !turnBusy && inflight == 0 {
-			return nil
+			extraSide := s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.ConversationID == id })
+			if len(extraSide) == 0 {
+				return nil
+			}
+			if err := drainSide(extraSide); err != nil {
+				return err
+			}
+			continue
 		}
 		if turnBusy && doneCh != nil {
 			select {

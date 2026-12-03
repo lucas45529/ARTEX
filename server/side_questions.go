@@ -219,6 +219,10 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
 		return p, false
 	}
 	if kind == "conversation" {
+		if s.isConversationDeleting(id) {
+			writeErr(w, 409, "conversation is being deleted")
+			return p, false
+		}
 		c, err := s.m.pg.GetConversation(id)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -276,6 +280,13 @@ func (s *Server) registerSideRoutes(mux *http.ServeMux) {
 			mux.HandleFunc(method+" "+route.path+"/side-questions", func(w http.ResponseWriter, r *http.Request) {
 				p, ok := s.sideParent(w, r, route.kind)
 				if ok {
+					if p.ConversationID > 0 {
+						if !s.beginConversationOperation(p.ConversationID) {
+							writeErr(w, 409, "conversation is being deleted")
+							return
+						}
+						defer s.endConversationOperation(p.ConversationID)
+					}
 					s.handleSideQuestions(w, r, p)
 				}
 			})
@@ -287,6 +298,10 @@ func (s *Server) registerSideRoutes(mux *http.ServeMux) {
 
 func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p sidequestion.Parent) {
 	key := p.Key()
+	if p.ConversationID > 0 && s.isConversationDeleting(p.ConversationID) {
+		writeErr(w, 409, "conversation is being deleted")
+		return
+	}
 	if r.Method == "DELETE" {
 		s.side.commands.Lock()
 		defer s.side.commands.Unlock()
@@ -358,6 +373,10 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		writeErr(w, 409, "task is being archived or deleted")
 		return
 	}
+	if p.ConversationID > 0 && s.isConversationDeleting(p.ConversationID) {
+		writeErr(w, 409, "conversation is being deleted")
+		return
+	}
 	if existing, err := s.m.pg.ExistingSideRequest(r.Context(), key, in.ClientID); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -409,6 +428,10 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		return
 	}
 	if created {
+		if p.ConversationID > 0 && s.isConversationDeleting(p.ConversationID) {
+			writeErr(w, 409, "conversation is being deleted")
+			return
+		}
 		ctx, cancel := context.WithTimeout(s.ctx, 120*time.Second)
 		s.side.mu.Lock()
 		s.side.runs[e.ID] = sideRun{key: key, parent: p, cancel: cancel, done: make(chan struct{})}
