@@ -42,9 +42,107 @@ type anthropicOutputConfig struct {
 }
 
 type anthropicTool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"input_schema"`
+	Name         string         `json:"name"`
+	Description  string         `json:"description"`
+	InputSchema  map[string]any `json:"input_schema"`
+	CacheControl map[string]any `json:"cache_control,omitempty"`
+}
+
+type anthropicContentBlock struct {
+	Type         BlockType       `json:"type"`
+	Text         string          `json:"text,omitempty"`
+	Thinking     string          `json:"thinking,omitempty"`
+	Signature    string          `json:"signature,omitempty"`
+	Data         string          `json:"data,omitempty"`
+	ID           string          `json:"id,omitempty"`
+	Name         string          `json:"name,omitempty"`
+	Input        json.RawMessage `json:"input,omitempty"`
+	ToolUseID    string          `json:"tool_use_id,omitempty"`
+	Content      []ContentBlock  `json:"content,omitempty"`
+	IsError      bool            `json:"is_error,omitempty"`
+	CacheControl map[string]any  `json:"cache_control,omitempty"`
+}
+
+// MarshalJSON mirrors ContentBlock.MarshalJSON so empty thinking blocks retain
+// the required "thinking" key alongside any cache_control breakpoint.
+func (b anthropicContentBlock) MarshalJSON() ([]byte, error) {
+	if b.Type == BlockThinking {
+		return json.Marshal(struct {
+			Type         BlockType      `json:"type"`
+			Thinking     string         `json:"thinking"`
+			Signature    string         `json:"signature,omitempty"`
+			CacheControl map[string]any `json:"cache_control,omitempty"`
+		}{b.Type, b.Thinking, b.Signature, b.CacheControl})
+	}
+	type plain anthropicContentBlock
+	return json.Marshal(plain(b))
+}
+
+type anthropicMessage struct {
+	Role    Role                    `json:"role"`
+	Content []anthropicContentBlock `json:"content"`
+}
+
+type anthropicWireReq struct {
+	Model         string                 `json:"model"`
+	System        []anthropicSystemBlock `json:"system,omitempty"`
+	Messages      []anthropicMessage     `json:"messages"`
+	Tools         []anthropicTool        `json:"tools,omitempty"`
+	MaxTokens     int                    `json:"max_tokens"`
+	Temperature   *float64               `json:"temperature,omitempty"`
+	StopSequences []string               `json:"stop_sequences,omitempty"`
+	Thinking      *anthropicThinking     `json:"thinking,omitempty"`
+	OutputConfig  *anthropicOutputConfig `json:"output_config,omitempty"`
+	Stream        bool                   `json:"stream"`
+}
+
+const maxAnthropicCacheBreakpoints = 4
+
+func toAnthropicMessages(msgs []Message) []anthropicMessage {
+	out := make([]anthropicMessage, len(msgs))
+	for i, m := range msgs {
+		blocks := make([]anthropicContentBlock, len(m.Content))
+		for j, b := range m.Content {
+			blocks[j] = anthropicContentBlock{
+				Type:      b.Type,
+				Text:      b.Text,
+				Thinking:  b.Thinking,
+				Signature: b.Signature,
+				Data:      b.Data,
+				ID:        b.ID,
+				Name:      b.Name,
+				Input:     b.Input,
+				ToolUseID: b.ToolUseID,
+				Content:   b.Content,
+				IsError:   b.IsError,
+			}
+		}
+		out[i] = anthropicMessage{Role: m.Role, Content: blocks}
+	}
+	return out
+}
+
+// applyAnthropicCacheBreakpoints places ephemeral cache breakpoints on the last
+// tool and the last content block of the last message while strictly respecting
+// Anthropic's hard limit of 4 cache_control blocks across System + Tools + Messages.
+func applyAnthropicCacheBreakpoints(system []anthropicSystemBlock, tools []anthropicTool, msgs []anthropicMessage) {
+	used := 0
+	for _, sb := range system {
+		if sb.CacheControl != nil {
+			used++
+		}
+	}
+	if len(tools) > 0 && used < maxAnthropicCacheBreakpoints {
+		tools[len(tools)-1].CacheControl = map[string]any{"type": "ephemeral"}
+		used++
+	}
+	if len(msgs) > 0 && used < maxAnthropicCacheBreakpoints {
+		last := &msgs[len(msgs)-1]
+		if len(last.Content) > 0 {
+			last.Content[len(last.Content)-1].CacheControl = map[string]any{"type": "ephemeral"}
+			used++
+		}
+	}
 }
 
 func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
@@ -62,17 +160,22 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 		thinkingType = req.Thinking
 		thinkingEnabled = req.Thinking == "enabled"
 	}
-	body := anthropicReq{
+	system := buildAnthropicSystem(req)
+	msgs := toAnthropicMessages(mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled)))
+	var tools []anthropicTool
+	for _, t := range req.Tools {
+		tools = append(tools, anthropicTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
+	}
+	applyAnthropicCacheBreakpoints(system, tools, msgs)
+	body := anthropicWireReq{
 		Model:         p.cfg.Model,
-		Messages:      mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled)),
+		System:        system,
+		Messages:      msgs,
+		Tools:         tools,
 		MaxTokens:     maxTok,
 		Temperature:   req.Temperature,
 		StopSequences: req.Stop,
 		Stream:        stream,
-		System:        buildAnthropicSystem(req),
-	}
-	for _, t := range req.Tools {
-		body.Tools = append(body.Tools, anthropicTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 	}
 	if thinkingType != "" {
 		body.Thinking = &anthropicThinking{Type: thinkingType}

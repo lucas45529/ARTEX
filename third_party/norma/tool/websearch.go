@@ -246,8 +246,10 @@ func (p *ddgsProvider) Search(ctx context.Context, query string, limit int) ([]S
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	// A browser-like UA — the endpoint blocks obviously-automated clients.
-	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
 	req.Header.Set("Referer", "https://html.duckduckgo.com/")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "de-DE,de;q=0.9,en;q=0.8")
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return nil, err
