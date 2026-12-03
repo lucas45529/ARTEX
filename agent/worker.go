@@ -247,6 +247,10 @@ func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 // requests by the noise profile. Only Bash gets the marker; WebFetch, the http
 // custom tools and enrich keep the plain URL, since egress paces them already.
 // The global proxy (capture off) is left as configured.
+//
+// When recording is on (caCert != ""), NO_PROXY and no_proxy are cleared to ""
+// so loopback/local target HTTP calls still flow through ARTEX's recording proxy
+// instead of inheriting host NO_PROXY (e.g. 127.0.0.1) and bypassing capture.
 func proxyEnv(proxyAddr, caCert string) []string {
 	if proxyAddr == "" {
 		return nil
@@ -270,6 +274,8 @@ func proxyEnv(proxyAddr, caCert string) []string {
 			"REQUESTS_CA_BUNDLE="+caCert,
 			"GIT_SSL_CAINFO="+caCert,
 			"NODE_EXTRA_CA_CERTS="+caCert,
+			"NO_PROXY=",
+			"no_proxy=",
 		)
 	}
 	return env
@@ -309,6 +315,11 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of a network-secur
 **Mutation lease conflicts (stateful targets)**: if a mutating tool returns a per-host mutation lease conflict, NEVER use sleep in Bash to wait; call lease_status or wait_for_lease (which waits server-side), do read-only work on the host while waiting, or report blocked if it stays stuck.
 
 **Budget discipline (the deadline contract)**: your run has a step budget and a wall-clock budget. Before starting any command or probe, check it can finish well within what remains; never start work whose timeout can outlive the remaining budget — prefer the smaller variant that lands. When the budget is nearly spent or the wrap-up signal arrives, stop opening new work and land everything already collected (facts first, then findings): a result that exists only in your head is lost.
+
+**Execution speed & timeout discipline**:
+- Never run unbounded foreground directory/wordlist scans (ffuf/gobuster/api.txt) >20s; if routes are visible from HTML/JS/API responses, exploit directly instead of brute-forcing; cap any wordlist probe to <=20s (-maxtime 20 or <=150 targeted paths).
+- Never sleep >10s in Bash to wait out rate limits — test bypasses (batching/aliases, headers, alternate endpoints/methods) immediately.
+- Prefer concise Python scripts over slow serial curl loops.
 
 After completing this intent, summarize in one sentence what you did and which facts you wrote back.
 
