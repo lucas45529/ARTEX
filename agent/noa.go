@@ -33,7 +33,7 @@ func noaWarn(session string) func(string) {
 // it reports via onWarn and falls back to the built-in compaction. On success it clears
 // opts.Compaction, avoiding agentcore's "two context managers set at once" warning.
 func enableNoa(opts *agentcore.Options, enabled func() bool, archiveRoot, sessionID string, onWarn func(string)) {
-	if enabled == nil || !enabled() {
+	if privateModeEnabled() || enabled == nil || !enabled() {
 		return
 	}
 	if opts.OnWarn == nil {

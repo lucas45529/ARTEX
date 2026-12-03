@@ -88,7 +88,10 @@ func IsolationSelfTest(p ExecPrivilege, t IsolationTargets) error {
 func isolationSpec(p ExecPrivilege, t IsolationTargets) isolationProbeSpec {
 	spec := isolationProbeSpec{UID: p.UID, GID: p.GID, ServerPID: os.Getpid()}
 	if t.KeyDir != "" {
-		spec.Unreadable = append(spec.Unreadable, filepath.Join(t.KeyDir, "jwt.key"), filepath.Join(t.KeyDir, "secret.key"))
+		if !isEphemeralJWT() {
+			spec.Unreadable = append(spec.Unreadable, filepath.Join(t.KeyDir, "jwt.key"))
+		}
+		spec.Unreadable = append(spec.Unreadable, filepath.Join(t.KeyDir, "secret.key"))
 	}
 	if t.ConfigPath != "" {
 		spec.Unreadable = append(spec.Unreadable, t.ConfigPath)

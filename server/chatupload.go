@@ -4,13 +4,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -100,9 +103,11 @@ func (s *Server) resolveUploadDir(w http.ResponseWriter, r *http.Request, create
 			writeErr(w, 404, "task not found")
 			return "", nil, false
 		}
-		if !s.engine.beginTaskOperation(id) {
-			writeErr(w, http.StatusConflict, "Task is being deleted; cannot upload attachments")
-			return "", nil, false
+		if s.engine != nil {
+			if !s.engine.beginTaskOperation(t.ID) {
+				writeErr(w, http.StatusConflict, "Task is being deleted; cannot upload attachments")
+				return "", nil, false
+			}
 		}
 		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 		var base string
@@ -111,23 +116,35 @@ func (s *Server) resolveUploadDir(w http.ResponseWriter, r *http.Request, create
 		} else {
 			base = filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10), "main")
 		}
-		return filepath.Join(base, "uploads"), func() { s.engine.decInflight(id) }, true
+		var done func()
+		if s.engine != nil {
+			resolvedID := t.ID
+			done = func() { s.engine.decInflight(resolvedID) }
+		}
+		return filepath.Join(base, "uploads"), done, true
 	case "session":
 		convID, valid := parseSessionConvID(id)
 		if !valid {
 			writeErr(w, 400, "invalid conversation id")
 			return "", nil, false
 		}
+		if !s.beginConversationOperation(convID) {
+			writeErr(w, http.StatusConflict, "Conversation is being deleted; cannot modify attachments")
+			return "", nil, false
+		}
 		pg := s.pg(w)
 		if pg == nil {
+			s.endConversationOperation(convID)
 			return "", nil, false
 		}
 		c, err := pg.GetConversation(convID)
 		if err != nil {
+			s.endConversationOperation(convID)
 			writeErr(w, 500, err.Error())
 			return "", nil, false
 		}
 		if c == nil {
+			s.endConversationOperation(convID)
 			writeErr(w, 404, "conversation not found")
 			return "", nil, false
 		}
@@ -137,7 +154,7 @@ func (s *Server) resolveUploadDir(w http.ResponseWriter, r *http.Request, create
 		} else {
 			base = filepath.Join(s.m.dir, "sessions", id)
 		}
-		return filepath.Join(base, "uploads"), nil, true
+		return filepath.Join(base, "uploads"), func() { s.endConversationOperation(convID) }, true
 	default: // staging
 		if create {
 			if err := closeDraftListing(filepath.Join(s.m.dir, "drafts")); err != nil {
@@ -149,6 +166,66 @@ func (s *Server) resolveUploadDir(w http.ResponseWriter, r *http.Request, create
 	}
 }
 
+func refuseSymlinkPathComponents(baseDir, targetDir string) error {
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(targetDir)
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("upload directory escapes data root")
+	}
+	cur := cleanBase
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink in upload directory path")
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("upload path component is not a directory")
+		}
+	}
+	return nil
+}
+
+func saveUploadInRoot(root *os.Root, hdr *multipart.FileHeader, name string) error {
+	src, err := hdr.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	out, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, src)
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = root.Remove(name)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = root.Remove(name)
+		return closeErr
+	}
+	return nil
+}
+
+func removeIfEmptyDir(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err == nil && len(entries) == 0 {
+		_ = os.Remove(dir)
+	}
+}
+
 func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	dir, cleanup, ok := s.resolveUploadDir(w, r, true)
 	if !ok {
@@ -157,10 +234,20 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	if cleanup != nil {
 		defer cleanup()
 	}
+	if err := refuseSymlinkPathComponents(s.m.dir, dir); err != nil {
+		writeErr(w, 400, "invalid upload directory: "+err.Error())
+		return
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		writeErr(w, 500, "failed to open upload directory: "+err.Error())
+		return
+	}
+	defer root.Close()
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload+chatUploadMultipartOverhead)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var sizeErr *http.MaxBytesError
@@ -186,22 +273,35 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]chatAttachment, 0, len(files))
+	created := make([]string, 0, len(files))
+	rollbackCreated := func() {
+		for _, base := range created {
+			_ = root.Remove(base)
+		}
+	}
 	for _, hdr := range files {
 		name := filepath.Base(hdr.Filename) // strip any path component
-		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		if !validUploadFilename(name) {
 			continue
 		}
 		dest, err := uniqueUploadPath(dir, name)
 		if err != nil {
-			writeErr(w, 500, "Save failed: "+err.Error())
-			return
-		}
-		if err := saveUpload(hdr, dest); err != nil {
+			rollbackCreated()
 			writeErr(w, 500, "Save failed: "+err.Error())
 			return
 		}
 		base := filepath.Base(dest)
+		if err := saveUploadInRoot(root, hdr, base); err != nil {
+			rollbackCreated()
+			writeErr(w, 500, "Save failed: "+err.Error())
+			return
+		}
+		created = append(created, base)
 		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
+	}
+	if len(out) == 0 {
+		writeErr(w, 400, "missing valid upload file")
+		return
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
@@ -209,6 +309,7 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/chat/upload?scope=task|session|staging&id=<id>&name=<filename>
 // deletes a previously uploaded attachment inside that scope's uploads directory.
 func (s *Server) chatUploadDelete(w http.ResponseWriter, r *http.Request) {
+	scope := r.URL.Query().Get("scope")
 	dir, cleanup, ok := s.resolveUploadDir(w, r, false)
 	if !ok {
 		return
@@ -221,6 +322,10 @@ func (s *Server) chatUploadDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid file name")
 		return
 	}
+	if err := refuseSymlinkPathComponents(s.m.dir, dir); err != nil {
+		writeErr(w, 400, "invalid upload directory: "+err.Error())
+		return
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -230,9 +335,9 @@ func (s *Server) chatUploadDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "failed to open upload directory: "+err.Error())
 		return
 	}
-	defer root.Close()
 	info, err := root.Lstat(name)
 	if err != nil {
+		root.Close()
 		if errors.Is(err, os.ErrNotExist) {
 			writeErr(w, 404, "file not found")
 			return
@@ -241,20 +346,28 @@ func (s *Server) chatUploadDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if info.IsDir() {
+		root.Close()
 		writeErr(w, 400, "cannot delete a directory")
 		return
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
+		root.Close()
 		writeErr(w, 400, "refusing to delete a symlink")
 		return
 	}
 	if err := root.Remove(name); err != nil {
+		root.Close()
 		if errors.Is(err, os.ErrNotExist) {
 			writeErr(w, 404, "file not found")
 			return
 		}
 		writeErr(w, 500, "failed to delete file: "+err.Error())
 		return
+	}
+	root.Close()
+	removeIfEmptyDir(dir)
+	if scope == "staging" {
+		removeIfEmptyDir(filepath.Dir(dir))
 	}
 	writeJSON(w, 200, map[string]any{"deleted": name})
 }
@@ -341,4 +454,111 @@ func humanBytes(n int64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
+}
+
+var draftPathPattern = regexp.MustCompile(`drafts[/\\]([A-Za-z0-9_-]+)[/\\]uploads[/\\]`)
+
+// extractDraftIDs finds distinct valid staging draft IDs referenced inside texts.
+func extractDraftIDs(texts ...string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, txt := range texts {
+		for _, m := range draftPathPattern.FindAllStringSubmatch(txt, -1) {
+			id := m[1]
+			if !safeChatID.MatchString(id) {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+const staleDraftAge = 24 * time.Hour
+
+// cleanupOrphanDrafts removes empty staging draft directories and stale drafts
+// older than maxAge that are not referenced by any active task description/goal.
+func (s *Server) cleanupOrphanDrafts(maxAge time.Duration) int {
+	if s.m == nil || s.m.dir == "" {
+		return 0
+	}
+	draftsRoot := filepath.Join(s.m.dir, "drafts")
+	entries, err := os.ReadDir(draftsRoot)
+	if err != nil {
+		return 0
+	}
+	referenced := map[string]struct{}{}
+	for _, t := range s.m.List() {
+		for _, did := range extractDraftIDs(t.Description, t.Goal) {
+			referenced[did] = struct{}{}
+		}
+	}
+	removed := 0
+	cutoff := time.Now().Add(-maxAge)
+	for _, ent := range entries {
+		name := ent.Name()
+		if !ent.IsDir() || !safeChatID.MatchString(name) {
+			continue
+		}
+		if _, keep := referenced[name]; keep {
+			continue
+		}
+		draftDir := filepath.Join(draftsRoot, name)
+		uploadsDir := filepath.Join(draftDir, "uploads")
+		upEntries, upErr := os.ReadDir(uploadsDir)
+		isEmpty := upErr != nil || len(upEntries) == 0
+		if isEmpty {
+			if os.RemoveAll(draftDir) == nil {
+				removed++
+			}
+			continue
+		}
+		if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
+			if os.RemoveAll(draftDir) == nil {
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
+// cleanupOrphanConversationArtifacts removes leftover session directories for
+// conversations that no longer exist in PostgreSQL and are not active/deleting.
+func (s *Server) cleanupOrphanConversationArtifacts() int {
+	if s.m == nil || s.m.dir == "" || s.m.pg == nil {
+		return 0
+	}
+	sessionsDir := filepath.Join(s.m.dir, "sessions")
+	entries, err := os.ReadDir(sessionsDir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		convID, ok := parseSessionConvID(ent.Name())
+		if !ok {
+			continue
+		}
+		busyKey := s.convBusyKey(convID)
+		s.chatMu.Lock()
+		active := s.chatBusy[busyKey] || s.chatDeleting[busyKey] || s.convInflight[convID] > 0
+		s.chatMu.Unlock()
+		if active {
+			continue
+		}
+		c, err := s.m.pg.GetConversation(convID)
+		if err != nil || c != nil {
+			continue
+		}
+		s.removeConversationFiles(convID)
+		removed++
+	}
+	return removed
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"iter"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
@@ -110,6 +111,14 @@ type Recorder struct {
 	enabled         func() bool // reports whether recording is currently on; nil = always record
 }
 
+func privateModeEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_PRIVATE_MODE"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
 // profName is the LLM profile name (e.g. "default"); may be empty. thinkingType /
 // reasoningEffort are the config-level thinking params actually sent to the API
@@ -156,7 +165,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	// llm_record setting. Lightweight usage metering always runs — it powers token
 	// stats and must be complete even for interrupted/failed runs, so it is NOT
 	// gated. Only body serialization + response accumulation are skipped when off.
-	recordBodies := r.enabled == nil || r.enabled()
+	recordBodies := !privateModeEnabled() && (r.enabled == nil || r.enabled())
 	collectContext := ContextTelemetryEnabled()
 	start := time.Now()
 	session := transcript.SessionIDFrom(ctx)
@@ -281,7 +290,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 // Complete implements the atomic completion path while preserving the same
 // usage metering, normalized body recording and raw wire capture as Stream.
 func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	recordBodies := r.enabled == nil || r.enabled()
+	recordBodies := !privateModeEnabled() && (r.enabled == nil || r.enabled())
 	collectContext := ContextTelemetryEnabled()
 	start := time.Now()
 	session := transcript.SessionIDFrom(ctx)
@@ -346,7 +355,7 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 	if sink, _ := ctx.Value(usageSinkContextKey{}).(func(llm.Usage)); sink != nil {
 		sink(usage)
 	}
-	if r.pg == nil {
+	if r.pg == nil || privateModeEnabled() {
 		return
 	}
 	err := r.pg.InsertLLMUsage(&db.LLMUsage{

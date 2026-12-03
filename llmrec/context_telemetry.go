@@ -23,6 +23,9 @@ const ContextTelemetryEnv = "ARTEX_CONTEXT_TELEMETRY"
 // ContextTelemetryEnabled reports whether context telemetry is on. Default true;
 // only an explicit falsy value (0, false, off, no; case-insensitive) turns it off.
 func ContextTelemetryEnabled() bool {
+	if privateModeEnabled() {
+		return false
+	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(ContextTelemetryEnv))) {
 	case "0", "false", "off", "no":
 		return false

@@ -533,8 +533,8 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// Asset auto-completion engine (§5): HTTP probes routed through the recording
 	// proxy (via m.ProxyAddr, which honors the traffic-capture toggle).
 	m.trafficOn = pg.GetBool(settingTrafficCapture, false)
-	// LLM recording switch (off by default). The recorder reads this flag on every call.
-	m.llmRecOn = pg.GetBool(settingLLMRecord, false)
+	// LLM recording switch (off by default, always forced off in private mode). The recorder reads this flag on every call.
+	m.llmRecOn = !isPrivateMode() && pg.GetBool(settingLLMRecord, false)
 	// Load persisted web-search config (default: off, ddgs).
 	m.webSearchOn = pg.GetBool(settingWebSearchOn, false)
 	if v, ok, _ := pg.GetSetting(settingWebSearchBackend); ok && v != "" {
@@ -600,9 +600,11 @@ func (m *Manager) SetTrafficEnabled(on bool) error {
 }
 
 // LLMRecordEnabled reports whether LLM request/response recording is on
-// (off by default; settings.llm_record). The recorder consults this per call, so the
-// toggle takes effect immediately without rebuilding agents.
+// (off by default; settings.llm_record). Always false in private mode.
 func (m *Manager) LLMRecordEnabled() bool {
+	if isPrivateMode() {
+		return false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.llmRecOn
@@ -611,6 +613,9 @@ func (m *Manager) LLMRecordEnabled() bool {
 // SetLLMRecordEnabled persists and applies the LLM-record toggle. Effective at
 // once — no applyLLM needed, since the recorder reads the flag on every call.
 func (m *Manager) SetLLMRecordEnabled(on bool) error {
+	if on && isPrivateMode() {
+		return errors.New("llm_record cannot be enabled in private mode")
+	}
 	if err := m.pg.SetBool(settingLLMRecord, on); err != nil {
 		return err
 	}
@@ -621,15 +626,20 @@ func (m *Manager) SetLLMRecordEnabled(on bool) error {
 }
 
 // NoaCompactionEnabled reports whether the experimental noa context-compression
-// mechanism is on (off by default; settings.noa_compaction). Read per agent run via the
-// injected resolver, so a toggle takes effect on the next run without rebuild.
+// mechanism is on (off by default; settings.noa_compaction). Always false in private mode.
 func (m *Manager) NoaCompactionEnabled() bool {
+	if isPrivateMode() {
+		return false
+	}
 	return m.pg.GetBool(settingNoaCompaction, false)
 }
 
 // SetNoaCompaction persists the noa toggle. Effective on the next agent run —
 // the resolver reads it per run, so no rebuild is needed.
 func (m *Manager) SetNoaCompaction(on bool) error {
+	if on && isPrivateMode() {
+		return errors.New("noa_compaction cannot be enabled in private mode")
+	}
 	return m.pg.SetBool(settingNoaCompaction, on)
 }
 
@@ -1722,7 +1732,22 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 
 	var fileStage *taskFileDeleteStage
 	if opts.DeleteFiles {
-		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID)
+		var draftDirs []string
+		referencedElsewhere := map[string]struct{}{}
+		for _, t := range m.List() {
+			if t.ID == id {
+				continue
+			}
+			for _, did := range extractDraftIDs(t.Description, t.Goal) {
+				referencedElsewhere[did] = struct{}{}
+			}
+		}
+		for _, did := range extractDraftIDs(registered.Description, registered.Goal) {
+			if _, shared := referencedElsewhere[did]; !shared {
+				draftDirs = append(draftDirs, filepath.Join(m.dir, "drafts", did))
+			}
+		}
+		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID, draftDirs...)
 		if err != nil {
 			return result, err
 		}
@@ -1845,10 +1870,11 @@ type taskFileDeleteStage struct {
 // directory and owned transcripts to a same-filesystem staging directory. The
 // trailing dash in the transcript prefix is significant: exploration 12 must not
 // match exploration 123.
-func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDeleteStage, error) {
+func stageTaskFiles(dataDir, taskID string, explorationID int64, extraDirs ...string) (*taskFileDeleteStage, error) {
 	stage := &taskFileDeleteStage{}
 	var targets []string
-	for _, dir := range []string{filepath.Join(dataDir, "tasks", taskID), agent.TaskSpillDir(dataDir, taskID)} {
+	candidates := append([]string{filepath.Join(dataDir, "tasks", taskID), agent.TaskSpillDir(dataDir, taskID)}, extraDirs...)
+	for _, dir := range candidates {
 		if _, err := os.Lstat(dir); err == nil {
 			targets = append(targets, dir)
 		} else if !os.IsNotExist(err) {

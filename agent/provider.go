@@ -633,9 +633,13 @@ func logTestConnection(c Config, capt *llmrec.Capture) {
 		return
 	}
 	for i, a := range attempts {
+		body := clipBody(a.Body)
+		if privateModeEnabled() {
+			body = "(redacted in private mode)"
+		}
 		slog.Info("[llm-test] connection attempt",
 			"provider", c.Provider(), "model", c.Model, "base_url", c.BaseURL,
-			"attempt", i+1, "attempts", len(attempts), "status", a.Status, "response_body", clipBody(a.Body))
+			"attempt", i+1, "attempts", len(attempts), "status", a.Status, "response_body", body)
 	}
 }
 
