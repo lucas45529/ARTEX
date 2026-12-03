@@ -28,7 +28,10 @@ func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary
 	sysText += def.FindingGuidance + def.SkillIndex
 	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
 	if block == "" {
-		return []string{sysText}, 0
+		if sysText == "" {
+			return []string{sysText}, 0
+		}
+		return []string{sysText}, 1
 	}
 	system = []string{sysText, block}
 	boundary = len(system) // b >= len → whole system prompt cached (SDK guard)
@@ -60,8 +63,8 @@ var secondaryWorkerTools = []string{
 	"ingest_bbot",
 	"ingest_scan_output",
 	"knowledge_lookup",
-	"list_task_credentials",
-	"save_task_credential",
+	"lease_status",
+	"red_race",
 	"search_all_worker_traces",
 	"shell_close",
 	"shell_list",
@@ -69,10 +72,27 @@ var secondaryWorkerTools = []string{
 	"shell_read",
 	"shell_send",
 	"sleep",
+	"wait_for_lease",
 }
 
-// DeferSecondaryToolsEnabled reports whether secondary worker tools should be
-// deferred from the eager tool schema list (default true).
+var secondaryPlannerTools = []string{
+	"Edit",
+	"Glob",
+	"Grep",
+	"LS",
+	"MultiEdit",
+	"Write",
+	"add_company_scope",
+	"expand_digest",
+	"get_worker_trace",
+	"knowledge_lookup",
+	"list_companies",
+	"search_all_worker_traces",
+	"wait_for_lease",
+}
+
+// DeferSecondaryToolsEnabled reports whether secondary worker/planner tools should
+// be deferred from the eager tool schema list (default true).
 func DeferSecondaryToolsEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(DeferSecondaryToolsEnv))) {
 	case "0", "false", "off", "no":
@@ -86,6 +106,14 @@ func DeferSecondaryToolsEnabled() bool {
 func SecondaryWorkerToolNames() []string {
 	out := make([]string, len(secondaryWorkerTools))
 	copy(out, secondaryWorkerTools)
+	return out
+}
+
+// SecondaryPlannerToolNames returns a sorted copy of the secondary planner tool
+// names deferred when DeferSecondaryToolsEnabled() is true.
+func SecondaryPlannerToolNames() []string {
+	out := make([]string, len(secondaryPlannerTools))
+	copy(out, secondaryPlannerTools)
 	return out
 }
 
@@ -108,12 +136,10 @@ func ToolQueryFrom(ctx context.Context) string {
 }
 
 var corePentestSkills = map[string]bool{
-	"api-recon":                 true,
-	"api-security":              true,
-	"bbot-recon":                true,
-	"third-party-code-review":   true,
-	"web-authz-testing":         true,
-	"pentest-injection-classes": true,
+	"api-recon":               true,
+	"api-security":            true,
+	"bbot-recon":              true,
+	"third-party-code-review": true,
 }
 
 func isCorePentestSkill(s SkillInfo) bool {

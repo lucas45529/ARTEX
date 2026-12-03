@@ -151,6 +151,17 @@ func TestPollLoopDetector(t *testing.T) {
 				{id: "3", tool: "WebFetch", input: `{"url":"https://a.ctf/status"}`, output: "pending", want: false},
 			},
 		},
+		{
+			name: "lowercase_sleep_via_execute_extra_tool_triggers_on_third_repeat",
+			steps: []step{
+				{id: "1", tool: "ExecuteExtraTool", input: `{"tool_name":"WebFetch","params":{"url":"https://a.ctf/status"}}`, output: "pending"},
+				{id: "m1", tool: "ExecuteExtraTool", input: `{"tool_name":"lease_status"}`, output: "ok"},
+				{id: "s1", tool: "ExecuteExtraTool", input: `{"tool_name":"sleep","params":{"seconds":30}}`, output: "slept"},
+				{id: "2", tool: "ExecuteExtraTool", input: `{"tool_name":"WebFetch","params":{"url":"https://a.ctf/status"}}`, output: "pending"},
+				{id: "s2", tool: "sleep", input: `{"seconds":30}`, output: "slept"},
+				{id: "3", tool: "ExecuteExtraTool", input: `{"tool_name":"WebFetch","params":{"url":"https://a.ctf/status"}}`, output: "pending", want: true},
+			},
+		},
 	}
 
 	for _, tc := range cases {

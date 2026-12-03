@@ -200,6 +200,7 @@ func wireAgentAugmentWithDataDir(pg *db.DB, skillDir, dataDir string, hostTools 
 			}
 		}
 		allNames, globalNames = applyWorkerSecondaryDeferral(a.Key, a.InteractiveShell, allNames, globalNames, globalSet, unlock)
+		allNames, globalNames = applyPlannerSecondaryDeferral(a.Key, allNames, globalNames, globalSet, unlock)
 
 		cleanup := func() {
 			for _, c := range closers {
@@ -229,27 +230,48 @@ func wireAgentAugmentWithDataDir(pg *db.DB, skillDir, dataDir string, hostTools 
 // is enabled (default true), sorting both slices deterministically.
 func applyWorkerSecondaryDeferral(agentKey string, interactiveShell bool, allNames, globalNames []string, globalSet map[string]bool, unlock *actool.UnlockSet) ([]string, []string) {
 	if agentKey == "worker" && agent.DeferSecondaryToolsEnabled() {
-		deferredSet := make(map[string]bool, len(allNames))
-		for _, n := range allNames {
-			deferredSet[n] = true
+		return applySecondaryDeferralList(agent.SecondaryWorkerToolNames(), func(name string) bool {
+			return strings.HasPrefix(name, "shell_") && (!interactiveShell || actool.InteractiveShellDisabled())
+		}, allNames, globalNames, globalSet, unlock)
+	}
+	sort.Strings(allNames)
+	sort.Strings(globalNames)
+	return allNames, globalNames
+}
+
+// applyPlannerSecondaryDeferral adds low-frequency planner tools to the deferred +
+// global + unlock sets for planner runs when ARTEX_DEFER_SECONDARY_TOOLS is enabled,
+// sorting both slices deterministically.
+func applyPlannerSecondaryDeferral(agentKey string, allNames, globalNames []string, globalSet map[string]bool, unlock *actool.UnlockSet) ([]string, []string) {
+	if agentKey == "planner" && agent.DeferSecondaryToolsEnabled() {
+		return applySecondaryDeferralList(agent.SecondaryPlannerToolNames(), nil, allNames, globalNames, globalSet, unlock)
+	}
+	sort.Strings(allNames)
+	sort.Strings(globalNames)
+	return allNames, globalNames
+}
+
+func applySecondaryDeferralList(names []string, skip func(string) bool, allNames, globalNames []string, globalSet map[string]bool, unlock *actool.UnlockSet) ([]string, []string) {
+	deferredSet := make(map[string]bool, len(allNames))
+	for _, n := range allNames {
+		deferredSet[n] = true
+	}
+	for _, name := range names {
+		if skip != nil && skip(name) {
+			continue
 		}
-		for _, name := range agent.SecondaryWorkerToolNames() {
-			if strings.HasPrefix(name, "shell_") && (!interactiveShell || actool.InteractiveShellDisabled()) {
-				continue
-			}
-			if !deferredSet[name] {
-				allNames = append(allNames, name)
-				deferredSet[name] = true
-			}
-			if globalSet != nil && !globalSet[name] {
-				globalNames = append(globalNames, name)
-				globalSet[name] = true
-			} else if globalSet == nil && !contains(globalNames, name) {
-				globalNames = append(globalNames, name)
-			}
-			if unlock != nil {
-				unlock.Add(name)
-			}
+		if !deferredSet[name] {
+			allNames = append(allNames, name)
+			deferredSet[name] = true
+		}
+		if globalSet != nil && !globalSet[name] {
+			globalNames = append(globalNames, name)
+			globalSet[name] = true
+		} else if globalSet == nil && !contains(globalNames, name) {
+			globalNames = append(globalNames, name)
+		}
+		if unlock != nil {
+			unlock.Add(name)
 		}
 	}
 	sort.Strings(allNames)
