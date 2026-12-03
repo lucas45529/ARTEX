@@ -164,16 +164,15 @@ func (t *ToolSet) triggerEnrichment(ctx context.Context, typ string, id int64, i
 func (t *ToolSet) insertAssets() actool.CoreTool {
 	return writeTool(
 		"insert_assets",
-		"Register newly discovered assets in bulk; multiple types can be mixed in one call (see the type enum).\n"+
-			"Required fields per type: root_domain→domain; ip→ip (must be IPv4/IPv6, not a hostname); subdomain→domain; app→app_name; service(HTTP)→url; service(non-HTTP)→service_name+port (at least one of ip/domain); endpoint→url+method. See each field's own description for the rest.\n"+
-			"auth/technologies/params are append-merged, not overwritten.\n"+
-			"Returns: {results:[{index,id,type}], errors:[{index,error}]}",
+		"Bulk-register discovered assets (mixable types).\n"+
+			"Required per type: root_domain→domain; ip→ip (IPv4/IPv6, not hostname); subdomain→domain; app→app_name; service(HTTP)→url; service(non-HTTP)→service_name+port (+ ip/domain); endpoint→url+method.\n"+
+			"auth/technologies/params append-merge; discoveries auto-scope under declared roots. Returns {results:[{index,id,type}], errors:[{index,error}]}.",
 		obj(map[string]any{
 			// task_id is not exposed to the model: which task a worker belongs to is
 			// authoritatively assigned by the program via SetTaskID (see handler).
 			"assets": map[string]any{
 				"type":        "array",
-				"description": "asset array; each element is one asset record",
+				"description": "asset records",
 				"items": obj(map[string]any{
 					"type": map[string]any{
 						"type":        "string",
@@ -181,63 +180,63 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						"description": "asset type",
 					},
 					// root_domain / subdomain
-					"domain":      str("root domain or subdomain (required for root_domain/subdomain)"),
-					"icp":         str("ICP registration number (optional)"),
-					"record_type": str("DNS record type: A/AAAA/CNAME/MX etc. (optional for subdomain)"),
+					"domain":      str("root/subdomain (req: root_domain, subdomain)"),
+					"icp":         str("ICP registration"),
+					"record_type": str("DNS type: A/AAAA/CNAME/MX etc. (subdomain)"),
 					"record_value": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
-						"description": "list of DNS record values (optional for subdomain, e.g. [\"1.2.3.4\",\"2.3.4.5\"])",
+						"description": "DNS record values (subdomain)",
 					},
 					// ip
-					"ip": str("IP address — must be an IPv4/IPv6 address, not a hostname (for a hostname use the domain field of type=subdomain); required for ip type; may be filled for service/endpoint types to link the IP"),
+					"ip": str("IPv4/IPv6 address, not hostname (req: ip; optional link for service/endpoint)"),
 					"bound_domains": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
-						"description": "list of domains bound to this IP (optional for ip type)",
+						"description": "domains bound to IP (ip)",
 					},
 					"open_ports": map[string]any{
 						"type":        "array",
-						"description": "list of open ports (optional for ip type)",
+						"description": "open ports (ip)",
 						"items": obj(map[string]any{
-							"port":    intp("port number"),
-							"service": str("service name, e.g. http/ssh/mysql (optional)"),
+							"port":    intp("port"),
+							"service": str("service name, e.g. http/ssh"),
 						}, "port"),
 					},
 					// app
-					"app_name":    str("application name (required for app type)"),
-					"bundle_id":   str("Bundle ID (optional for app type)"),
-					"category":    str("application category (optional)"),
-					"description": str("application description (optional)"),
-					"app_icp":     str("application ICP registration (optional)"),
-					"company_id":  intp("owning company id (optional for app type; an app cannot be auto-attributed via scope, so specify it explicitly. The id is returned by add_company_scope)"),
+					"app_name":    str("app name (req: app)"),
+					"bundle_id":   str("bundle ID (app)"),
+					"category":    str("app category"),
+					"description": str("app description"),
+					"app_icp":     str("app ICP registration"),
+					"company_id":  intp("owning company id from add_company_scope (app; not auto-attributed)"),
 					// service (http)
-					"url":         str("full URL, including scheme and port (required for HTTP service; service_type is auto-set to http)"),
-					"status_code": intp("HTTP response status code, e.g. 200/301/403/404 (optional)"),
+					"url":         str("full URL with scheme/port (req: HTTP service; sets service_type=http)"),
+					"status_code": intp("HTTP status code"),
 					"content_length": map[string]any{
 						"type":        "integer",
-						"description": "HTTP response body size in bytes (optional)",
+						"description": "HTTP response bytes",
 					},
-					"page_title":   str("page <title> content (optional)"),
-					"favicon_mmh3": str("favicon MMH3 hash (optional)"),
+					"page_title":   str("HTML <title>"),
+					"favicon_mmh3": str("favicon MMH3 hash"),
 					"technologies": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
-						"description": "fingerprint/tech-stack list, e.g. [\"Nginx\",\"Vue\",\"Bootstrap\"] (optional)",
+						"description": "tech stack list (appended)",
 					},
 					"auth": map[string]any{
 						"type":        "array",
-						"description": "list of discovered credentials, each with fields like type/username/password (optional, appended not overwritten)",
+						"description": "credentials {type,username,password} (appended)",
 						"items":       map[string]any{"type": "object"},
 					},
 					// service (other, non-HTTP)
-					"service_name": str("service name, e.g. ssh/mysql/redis (required for non-HTTP service)"),
-					"port":         intp("port number (required for non-HTTP service)"),
+					"service_name": str("service name, e.g. ssh/mysql (req: non-HTTP service)"),
+					"port":         intp("port number (req: non-HTTP service)"),
 					// endpoint
-					"method": str("HTTP method: GET/POST/PUT/PATCH/DELETE etc. (required for endpoint)"),
+					"method": str("HTTP method (req: endpoint)"),
 					"params": map[string]any{
 						"type":        "array",
-						"description": "list of request parameters, each with location(query/body/header/path)/name/value/type (optional, appended not overwritten)",
+						"description": "request params {location,name,value,type} (appended)",
 						"items":       map[string]any{"type": "object"},
 					},
 				}, "type"),

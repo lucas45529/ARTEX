@@ -195,3 +195,57 @@ func TestLeaseToolsSeededForPlannerAndWorkerAndPolicies(t *testing.T) {
 		t.Fatalf("workerDefaultTmpl should mention wait_for_lease")
 	}
 }
+
+func TestWaitForLeaseDefaultAndCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		maxWaitS int
+		want     time.Duration
+	}{
+		{0, 25 * time.Second},
+		{-10, 25 * time.Second},
+		{10, 10 * time.Second},
+		{25, 25 * time.Second},
+		{45, 45 * time.Second},
+		{120, 45 * time.Second},
+		{300, 45 * time.Second},
+	} {
+		if got := resolveWaitForLeaseDuration(tc.maxWaitS); got != tc.want {
+			t.Errorf("resolveWaitForLeaseDuration(%d) = %v, want %v", tc.maxWaitS, got, tc.want)
+		}
+	}
+
+	tl := NewToolSet(nil, "worker#1").waitForLease()
+	desc := tl.Description()
+	if !strings.Contains(desc, "max_wait_s=25") || !strings.Contains(desc, "max 45") {
+		t.Fatalf("wait_for_lease description should advertise default 25 and max 45: %q", desc)
+	}
+	if strings.Contains(desc, "120") || strings.Contains(desc, "300") {
+		t.Fatalf("wait_for_lease description still references old 120/300 limits: %q", desc)
+	}
+
+	props, _ := tl.InputSchema()["properties"].(map[string]any)
+	maxProp, _ := props["max_wait_s"].(map[string]any)
+	maxDesc, _ := maxProp["description"].(string)
+	if !strings.Contains(maxDesc, "default 25") || !strings.Contains(maxDesc, "max 45") {
+		t.Fatalf("wait_for_lease max_wait_s description should advertise default 25 and max 45: %q", maxDesc)
+	}
+	if strings.Contains(maxDesc, "120") || strings.Contains(maxDesc, "300") {
+		t.Fatalf("wait_for_lease max_wait_s description still references old 120/300 limits: %q", maxDesc)
+	}
+
+	g := intercept.NewStatefulTargetGuard()
+	g.AcquireMutationLease("42", "api.lab.local", 1688)
+	ts := NewToolSet(nil, "worker#1")
+	ts.SetTaskID(42)
+	ts.SetStatefulGuard(g)
+	ctx := intercept.WithStatefulActor(intercept.WithStatefulGuard(context.Background(), g), "42", 1689)
+	shortCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	res, err := ts.waitForLease().Call(shortCtx, json.RawMessage(`{"host":"api.lab.local"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("wait_for_lease call failed: err=%v res=%s", err, res.Flatten())
+	}
+	if !strings.Contains(res.Flatten(), `"acquired":false`) {
+		t.Fatalf("expected acquired=false while lease held, got %s", res.Flatten())
+	}
+}
