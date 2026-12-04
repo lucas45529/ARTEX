@@ -202,7 +202,11 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	var res actool.Result
 	switch req.Kind {
 	case "command":
-		res, _ = s.runCommandTool(ctx, "test", req.Exec, params, tc)
+		commandKey := req.Key
+		if commandKey == "" {
+			commandKey = "test"
+		}
+		res, _ = s.runCommandTool(ctx, commandKey, req.Exec, params, tc)
 	case "script":
 		res, _ = s.runScriptTool(ctx, "test", req.Exec, params, tc)
 	case "http":
@@ -464,6 +468,7 @@ func (s *Server) runCommandTool(ctx context.Context, key string, execRaw json.Ra
 	}
 	// Reuse the low-level run Bash also uses (via the Bash CoreTool.Call): it
 	// automatically inherits the safety floor/timeout/proxy env/output overflow. The tool is a peer of Bash sharing that low level, not routed through the Bash tool for the model to call.
+	tc = accountHeaderToolContext(key, params, tc)
 	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
 	if spec.TimeoutMs > 0 {
 		var cancel context.CancelFunc
@@ -475,6 +480,36 @@ func (s *Server) runCommandTool(ctx context.Context, key string, execRaw json.Ra
 		intercept.RecordStatefulReadOnly(ctx, key, nil, cmd, "")
 	}
 	return res, err
+}
+
+// accountHeaderToolContext keeps account credentials out of argv and process
+// listings. Only the browser and AuthZ tools receive these values; all other
+// tools retain their original environment and context.
+func accountHeaderToolContext(key string, params map[string]any, tc *actool.ToolContext) *actool.ToolContext {
+	if key != "red_browser_discovery" && key != "red_authz_diff" {
+		return tc
+	}
+	env := []string{}
+	if tc != nil {
+		env = append(env, tc.Env...)
+	}
+	env = append(env,
+		"AUTHZ_HEADER_A="+fmt.Sprint(params["account_a"]),
+		"AUTHZ_HEADER_B="+fmt.Sprint(params["account_b"]),
+		envExecKeep+"=AUTHZ_HEADER_A,AUTHZ_HEADER_B,AUTHZ_REFRESH_BODY",
+	)
+	if key == "red_browser_discovery" {
+		if body := strings.TrimSpace(fmt.Sprint(params["refresh_body"])); body != "" && body != "<nil>" {
+			env = append(env, "AUTHZ_REFRESH_BODY="+body)
+		}
+	}
+	scoped := &actool.ToolContext{Env: env}
+	if tc != nil {
+		clone := *tc
+		clone.Env = env
+		scoped = &clone
+	}
+	return scoped
 }
 
 // ---------- script (Python only): temp file + stdin JSON + env ----------

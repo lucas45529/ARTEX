@@ -59,6 +59,33 @@ func TestRunCommandToolArgv(t *testing.T) {
 	}
 }
 
+func TestAccountHeadersUseEnvironment(t *testing.T) {
+	original := &actool.ToolContext{Env: []string{"KEEP=1"}}
+	got := accountHeaderToolContext("red_browser_discovery", map[string]any{
+		"account_a":    "Authorization: Bearer-A",
+		"account_b":    "Authorization: Bearer-B",
+		"refresh_body": `{"refresh":"own"}`,
+	}, original)
+	joined := strings.Join(got.Env, "\n")
+	for _, want := range []string{"AUTHZ_HEADER_A=Authorization: Bearer-A", "AUTHZ_HEADER_B=Authorization: Bearer-B", `AUTHZ_REFRESH_BODY={"refresh":"own"}`, envExecKeep + "=AUTHZ_HEADER_A,AUTHZ_HEADER_B,AUTHZ_REFRESH_BODY"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("browser env missing %q: %q", want, joined)
+		}
+	}
+	if strings.Join(original.Env, "\n") != "KEEP=1" {
+		t.Fatalf("original environment was mutated: %q", original.Env)
+	}
+	if accountHeaderToolContext("other", nil, original) != original {
+		t.Fatal("unrelated tool received a modified context")
+	}
+	authz := accountHeaderToolContext("red_authz_diff", map[string]any{
+		"account_a": "Authorization: Bearer-A", "account_b": "Authorization: Bearer-B",
+	}, original)
+	if !strings.Contains(strings.Join(authz.Env, "\n"), envExecKeep+"=AUTHZ_HEADER_A,AUTHZ_HEADER_B,AUTHZ_REFRESH_BODY") {
+		t.Fatal("authz executor keep list missing")
+	}
+}
+
 func TestRenderTemplateHTTP(t *testing.T) {
 	// http: identity (no shell quoting) — raw substitution into url/body.
 	// abc is a real param; braces inside the flag value must stay literal.

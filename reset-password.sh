@@ -231,13 +231,15 @@ else
     [[ "$ans" == "y" || "$ans" == "Y" ]] || die "cancelled"
   fi
 
-  # -e with a name only (no value) → inherited from the current environment, so the password never appears in the docker command argv.
+  # docker exec does not inherit a name-only -e value. Pass both values
+  # explicitly; otherwise psql hashes an empty password and the reset appears
+  # to succeed while every subsequent login fails.
   declare -a EXEC_CMD
   if [[ "$EXEC_KIND" == "compose" ]]; then
-    EXEC_CMD=(docker compose exec -T -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
+    EXEC_CMD=(docker compose exec -T -e "ARTEX_RESET_NEWPASS=$ARTEX_RESET_NEWPASS" -e "PGPASSWORD=$PGPASSWORD" "$CONTAINER"
               psql -U "$DUSER" -d "$DNAME" -v ON_ERROR_STOP=1 -q)
   else
-    EXEC_CMD=(docker exec -i -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
+    EXEC_CMD=(docker exec -i -e "ARTEX_RESET_NEWPASS=$ARTEX_RESET_NEWPASS" -e "PGPASSWORD=$PGPASSWORD" "$CONTAINER"
               psql -U "$DUSER" -d "$DNAME" -v ON_ERROR_STOP=1 -q)
   fi
 
