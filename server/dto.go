@@ -661,11 +661,23 @@ type LLMProfileDTO struct {
 // base_url when private mode is active.
 const MaskedBlindedRelayURL = "blinded-relay://masked"
 
-func llmProfileDTOForMode(p *db.LLMProfile, privateMode bool) LLMProfileDTO {
+func (s *Server) isPrivate() bool {
+	return (s != nil && s.privateMode) || isPrivateMode()
+}
+
+func publicProfileBaseURL(p *db.LLMProfile, privateMode bool) string {
+	if p == nil {
+		return ""
+	}
 	baseURL := p.BaseURL
 	if privateMode && p.Format == "blinded-relay" && baseURL != "" {
-		baseURL = MaskedBlindedRelayURL
+		return MaskedBlindedRelayURL
 	}
+	return baseURL
+}
+
+func llmProfileDTOForMode(p *db.LLMProfile, privateMode bool) LLMProfileDTO {
+	baseURL := publicProfileBaseURL(p, privateMode)
 	return LLMProfileDTO{
 		ID:               i64s(p.ID),
 		Name:             p.Name,
@@ -711,7 +723,7 @@ func llmProfileDTOs(in []*db.LLMProfile) []LLMProfileDTO {
 }
 
 func (s *Server) llmProfileDTOs(in []*db.LLMProfile) []LLMProfileDTO {
-	priv := (s != nil && s.privateMode) || isPrivateMode()
+	priv := s.isPrivate()
 	out := make([]LLMProfileDTO, 0, len(in))
 	for _, p := range in {
 		out = append(out, llmProfileDTOForMode(p, priv))

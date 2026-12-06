@@ -53,3 +53,21 @@ export function openAICompatiblePresetSelected(
 ): boolean {
   return format === "openai" && isCustomOpenAIBaseURL(baseURL);
 }
+
+/**
+ * profileEndpointHost returns a compact provider host label for LLM cards and
+ * pool entries (e.g. "api.refuseless.com", or "blinded-relay" when masked in
+ * private mode). Returns null when no base URL is configured.
+ */
+export function profileEndpointHost(baseURL: string | null | undefined): string | null {
+  const s = (baseURL ?? "").trim();
+  if (!s) return null;
+  if (s === "blinded-relay://masked") return "blinded-relay";
+  try {
+    const u = new URL(s);
+    if (u.host) return u.host.toLowerCase();
+  } catch {
+    return s;
+  }
+  return s;
+}

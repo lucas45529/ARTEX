@@ -2,6 +2,7 @@ import {
   isCustomOpenAIBaseURL,
   OPENAI_COMPATIBLE_BASE_PLACEHOLDER,
   openAICompatiblePresetSelected,
+  profileEndpointHost,
 } from "./openai-compatible.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -52,4 +53,15 @@ test("the preset placeholder names no vendor and bakes in no endpoint", () => {
   assert.equal(OPENAI_COMPATIBLE_BASE_PLACEHOLDER, "https://<host>/v1");
   assert.ok(!OPENAI_COMPATIBLE_BASE_PLACEHOLDER.includes("openai.com"));
   assert.ok(OPENAI_COMPATIBLE_BASE_PLACEHOLDER.endsWith("/v1"));
+});
+
+test("profileEndpointHost extracts compact host labels and handles masked/empty URLs", () => {
+  assert.equal(profileEndpointHost("https://api.refuseless.com/v1"), "api.refuseless.com");
+  assert.equal(profileEndpointHost("https://API.Refuseless.com/v1/chat"), "api.refuseless.com");
+  assert.equal(profileEndpointHost("http://127.0.0.1:4000/v1"), "127.0.0.1:4000");
+  assert.equal(profileEndpointHost("blinded-relay://masked"), "blinded-relay");
+  assert.equal(profileEndpointHost(""), null);
+  assert.equal(profileEndpointHost("   "), null);
+  assert.equal(profileEndpointHost(null), null);
+  assert.equal(profileEndpointHost(undefined), null);
 });

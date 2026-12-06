@@ -34,6 +34,7 @@ import {
   OPENAI_COMPATIBLE_BASE_PLACEHOLDER,
   OPENAI_COMPATIBLE_PRESET,
   openAICompatiblePresetSelected,
+  profileEndpointHost,
 } from "@/lib/openai-compatible";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -249,6 +250,7 @@ function PoolSheet({
                 {chain.map((m) => {
                   const excluded = m.excluded && !m.active;
                   const order = excluded ? null : inChain.findIndex((x) => x.profile_id === m.profile_id) + 1;
+                  const host = profileEndpointHost(m.base_url);
                   return (
                     <div
                       key={m.profile_id}
@@ -296,6 +298,14 @@ function PoolSheet({
                       </div>
                       <div className="flex flex-wrap items-center gap-x-3 pl-7 text-muted-foreground text-xs">
                         <code className="truncate font-mono">{m.model}</code>
+                        {host && (
+                          <span
+                            className="truncate font-mono text-foreground/80"
+                            title={m.base_url === "blinded-relay://masked" ? undefined : m.base_url}
+                          >
+                            {host}
+                          </span>
+                        )}
                         {!m.active && <span>{t("Priority {priority}", { priority: m.priority })}</span>}
                       </div>
                       {m.last_error && (
@@ -1149,6 +1159,7 @@ export default function LLMPage() {
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
             {profiles.map((p) => {
               const h = healthOf(p, health.get(p.id));
+              const host = profileEndpointHost(p.base_url);
               return (
                 // biome-ignore lint/a11y/useSemanticElements: the card contains its own action buttons; a native <button> would nest buttons (invalid HTML)
                 <Card
@@ -1185,7 +1196,18 @@ export default function LLMPage() {
                             {h.label}
                           </Badge>
                         </div>
-                        <code className="mt-1 block truncate font-mono text-muted-foreground text-xs">{p.model}</code>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <code className="truncate font-mono text-muted-foreground text-xs">{p.model}</code>
+                          {host && (
+                            <Badge
+                              variant="secondary"
+                              className="max-w-full truncate font-mono font-normal text-[11px]"
+                              title={p.base_url === "blinded-relay://masked" ? undefined : p.base_url}
+                            >
+                              {host}
+                            </Badge>
+                          )}
+                        </div>
                       </div>
                     </div>
 

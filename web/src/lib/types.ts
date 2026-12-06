@@ -1239,6 +1239,7 @@ export interface LLMPoolMember {
   name: string;
   model: string;
   format: string;
+  base_url?: string;
   priority: number;
   active: boolean; // whether this is the currently active profile (always chain head)
   excluded: boolean; // pool_exclude: not part of the pool

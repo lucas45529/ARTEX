@@ -390,6 +390,7 @@ type LLMPoolMemberStatus struct {
 	Name      string `json:"name"`
 	Model     string `json:"model"`
 	Format    string `json:"format"`
+	BaseURL   string `json:"base_url,omitempty"`
 	Priority  int    `json:"priority"`
 	Active    bool   `json:"active"`   // is the globally-activated profile
 	Excluded  bool   `json:"excluded"` // pool_exclude — not a failover target
@@ -422,6 +423,7 @@ func (s *Server) llmPoolStatus() map[string]any {
 		return out
 	}
 	health := s.llmHealth.Snapshot()
+	priv := s.isPrivate()
 	now := time.Now()
 	// Chain order: active first, then priority DESC / id ASC — the same ordering
 	// PoolProfiles applies, recomputed here so excluded ones can be shown in place.
@@ -430,6 +432,7 @@ func (s *Server) llmPoolStatus() map[string]any {
 		st := health[p.ID]
 		m := LLMPoolMemberStatus{
 			ProfileID: i64s(p.ID), Name: p.Name, Model: p.Model, Format: p.Format,
+			BaseURL: publicProfileBaseURL(p, priv),
 			Priority: p.Priority, Active: p.IsDefault, Excluded: p.PoolExclude,
 			State: "ok", Fails: st.Fails, Trips: st.Trips,
 			LastError: st.LastError,
