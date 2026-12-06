@@ -459,6 +459,9 @@ func (s *Server) Wait(ctx context.Context) error {
 // agentMaxTurns returns the configured max_turns for an agent key (0 = unlimited,
 // also the fallback when no DB or no row).
 func (s *Server) agentMaxTurns(key string) int {
+	if taskTimeoutsDisabled() {
+		return 0
+	}
 	if s.m.pg == nil {
 		return 0
 	}
@@ -472,6 +475,9 @@ func (s *Server) agentMaxTurns(key string) int {
 // agentRunSeconds returns the configured wall-clock run budget (seconds) for an
 // agent key (0 = unlimited; 1200 fallback when no DB or no row, matching schema).
 func (s *Server) agentRunSeconds(key string) int {
+	if taskTimeoutsDisabled() {
+		return 0
+	}
 	if s.m.pg == nil {
 		return 1200
 	}

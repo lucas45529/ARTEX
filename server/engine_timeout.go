@@ -4,13 +4,26 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
+
+// taskTimeoutsDisabled reports whether ARTEX_NO_TIMEOUT disables task-level
+// deadlines and per-agent wall-clock/turn caps (1/true/yes/on).
+func taskTimeoutsDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_NO_TIMEOUT"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
 
 // Task-level timeout coordinator (see docs/task-timeout-and-settle-design.md §4/§8.5).
 // Absolute wall clock: one timer goroutine per task with a timeout; when it fires it drives
@@ -86,6 +99,9 @@ func (e *Engine) inflightTotal() int64 {
 // map (stamped this session); falls back to the DB-loaded value (restart), seeding
 // the map. 0 = no timeout / not yet stamped.
 func (e *Engine) taskDeadline(t *Task) int64 {
+	if taskTimeoutsDisabled() {
+		return 0
+	}
 	if v, ok := e.deadline.Load(t.ID); ok {
 		return v.(int64)
 	}
@@ -130,7 +146,7 @@ func (e *Engine) resetSettledRun(taskID string) {
 // stampFirstRun records first_run_at + deadline_at on the FIRST real run (LLM ready)
 // of a timeout task, once per process. No-op when the task has no timeout.
 func (e *Engine) stampFirstRun(t *Task) {
-	if t.TimeoutSeconds <= 0 {
+	if taskTimeoutsDisabled() || t.TimeoutSeconds <= 0 {
 		return
 	}
 	if _, loaded := e.stamped.LoadOrStore(t.ID, true); loaded {
@@ -165,7 +181,7 @@ func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Con
 // Called from Run() and from the restart reload path, so non-active timeout tasks
 // still get settled after their deadline even without live planner/worker loops.
 func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
-	if t == nil || t.TimeoutSeconds <= 0 {
+	if taskTimeoutsDisabled() || t == nil || t.TimeoutSeconds <= 0 {
 		return
 	}
 	e.deleteMu.RLock()

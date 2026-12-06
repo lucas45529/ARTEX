@@ -109,3 +109,50 @@ func TestRunFinalPlannerRoundGuardsAndCancelledWait(t *testing.T) {
 		t.Fatal("runFinalPlannerRound did not exit promptly when planner was nil and ctx cancelled")
 	}
 }
+
+func TestNoTimeoutModeDisablesTaskAndAgentLimits(t *testing.T) {
+	for _, off := range []string{"", "0", "false", "no"} {
+		t.Setenv("ARTEX_NO_TIMEOUT", off)
+		if taskTimeoutsDisabled() {
+			t.Fatalf("taskTimeoutsDisabled() = true for %q, want false", off)
+		}
+	}
+	for _, on := range []string{"1", "true", "YES", " on "} {
+		t.Setenv("ARTEX_NO_TIMEOUT", on)
+		if !taskTimeoutsDisabled() {
+			t.Fatalf("taskTimeoutsDisabled() = false for %q, want true", on)
+		}
+	}
+
+	// Default behavior without ARTEX_NO_TIMEOUT keeps fallback run_seconds=1200 and deadline.
+	t.Setenv("ARTEX_NO_TIMEOUT", "")
+	srv := &Server{m: &Manager{}}
+	if got := srv.agentRunSeconds("auto"); got != 1200 {
+		t.Fatalf("agentRunSeconds(auto) without ARTEX_NO_TIMEOUT = %d, want 1200", got)
+	}
+	e := NewEngine(nil)
+	task := &Task{ID: "77", TimeoutSeconds: 7200, DeadlineAt: time.Now().Add(time.Hour).Unix()}
+	if got := e.taskDeadline(task); got <= 0 {
+		t.Fatalf("taskDeadline without ARTEX_NO_TIMEOUT = %d, want >0", got)
+	}
+
+	// With ARTEX_NO_TIMEOUT=1, task deadlines and agent limits are forced to 0 (unlimited).
+	t.Setenv("ARTEX_NO_TIMEOUT", "1")
+	if got := srv.agentRunSeconds("auto"); got != 0 {
+		t.Fatalf("agentRunSeconds(auto) with ARTEX_NO_TIMEOUT=1 = %d, want 0", got)
+	}
+	if got := srv.agentMaxTurns("reporter"); got != 0 {
+		t.Fatalf("agentMaxTurns(reporter) with ARTEX_NO_TIMEOUT=1 = %d, want 0", got)
+	}
+	if got := e.taskDeadline(task); got != 0 {
+		t.Fatalf("taskDeadline with ARTEX_NO_TIMEOUT=1 = %d, want 0", got)
+	}
+	e.stampFirstRun(task)
+	e.startDeadlineCoordinator(context.Background(), task)
+	if _, loaded := e.stamped.Load(task.ID); loaded {
+		t.Fatal("stampFirstRun stamped task despite ARTEX_NO_TIMEOUT=1")
+	}
+	if _, loaded := e.coordStarted.Load(task.ID); loaded {
+		t.Fatal("startDeadlineCoordinator started coordinator despite ARTEX_NO_TIMEOUT=1")
+	}
+}
