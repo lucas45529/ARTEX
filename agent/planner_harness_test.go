@@ -72,15 +72,15 @@ func TestPlannerSystemCachePrefixAcrossRounds(t *testing.T) {
 }
 
 func TestPlannerRoundMaxDurationBudgets(t *testing.T) {
-	// Final round gets FinalSettlementBudget (120s) even when deadline is 0 or already expired.
+	// Final round gets FinalSettlementBudget (360s) even when deadline is 0 or already expired.
 	dur, clamped := plannerRoundMaxDuration(TaskClock{Final: true}, 0)
-	if dur != 120*time.Second || !clamped {
-		t.Fatalf("final with zero deadline = (%v, %v), want (120s, true)", dur, clamped)
+	if dur != 360*time.Second || !clamped {
+		t.Fatalf("final with zero deadline = (%v, %v), want (360s, true)", dur, clamped)
 	}
 	expired := time.Now().Add(-30 * time.Second).Unix()
 	dur, clamped = plannerRoundMaxDuration(TaskClock{Final: true, DeadlineUnix: expired}, 10)
-	if dur != 120*time.Second || !clamped {
-		t.Fatalf("final with expired deadline = (%v, %v), want (120s, true)", dur, clamped)
+	if dur != 360*time.Second || !clamped {
+		t.Fatalf("final with expired deadline = (%v, %v), want (360s, true)", dur, clamped)
 	}
 	settle := wrapupSettlementForTask("planner", nil, clamped)
 	if settle.PromptByReason[harness.ReasonTimeout] == "" {
@@ -106,10 +106,10 @@ func TestPlannerRoundMaxDurationBudgets(t *testing.T) {
 		t.Fatalf("deadlined normal round = (%v, %v), want clamped <= 91s", dur, clamped)
 	}
 
-	// Budget wrap-up round gets FinalSettlementBudget (120s) even with expired deadline.
+	// Budget wrap-up round gets FinalSettlementBudget (360s) even with expired deadline.
 	dur, clamped = plannerRoundMaxDurationFor(TaskClock{DeadlineUnix: expired, Final: false}, 0, true)
-	if dur != 120*time.Second || !clamped {
-		t.Fatalf("budget wrapup with expired deadline = (%v, %v), want (120s, true)", dur, clamped)
+	if dur != 360*time.Second || !clamped {
+		t.Fatalf("budget wrapup with expired deadline = (%v, %v), want (360s, true)", dur, clamped)
 	}
 }
 

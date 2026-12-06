@@ -1541,7 +1541,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		sysBody += constraints // inject the operation constraints (if any) into the system prompt, bounding exploration
 	}
 	system, boundary := assemblePlannerSystem(sysBody, p.lessonsBlock, def, taskID)
-	// Final rounds and budget wrap-up rounds get FinalSettlementBudget (120s);
+	// Final rounds and budget wrap-up rounds get FinalSettlementBudget (360s);
 	// unbounded normal rounds (maxTurns==0 && DeadlineUnix==0) get a 600s cap;
 	// deadlined tasks clamp to remaining time so a running round enters wrap-up cleanly.
 	maxDur, clamped := plannerRoundMaxDurationFor(tc, p.maxTurns, budgetRound.WrapUp)

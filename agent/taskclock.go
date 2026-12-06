@@ -97,7 +97,7 @@ func SeedIntentBudget(taskTimeoutSeconds int, workerRunTimeout time.Duration) ti
 
 // FinalSettlementBudget gives the coordinator-driven final planner judgment round
 // a bounded wall-clock budget even after the task deadline has expired.
-const FinalSettlementBudget = 120 * time.Second
+const FinalSettlementBudget = 360 * time.Second
 
 // DefaultPlannerRoundTimeout bounds a non-final planner round when neither a
 // task deadline nor an explicit planner round budget is configured.

@@ -188,7 +188,7 @@ func TestHarnessFindingFingerprintDedup(t *testing.T) {
 }
 
 // TestHarnessFinalSettlementBudget verifies expired task deadlines receive
-// FinalSettlementBudget (120s) instead of clamping to 1s.
+// FinalSettlementBudget (360s) instead of clamping to 1s.
 func TestHarnessFinalSettlementBudget(t *testing.T) {
 	expired := time.Now().Add(-30 * time.Second).Unix()
 	dur, clamped := ClampPlannerDuration(TaskClock{DeadlineUnix: expired, Final: true}, 0)

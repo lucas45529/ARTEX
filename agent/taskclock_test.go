@@ -90,8 +90,8 @@ func TestClampPlannerDurationTimeoutDefaults(t *testing.T) {
 	if DefaultPlannerRoundTimeout != 600*time.Second {
 		t.Fatalf("DefaultPlannerRoundTimeout = %v, want 600s", DefaultPlannerRoundTimeout)
 	}
-	if FinalSettlementBudget != 120*time.Second {
-		t.Fatalf("FinalSettlementBudget = %v, want 120s", FinalSettlementBudget)
+	if FinalSettlementBudget != 360*time.Second {
+		t.Fatalf("FinalSettlementBudget = %v, want 360s", FinalSettlementBudget)
 	}
 
 	if eff, clamped := ClampPlannerDuration(TaskClock{}, 0); eff != DefaultPlannerRoundTimeout || clamped {
