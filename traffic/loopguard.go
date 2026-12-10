@@ -3,6 +3,7 @@ package traffic
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -51,7 +52,182 @@ type denyHashCacheState struct {
 	hashes  map[string]struct{}
 }
 
-var denyDomainHashes denyHashCacheState
+type denyCIDRCacheState struct {
+	mu      sync.Mutex
+	path    string
+	modTime int64
+	size    int64
+	cidrs   []netip.Prefix
+}
+
+var (
+	denyDomainHashes denyHashCacheState
+	denyIPCIDRs      denyCIDRCacheState
+)
+
+func loadDenyCIDRs() []netip.Prefix {
+	path := strings.TrimSpace(os.Getenv("ARTEX_DENY_IPS_FILE"))
+	if path == "" {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	mtime := info.ModTime().UnixNano()
+	size := info.Size()
+
+	denyIPCIDRs.mu.Lock()
+	defer denyIPCIDRs.mu.Unlock()
+	if denyIPCIDRs.path == path && denyIPCIDRs.modTime == mtime && denyIPCIDRs.size == size && denyIPCIDRs.cidrs != nil {
+		return denyIPCIDRs.cidrs
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var parsed []netip.Prefix
+	for _, line := range strings.Split(string(raw), "\n") {
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		tok := strings.TrimSpace(line)
+		if tok == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(tok); err == nil {
+			parsed = append(parsed, p.Masked())
+			continue
+		}
+		if a, err := netip.ParseAddr(tok); err == nil {
+			bits := 32
+			if a.Is6() {
+				bits = 128
+			}
+			parsed = append(parsed, netip.PrefixFrom(a, bits))
+		}
+	}
+	denyIPCIDRs.path = path
+	denyIPCIDRs.modTime = mtime
+	denyIPCIDRs.size = size
+	denyIPCIDRs.cidrs = parsed
+	return parsed
+}
+
+func normalizePolicyHost(host string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), "."))
+}
+
+func parseIPComponent(part string) (uint64, bool) {
+	if part == "" || strings.ContainsRune(part, '_') {
+		return 0, false
+	}
+	for i := 0; i < len(part); i++ {
+		c := part[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == 'x' || c == 'X'
+		if !isHex {
+			return 0, false
+		}
+	}
+	if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
+		if len(part) <= 2 {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(part[2:], 16, 32)
+		return v, err == nil
+	}
+	if len(part) > 1 && strings.HasPrefix(part, "0") {
+		v, err := strconv.ParseUint(part[1:], 8, 32)
+		return v, err == nil
+	}
+	v, err := strconv.ParseUint(part, 10, 32)
+	return v, err == nil
+}
+
+func parseNonCanonicalIPv4(host string) (netip.Addr, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, p := range parts {
+		v, ok := parseIPComponent(p)
+		if !ok {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var ip32 uint32
+	switch len(vals) {
+	case 1:
+		if vals[0] > 0xffffffff {
+			return netip.Addr{}, false
+		}
+		ip32 = uint32(vals[0])
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return netip.Addr{}, false
+		}
+		ip32 = uint32((vals[0] << 24) | vals[1])
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return netip.Addr{}, false
+		}
+		ip32 = uint32((vals[0] << 24) | (vals[1] << 16) | vals[2])
+	case 4:
+		for _, v := range vals {
+			if v > 0xff {
+				return netip.Addr{}, false
+			}
+		}
+		ip32 = uint32((vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3])
+	}
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], ip32)
+	return netip.AddrFrom4(b), true
+}
+
+func parseAnyPolicyIP(host string) (netip.Addr, bool) {
+	h := normalizePolicyHost(host)
+	if h == "" {
+		return netip.Addr{}, false
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().WithZone(""), true
+	}
+	return parseNonCanonicalIPv4(h)
+}
+
+func isBlockedPolicyIP(ip netip.Addr, cidrs []netip.Prefix) bool {
+	ip = ip.Unmap().WithZone("")
+	if !ip.IsValid() {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, pfx := range cidrs {
+		if pfx.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeniedIPOrSingleLabel(host string) bool {
+	cidrs := loadDenyCIDRs()
+	if len(cidrs) == 0 {
+		return false
+	}
+	h := normalizePolicyHost(host)
+	if h == "" {
+		return false
+	}
+	if ip, ok := parseAnyPolicyIP(h); ok {
+		return isBlockedPolicyIP(ip, cidrs)
+	}
+	return !strings.Contains(h, ".")
+}
 
 func loadDenyDomainHashes() map[string]struct{} {
 	path := strings.TrimSpace(os.Getenv("ARTEX_DENY_DOMAIN_HASHES_FILE"))
@@ -327,6 +503,14 @@ func (t *Traffic) guardDial(inner dialFunc) dialFunc {
 					return nil, err
 				}
 			}
+			if isDeniedIPOrSingleLabel(host) {
+				return nil, fmt.Errorf("%w: %s", ErrBlockedDestination, addr)
+			}
+			if resolvedHost, rerr := resolveAndVerifyPolicyDest(ctx, t.upstream.Load(), host); rerr != nil {
+				return nil, rerr
+			} else if resolvedHost != "" && resolvedHost != host {
+				addr = net.JoinHostPort(resolvedHost, ps)
+			}
 		}
 		conn, err := inner(ctx, network, addr)
 		if err != nil {
@@ -399,6 +583,13 @@ func (t *Traffic) guardProxyRequest(res http.ResponseWriter, req *http.Request) 
 		res.WriteHeader(http.StatusForbidden)
 		_, _ = io.WriteString(res, "artex: refused, the destination is one of this server's own listeners\n")
 		return false, err
+	}
+	if isDeniedIPOrSingleLabel(host) {
+		slog.Warn("[traffic] refused destination matching egress IP/host policy", "method", req.Method, "dest", net.JoinHostPort(host, strconv.Itoa(port)))
+		res.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		res.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(res, "artex: destination blocked by egress policy\n")
+		return false, fmt.Errorf("%w: %s", ErrBlockedDestination, net.JoinHostPort(host, strconv.Itoa(port)))
 	}
 	return true, nil
 }

@@ -8,10 +8,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -263,6 +265,10 @@ func (b *upstreamBridge) handleConnect(client net.Conn, br *bufio.Reader, req *h
 	upConn, err := dialSOCKS5(dialCtx, upstreamURL, "tcp", target)
 	cancel()
 	if err != nil {
+		if errors.Is(err, ErrBlockedDestination) {
+			_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+			return
+		}
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
 		return
 	}
@@ -374,6 +380,10 @@ func (b *upstreamBridge) handleHTTP(client net.Conn, req *http.Request, upstream
 	defer cancel()
 	resp, err := tr.RoundTrip(outReq.WithContext(dialCtx))
 	if err != nil {
+		if errors.Is(err, ErrBlockedDestination) {
+			_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+			return
+		}
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
 		return
 	}
@@ -413,12 +423,165 @@ func (c *bufferedConn) CloseWrite() error {
 	return nil
 }
 
+func resolveAndVerifyPolicyDest(ctx context.Context, upstreamURL *url.URL, host string) (string, error) {
+	if upstreamURL == nil || (upstreamURL.Scheme != "socks5" && upstreamURL.Scheme != "socks5h") {
+		return host, nil
+	}
+	if !strictPrivateEgress() {
+		return host, nil
+	}
+	cidrs := loadDenyCIDRs()
+	if len(cidrs) == 0 {
+		return host, nil
+	}
+	h := normalizePolicyHost(host)
+	if h == "" {
+		return "", fmt.Errorf("%w: empty destination host", ErrBlockedDestination)
+	}
+	if ip, ok := parseAnyPolicyIP(h); ok {
+		if isBlockedPolicyIP(ip, cidrs) {
+			return "", fmt.Errorf("%w: %s", ErrBlockedDestination, ip)
+		}
+		return ip.String(), nil
+	}
+	if !strings.Contains(h, ".") {
+		return "", fmt.Errorf("%w: single-label domain %q", ErrBlockedDestination, h)
+	}
+	if strings.HasSuffix(h, ".onion") {
+		return h, nil
+	}
+	ip, err := torResolveSOCKS5URL(ctx, upstreamURL, h)
+	if err != nil {
+		return "", err
+	}
+	if isBlockedPolicyIP(ip, cidrs) {
+		return "", fmt.Errorf("%w: resolved ip %s for %q", ErrBlockedDestination, ip, h)
+	}
+	return ip.String(), nil
+}
+
+func torResolveSOCKS5URL(ctx context.Context, proxyURL *url.URL, host string) (netip.Addr, error) {
+	if proxyURL == nil {
+		return netip.Addr{}, errors.New("missing upstream socks5 proxy URL")
+	}
+	if len(host) == 0 || len(host) > 255 {
+		return netip.Addr{}, errors.New("invalid host length for tor resolve")
+	}
+	proxyHost := proxyURL.Hostname()
+	proxyPort := proxyURL.Port()
+	if proxyPort == "" {
+		proxyPort = "1080"
+	}
+	d := &net.Dialer{Timeout: 15 * time.Second}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(proxyHost, proxyPort))
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	}
+
+	var user, pass string
+	var hasAuth bool
+	if proxyURL.User != nil {
+		pw, hasPass := proxyURL.User.Password()
+		if proxyURL.User.Username() != "" || hasPass {
+			user = proxyURL.User.Username()
+			pass = pw
+			hasAuth = true
+		}
+	}
+	if hasAuth {
+		if _, err := conn.Write([]byte{0x05, 0x02, 0x02, 0x00}); err != nil {
+			return netip.Addr{}, err
+		}
+	} else {
+		if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+			return netip.Addr{}, err
+		}
+	}
+	var mresp [2]byte
+	if _, err := io.ReadFull(conn, mresp[:]); err != nil {
+		return netip.Addr{}, err
+	}
+	if mresp[0] != 0x05 {
+		return netip.Addr{}, fmt.Errorf("socks5 bad version: %d", mresp[0])
+	}
+	switch mresp[1] {
+	case 0x00:
+	case 0x02:
+		if !hasAuth || len(user) > 255 || len(pass) > 255 {
+			return netip.Addr{}, errors.New("socks5 invalid auth")
+		}
+		auth := make([]byte, 0, 3+len(user)+len(pass))
+		auth = append(auth, 0x01, byte(len(user)))
+		auth = append(auth, user...)
+		auth = append(auth, byte(len(pass)))
+		auth = append(auth, pass...)
+		if _, err := conn.Write(auth); err != nil {
+			return netip.Addr{}, err
+		}
+		var aresp [2]byte
+		if _, err := io.ReadFull(conn, aresp[:]); err != nil {
+			return netip.Addr{}, err
+		}
+		if aresp[1] != 0x00 {
+			return netip.Addr{}, fmt.Errorf("socks5 auth failed: %d", aresp[1])
+		}
+	default:
+		return netip.Addr{}, fmt.Errorf("socks5 unsupported auth method: %d", mresp[1])
+	}
+
+	req := make([]byte, 0, 7+len(host))
+	req = append(req, 0x05, 0xF0, 0x00, 0x03, byte(len(host)))
+	req = append(req, host...)
+	req = append(req, 0x00, 0x00)
+	if _, err := conn.Write(req); err != nil {
+		return netip.Addr{}, err
+	}
+	var hdr [4]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return netip.Addr{}, err
+	}
+	if hdr[0] != 0x05 || hdr[1] != 0x00 {
+		return netip.Addr{}, fmt.Errorf("socks5 resolve failed: rep=0x%02x", hdr[1])
+	}
+	switch hdr[3] {
+	case 0x01:
+		var buf [6]byte
+		if _, err := io.ReadFull(conn, buf[:]); err != nil {
+			return netip.Addr{}, err
+		}
+		return netip.AddrFrom4([4]byte(buf[:4])), nil
+	case 0x04:
+		var buf [18]byte
+		if _, err := io.ReadFull(conn, buf[:]); err != nil {
+			return netip.Addr{}, err
+		}
+		return netip.AddrFrom16([16]byte(buf[:16])).Unmap(), nil
+	default:
+		return netip.Addr{}, fmt.Errorf("socks5 resolve unexpected atyp: 0x%02x", hdr[3])
+	}
+}
+
 // dialSOCKS5 dials targetAddr through proxyURL (socks5:// or socks5h://).
 // golang.org/x/net/proxy.SOCKS5 sends domain names via ATYP 0x03 without local
-// DNS resolution for both schemes.
+// DNS resolution for both schemes. When strict private IP policy is active,
+// domain names (except .onion) are first resolved inside Tor via CMD=0xF0 and
+// verified against the blocked IP policy before connecting via canonical IP.
 func dialSOCKS5(ctx context.Context, proxyURL *url.URL, network, targetAddr string) (net.Conn, error) {
 	if proxyURL == nil {
 		return nil, errors.New("missing upstream socks5 proxy URL")
+	}
+	if thost, tport, err := net.SplitHostPort(targetAddr); err == nil {
+		if resolvedHost, rerr := resolveAndVerifyPolicyDest(ctx, proxyURL, thost); rerr != nil {
+			return nil, rerr
+		} else if resolvedHost != "" {
+			targetAddr = net.JoinHostPort(resolvedHost, tport)
+		}
 	}
 	host := proxyURL.Hostname()
 	port := proxyURL.Port()

@@ -626,3 +626,116 @@ func TestGuardDialDeniedDomainHash(t *testing.T) {
 		t.Fatalf("inner dialer called %d times for denied domain, want 0", called.Load())
 	}
 }
+
+func TestStrictPrivateEgressBlocksNonCanonicalSingleLabelAndDNSBypass(t *testing.T) {
+	ipPath := filepath.Join(t.TempDir(), "ips.txt")
+	if err := os.WriteFile(ipPath, []byte("203.0.113.0/24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_DENY_IPS_FILE", ipPath)
+	t.Setenv("ARTEX_TOR_STRICT", "1")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	type socksCall struct {
+		cmd    byte
+		atyp   byte
+		target string
+	}
+	calls := make(chan socksCall, 16)
+	resolveMap := map[string][4]byte{
+		"203-0-113-8.nip.io": {203, 0, 113, 8},
+		"public.example":     {93, 184, 216, 34},
+	}
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var mhdr [2]byte
+				if _, err := io.ReadFull(conn, mhdr[:]); err != nil {
+					return
+				}
+				methods := make([]byte, mhdr[1])
+				_, _ = io.ReadFull(conn, methods)
+				_, _ = conn.Write([]byte{0x05, 0x00})
+
+				var req [4]byte
+				if _, err := io.ReadFull(conn, req[:]); err != nil {
+					return
+				}
+				cmd, atyp := req[1], req[3]
+				var target string
+				switch atyp {
+				case 0x01:
+					var b [4]byte
+					_, _ = io.ReadFull(conn, b[:])
+					target = netip.AddrFrom4(b).String()
+				case 0x03:
+					var l [1]byte
+					_, _ = io.ReadFull(conn, l[:])
+					b := make([]byte, l[0])
+					_, _ = io.ReadFull(conn, b)
+					target = string(b)
+				}
+				var portB [2]byte
+				_, _ = io.ReadFull(conn, portB[:])
+				calls <- socksCall{cmd: cmd, atyp: atyp, target: target}
+
+				if cmd == 0xF0 {
+					ip, ok := resolveMap[target]
+					if !ok {
+						_, _ = conn.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+						return
+					}
+					_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, ip[0], ip[1], ip[2], ip[3], 0, 0})
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			}(c)
+		}
+	}()
+
+	tr, _, proxyURL := startProxy(t)
+	if err := tr.SetUpstreamProxy("socks5h://" + ln.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	proxyAddr := proxyURL[len("http://"):]
+
+	for _, tgt := range []string{"postgres:5432", "artex-tor:9050", "3405803784:80", "0xcb007108:80", "0313.00.0161.010:80", "203.0.28936:80", "2130706433:80"} {
+		if got := connectVia(t, proxyAddr, tgt); got != http.StatusForbidden {
+			t.Fatalf("CONNECT %s status = %d, want 403", tgt, got)
+		}
+	}
+
+	u, _ := url.Parse("socks5h://" + ln.Addr().String())
+	if _, err := dialSOCKS5(context.Background(), u, "tcp", "203-0-113-8.nip.io:80"); !errors.Is(err, ErrBlockedDestination) {
+		t.Fatalf("dialSOCKS5(203-0-113-8.nip.io) err = %v, want ErrBlockedDestination", err)
+	}
+	c1 := <-calls
+	if c1.cmd != 0xF0 || c1.target != "203-0-113-8.nip.io" {
+		t.Fatalf("expected TOR_RESOLVE 203-0-113-8.nip.io, got %+v", c1)
+	}
+
+	conn, err := dialSOCKS5(context.Background(), u, "tcp", "public.example:443")
+	if err != nil {
+		t.Fatalf("dialSOCKS5(public.example) err = %v", err)
+	}
+	conn.Close()
+	c2 := <-calls
+	c3 := <-calls
+	if c2.cmd != 0xF0 || c2.target != "public.example" {
+		t.Fatalf("expected TOR_RESOLVE public.example, got %+v", c2)
+	}
+	if c3.cmd != 0x01 || c3.atyp != 0x01 || c3.target != "93.184.216.34" {
+		t.Fatalf("expected CONNECT ATYP=0x01 93.184.216.34, got %+v", c3)
+	}
+}
