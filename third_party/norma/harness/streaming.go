@@ -248,3 +248,13 @@ func (e *streamExec) count() int {
 	defer e.mu.Unlock()
 	return len(e.tools)
 }
+
+// hasDispatched reports whether any tool_use block was enqueued in this turn.
+func (e *streamExec) hasDispatched() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.tools) > 0
+}

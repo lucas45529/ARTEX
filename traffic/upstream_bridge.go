@@ -16,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -24,8 +25,12 @@ import (
 const (
 	bridgeReadTimeout = 30 * time.Second
 	bridgeDialTimeout = 30 * time.Second
-	bridgeIdleTimeout = 2 * time.Minute
 )
+
+// bridgeIdleTimeout bounds how long an HTTP-to-SOCKS5 CONNECT tunnel may remain
+// completely silent in both directions before being closed. It is a var so tests
+// can exercise idle expiry deterministically without waiting minutes.
+var bridgeIdleTimeout = 10 * time.Minute
 
 // upstreamProxyForMitm returns the proxy URL go-mitmproxy should dial.
 //
@@ -274,17 +279,66 @@ func (b *upstreamBridge) handleConnect(client net.Conn, br *bufio.Reader, req *h
 	}
 
 	src := &bufferedConn{Conn: client, r: br}
+	relayBidirectional(upConn, src, bridgeIdleTimeout)
+}
+
+// relayBidirectional copies bytes concurrently in both directions between a and b
+// and only expires a connection when neither direction has transferred data for
+// at least idle. Sharing activity across both halves prevents one-way streams
+// (such as long-running SSE responses with a silent client) from timing out.
+func relayBidirectional(a, b net.Conn, idle time.Duration) {
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+
+	step := 5 * time.Second
+	if idle > 0 {
+		if quarter := idle / 4; quarter < step {
+			step = quarter
+		}
+		if step < 10*time.Millisecond {
+			step = min(idle, 10*time.Millisecond)
+		}
+	}
+
+	relayOne := func(dst, src net.Conn) {
+		buf := make([]byte, 32*1024)
+		for {
+			if idle > 0 {
+				_ = src.SetReadDeadline(time.Now().Add(step))
+			}
+			n, rerr := src.Read(buf)
+			if n > 0 {
+				lastActivity.Store(time.Now().UnixNano())
+				if idle > 0 {
+					_ = dst.SetWriteDeadline(time.Now().Add(idle))
+				}
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if rerr != nil {
+				var ne net.Error
+				if idle > 0 && errors.As(rerr, &ne) && ne.Timeout() {
+					if time.Since(time.Unix(0, lastActivity.Load())) < idle {
+						continue
+					}
+				}
+				return
+			}
+		}
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		relayHalf(upConn, src, &limitedCapture{}, bridgeIdleTimeout)
-		closeWrite(upConn)
+		relayOne(a, b)
+		closeWrite(a)
 	}()
 	go func() {
 		defer wg.Done()
-		relayHalf(client, upConn, &limitedCapture{}, bridgeIdleTimeout)
-		closeWrite(client)
+		relayOne(b, a)
+		closeWrite(b)
 	}()
 	wg.Wait()
 }

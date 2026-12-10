@@ -2,8 +2,11 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"iter"
+	"net"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -263,6 +266,7 @@ type loop struct {
 	maxOutputTokensOverride      int
 	maxOutputTokensRecoveryCount int
 	hasAttemptedReactiveCompact  bool
+	midStreamRetryCount          int
 	stopHookActive               bool
 	budget                       budgetTracker
 	lastContinue                 ContinueReason
@@ -274,10 +278,57 @@ const (
 	budgetDiminishingThreshold   = 500
 	escalatedMaxTokens           = 64000
 	maxOutputTokensRecoveryLimit = 3
+	maxMidStreamRetries          = 2
 	// maxLoopIterations is a defensive backstop; turnCount counts only tool-turns,
 	// so this only guards against a pathological recovery/continuation loop.
 	maxLoopIterations = 10000
 )
+
+var midStreamRetryBackoff = func(attempt int) time.Duration {
+	return time.Duration(attempt+1) * time.Second
+}
+
+func hasUserFacingText(msg llm.Message) bool {
+	for _, b := range msg.Content {
+		if b.Type == llm.BlockText && b.Text != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isTransientMidStreamErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, nonRetryable := range []string{"status 400", "status 401", "status 403", "status 404", "status 413", "status 422", "quota", "too long", "context length"} {
+		if strings.Contains(s, nonRetryable) {
+			return false
+		}
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	for _, pat := range []string{
+		"unexpected eof",
+		"connection reset",
+		"broken pipe",
+		"use of closed network connection",
+		"http2: response body closed",
+		"stream error:",
+		"server closed idle connection",
+	} {
+		if strings.Contains(s, pat) {
+			return true
+		}
+	}
+	return false
+}
 
 func (l *loop) emit(ev Event) bool { return l.yield(ev, nil) }
 
@@ -445,10 +496,30 @@ func (l *loop) run() {
 				l.finish(ReasonPromptTooLong, streamErr, "")
 				return
 			}
+			// Safe mid-stream transport retry: if the stream broke before any
+			// user-facing text or tool execution occurred (for instance, an
+			// unexpected EOF during extended thinking or partial tool JSON),
+			// replay the exact turn bounded by maxMidStreamRetries.
+			if !exec.hasDispatched() && !hasUserFacingText(asst) && l.midStreamRetryCount < maxMidStreamRetries && isTransientMidStreamErr(streamErr) {
+				wait := midStreamRetryBackoff(l.midStreamRetryCount)
+				l.midStreamRetryCount++
+				if wait > 0 {
+					t := time.NewTimer(wait)
+					select {
+					case <-l.ctx.Done():
+						t.Stop()
+						l.finish(ReasonAbortedStreaming, l.ctx.Err(), "")
+						return
+					case <-t.C:
+					}
+				}
+				continue
+			}
 			l.finish(ReasonModelError, streamErr, "")
 			return
 		}
 		l.hasAttemptedReactiveCompact = false
+		l.midStreamRetryCount = 0
 		l.messages = append(l.messages, asst)
 		turnUsage := usageDelta(usageBefore, l.usage)
 		// The size the model just reported for its input, preferred by the
@@ -871,7 +942,7 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		}
 		acc.Add(ev)
 	}
-	if !finalizeTool() {
+	if err == nil && !finalizeTool() {
 		return asst, exec, "", nil, true, false
 	}
 	l.usage.Add(acc.Usage)
