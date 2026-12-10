@@ -2,6 +2,8 @@ package traffic
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +38,94 @@ import (
 // ErrOwnListener is returned for a destination that is one of this server's
 // own listeners.
 var ErrOwnListener = errors.New("destination is one of this server's own listeners")
+
+// ErrBlockedDestination is returned when a destination matches the egress
+// policy deny list.
+var ErrBlockedDestination = errors.New("destination blocked by egress policy")
+
+type denyHashCacheState struct {
+	mu      sync.Mutex
+	path    string
+	modTime int64
+	size    int64
+	hashes  map[string]struct{}
+}
+
+var denyDomainHashes denyHashCacheState
+
+func loadDenyDomainHashes() map[string]struct{} {
+	path := strings.TrimSpace(os.Getenv("ARTEX_DENY_DOMAIN_HASHES_FILE"))
+	if path == "" {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	mtime := info.ModTime().UnixNano()
+	size := info.Size()
+
+	denyDomainHashes.mu.Lock()
+	defer denyDomainHashes.mu.Unlock()
+	if denyDomainHashes.path == path && denyDomainHashes.modTime == mtime && denyDomainHashes.size == size && denyDomainHashes.hashes != nil {
+		return denyDomainHashes.hashes
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	parsed := make(map[string]struct{})
+	for _, line := range strings.Split(string(raw), "\n") {
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		h := strings.ToLower(strings.TrimSpace(line))
+		if len(h) != 64 {
+			continue
+		}
+		validHex := true
+		for i := 0; i < len(h); i++ {
+			c := h[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				validHex = false
+				break
+			}
+		}
+		if validHex {
+			parsed[h] = struct{}{}
+		}
+	}
+	denyDomainHashes.path = path
+	denyDomainHashes.modTime = mtime
+	denyDomainHashes.size = size
+	denyDomainHashes.hashes = parsed
+	return parsed
+}
+
+func isDeniedDomain(host string) bool {
+	hashes := loadDenyDomainHashes()
+	if len(hashes) == 0 {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), "."))
+	if h == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return false
+	}
+	for {
+		sum := sha256.Sum256([]byte(h))
+		if _, blocked := hashes[hex.EncodeToString(sum[:])]; blocked {
+			return true
+		}
+		dot := strings.IndexByte(h, '.')
+		if dot < 0 || dot+1 >= len(h) {
+			return false
+		}
+		h = h[dot+1:]
+	}
+}
 
 // guardLookup resolves a name for the guard. A variable so a test can pin the
 // answer without a resolver.
@@ -228,6 +319,9 @@ func (t *Traffic) guardDial(inner dialFunc) dialFunc {
 			return nil, errors.New("traffic: upstream proxy required in private mode")
 		}
 		if host, ps, err := net.SplitHostPort(addr); err == nil {
+			if isDeniedDomain(host) {
+				return nil, fmt.Errorf("%w: %s", ErrBlockedDestination, addr)
+			}
 			if port, err := strconv.Atoi(ps); err == nil {
 				if err := t.checkDest(ctx, host, port, !proxied); err != nil {
 					return nil, err
@@ -284,6 +378,13 @@ func (t *Traffic) guardProxyRequest(res http.ResponseWriter, req *http.Request) 
 	host, port, ok := proxyDestination(req)
 	if !ok {
 		return true, nil
+	}
+	if isDeniedDomain(host) {
+		slog.Warn("[traffic] refused destination matching egress domain deny policy", "method", req.Method, "dest", net.JoinHostPort(host, strconv.Itoa(port)))
+		res.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		res.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(res, "artex: destination blocked by egress policy\n")
+		return false, fmt.Errorf("%w: %s", ErrBlockedDestination, net.JoinHostPort(host, strconv.Itoa(port)))
 	}
 	if t.upstream.Load() == nil && strictPrivateEgress() {
 		slog.Warn("[traffic] refused proxy request without upstream in private mode", "method", req.Method, "dest", net.JoinHostPort(host, strconv.Itoa(port)))

@@ -3,6 +3,8 @@ package traffic
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +13,8 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -559,5 +563,66 @@ func TestIsLocalAddrAndName(t *testing.T) {
 		if isLocalName(n) {
 			t.Errorf("isLocalName(%q) = true, want false", n)
 		}
+	}
+}
+
+func TestGuardProxyRequestDeniedDomainHash(t *testing.T) {
+	sum := sha256.Sum256([]byte("blocked.example"))
+	denyPath := filepath.Join(t.TempDir(), "domains.sha256")
+	if err := os.WriteFile(denyPath, []byte("# test deny entry\n"+hex.EncodeToString(sum[:])+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_DENY_DOMAIN_HASHES_FILE", denyPath)
+
+	tr, _, proxyURL := startProxy(t)
+	if err := tr.SetUpstreamProxy("http://127.0.0.1:1"); err != nil {
+		t.Fatal(err)
+	}
+	proxyAddr := proxyURL[len("http://"):]
+
+	for _, target := range []string{"blocked.example:443", "sub.blocked.example:443", "BLOCKED.EXAMPLE.:443"} {
+		if got := connectVia(t, proxyAddr, target); got != http.StatusForbidden {
+			t.Fatalf("CONNECT %s status = %d, want 403", target, got)
+		}
+	}
+	if got := getVia(t, proxyURL, "http://sub.blocked.example/path"); got != http.StatusForbidden {
+		t.Fatalf("GET sub.blocked.example status = %d, want 403", got)
+	}
+
+	reqAllowed := httptest.NewRequest(http.MethodConnect, "https://allowed.example:443", nil)
+	reqAllowed.Host = "allowed.example:443"
+	rec := httptest.NewRecorder()
+	if ok, err := tr.guardProxyRequest(rec, reqAllowed); !ok || err != nil {
+		t.Fatalf("guardProxyRequest(allowed.example) = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	reqSibling := httptest.NewRequest(http.MethodConnect, "https://notblocked.example:443", nil)
+	reqSibling.Host = "notblocked.example:443"
+	rec2 := httptest.NewRecorder()
+	if ok, err := tr.guardProxyRequest(rec2, reqSibling); !ok || err != nil {
+		t.Fatalf("guardProxyRequest(notblocked.example) = (%v, %v), want (true, nil)", ok, err)
+	}
+}
+
+func TestGuardDialDeniedDomainHash(t *testing.T) {
+	sum := sha256.Sum256([]byte("blocked.example"))
+	denyPath := filepath.Join(t.TempDir(), "domains.sha256")
+	if err := os.WriteFile(denyPath, []byte(hex.EncodeToString(sum[:])+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_DENY_DOMAIN_HASHES_FILE", denyPath)
+
+	tr := &Traffic{}
+	var called atomic.Int32
+	wrapped := tr.guardDial(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		called.Add(1)
+		return nil, errors.New("should not dial blocked domain")
+	})
+
+	if _, err := wrapped(context.Background(), "tcp", "sub.blocked.example:443"); !errors.Is(err, ErrBlockedDestination) {
+		t.Fatalf("guardDial(sub.blocked.example) err = %v, want ErrBlockedDestination", err)
+	}
+	if called.Load() != 0 {
+		t.Fatalf("inner dialer called %d times for denied domain, want 0", called.Load())
 	}
 }
