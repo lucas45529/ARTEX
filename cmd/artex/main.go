@@ -269,7 +269,7 @@ func run() int {
 	consoleLn, consoleGuarded := server.GuardConsoleListener(consoleLn, priv)
 
 	go func() {
-		slog.Info("ARTEX backend listening", "version", version, "addr", *addr, "data", *dataDir, "workers", mgr.Workers(), "console_guard", consoleGuarded)
+		slog.Info("ARTEX backend listening", "version", version, "harness", agent.ActiveHarness(), "addr", *addr, "data", *dataDir, "workers", mgr.Workers(), "console_guard", consoleGuarded)
 		if err := httpSrv.Serve(consoleLn); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("serve: %v", err)
 		}

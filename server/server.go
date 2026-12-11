@@ -1214,6 +1214,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		"service":      "artex",
 		"version":      BuildVersion,
 		"build":        currentBuildInfo(BuildVersion, BuildCommit),
+		"harness":      agent.ActiveHarness(),
 		"private_mode": s.privateMode,
 	}
 	if s.privateMode || sid != "" {
@@ -1232,6 +1233,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{}
+	out["harness"] = agent.ActiveHarness()
 	out["engine_mode"] = "idle"              // spec enum; overridden below when a task is active
 	out["llm_configured"] = s.engine.Ready() // is an LLM provider installed at all
 	if tr := s.m.Traffic(); tr != nil {

@@ -1551,6 +1551,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	opts := agentcore.Options{
 		Provider:        p.prov,
+		QueryRunner:     DefaultQueryRunner(),
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
 		Tools:           withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert), // WebFetch: route through the recording proxy for traceability; load the proxy CA to verify MITM-re-signed HTTPS certs; every redirect hop is gated

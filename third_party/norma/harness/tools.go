@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -148,4 +149,12 @@ func capOutput(tc *tool.ToolContext, res tool.Result, boundary bool) tool.Result
 		}
 	}
 	return res
+}
+
+// ExecTool executes a single tool call using the exact schema validation,
+// permission evaluation, hooks, output cap, and untrusted boundary logic of
+// the built-in loop. Used by external harness runners (e.g. Pi RPC).
+func ExecTool(ctx context.Context, in QueryInput, use llm.ContentBlock, emitProgress func(tool.ProgressInfo)) (llm.ContentBlock, []llm.Message) {
+	l := &loop{ctx: ctx, toolCtx: ctx, in: in}
+	return l.execOne(use, emitProgress)
 }

@@ -178,6 +178,10 @@ type Options struct {
 	MaxConcurrency int
 	WorkingDir     string
 
+	// QueryRunner optionally overrides harness.Query for Session.Prompt (e.g. Pi RPC harness).
+	// Nil uses the built-in Go harness.Query.
+	QueryRunner func(ctx context.Context, in harness.QueryInput, deps harness.QueryDeps) iter.Seq2[harness.Event, error]
+
 	// ToolOutputDir, when set, makes oversized tool output spill to a file there
 	// (full content preserved) and the tool return a head + pointer instead of
 	// discarding the overflow (tool.Capture). MaxToolOutputChars caps the head
@@ -576,7 +580,11 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 	if s.planCtrl != nil {
 		in.PermissionModeFunc = s.planCtrl.Mode
 	}
-	inner := harness.Query(ctx, in, s.opts.Deps)
+	runFn := harness.Query
+	if s.opts.QueryRunner != nil {
+		runFn = s.opts.QueryRunner
+	}
+	inner := runFn(ctx, in, s.opts.Deps)
 	return func(yield func(harness.Event, error) bool) {
 		for ev, err := range inner {
 			if ev.Kind == harness.KindResult && ev.Terminal != nil {

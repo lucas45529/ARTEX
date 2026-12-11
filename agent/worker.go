@@ -1082,6 +1082,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ws := sanitizeWebSearchOpts(w.webSearch)
 	opts := agentcore.Options{
 		Provider:        w.prov,
+		QueryRunner:     DefaultQueryRunner(),
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
 		Tools:           withWebFetch(ctx, tools, w.proxyAddr, w.proxyCACert),

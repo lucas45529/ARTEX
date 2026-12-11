@@ -189,6 +189,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	}
 	session := agentcore.NewSession(agentcore.Options{
 		Provider:               prov,
+		QueryRunner:            DefaultQueryRunner(),
 		SystemPrompt:           []string{sys},
 		Tools:                  tools,
 		PermissionMode:         acperm.ModeBypass,
