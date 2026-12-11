@@ -9,8 +9,37 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 )
+
+var (
+	piPrivMu         sync.RWMutex
+	piPrivConfigured bool
+	piPrivEnabled    bool
+	piPrivUID        int
+	piPrivGID        int
+)
+
+// SetPiExecPrivilege configures the privilege identity dropped to when spawning
+// the Pi RPC subprocess from a root server process.
+func SetPiExecPrivilege(enabled bool, uid, gid uint32) {
+	piPrivMu.Lock()
+	defer piPrivMu.Unlock()
+	piPrivConfigured = true
+	piPrivEnabled = enabled
+	piPrivUID = int(uid)
+	piPrivGID = int(gid)
+}
+
+func resetPiExecPrivilegeForTest() {
+	piPrivMu.Lock()
+	defer piPrivMu.Unlock()
+	piPrivConfigured = false
+	piPrivEnabled = false
+	piPrivUID = 0
+	piPrivGID = 0
+}
 
 func applyPiExecPriv(cmd *exec.Cmd, runDir string) {
 	if cmd == nil {
@@ -31,21 +60,38 @@ func applyPiExecPriv(cmd *exec.Cmd, runDir string) {
 }
 
 func parsePiExecIDs() (int, int, bool) {
-	rawUID := strings.TrimSpace(os.Getenv("ARTEX_EXEC_UID"))
-	if rawUID == "" {
-		return 0, 0, false
-	}
-	uid, err := strconv.Atoi(rawUID)
-	if err != nil || uid <= 0 {
-		return 0, 0, false
-	}
-	gid := uid
-	if rawGID := strings.TrimSpace(os.Getenv("ARTEX_EXEC_GID")); rawGID != "" {
-		if g, err := strconv.Atoi(rawGID); err == nil && g > 0 {
-			gid = g
+	piPrivMu.RLock()
+	configured := piPrivConfigured
+	enabled := piPrivEnabled
+	uidCfg := piPrivUID
+	gidCfg := piPrivGID
+	piPrivMu.RUnlock()
+	if configured {
+		if !enabled || uidCfg <= 0 || gidCfg <= 0 {
+			return 0, 0, false
 		}
+		return uidCfg, gidCfg, true
 	}
-	return uid, gid, true
+
+	rawUID := strings.TrimSpace(os.Getenv("ARTEX_EXEC_UID"))
+	if rawUID != "" {
+		uid, err := strconv.Atoi(rawUID)
+		if err != nil || uid <= 0 {
+			return 0, 0, false
+		}
+		gid := uid
+		if rawGID := strings.TrimSpace(os.Getenv("ARTEX_EXEC_GID")); rawGID != "" {
+			if g, err := strconv.Atoi(rawGID); err == nil && g > 0 {
+				gid = g
+			}
+		}
+		return uid, gid, true
+	}
+
+	if os.Geteuid() == 0 {
+		return 10001, 10001, true
+	}
+	return 0, 0, false
 }
 
 func chownTree(root string, uid, gid int) error {

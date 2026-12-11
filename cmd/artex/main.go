@@ -220,6 +220,7 @@ func run() int {
 		slog.Error("[config] enforce isolation failed", "err", err)
 		return 1
 	}
+	agent.SetPiExecPrivilege(priv.Enabled, priv.UID, priv.GID)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

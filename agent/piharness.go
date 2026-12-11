@@ -148,16 +148,18 @@ func PiHarnessQuery(ctx context.Context, in harness.QueryInput, deps harness.Que
 		runToken := hex.EncodeToString(tokenBytes)
 
 		toolSchemas, bridgeTools := piCollectTools(in.Tools, in.DeferredTools)
-		if err := os.MkdirAll(filepath.Join(runDir, "agent"), 0o700); err != nil {
-			yield(harness.Event{
-				Kind: harness.KindResult,
-				Terminal: &harness.Terminal{
-					Reason:   harness.ReasonModelError,
-					Err:      fmt.Errorf("pi harness agent dir: %w", err),
-					Messages: in.Messages,
-				},
-			}, nil)
-			return
+		for _, sub := range []string{"agent", ".config", ".cache"} {
+			if err := os.MkdirAll(filepath.Join(runDir, sub), 0o700); err != nil {
+				yield(harness.Event{
+					Kind: harness.KindResult,
+					Terminal: &harness.Terminal{
+						Reason:   harness.ReasonModelError,
+						Err:      fmt.Errorf("pi harness %s dir: %w", sub, err),
+						Messages: in.Messages,
+					},
+				}, nil)
+				return
+			}
 		}
 
 		evCh := make(chan harness.Event, 256)
@@ -245,9 +247,7 @@ func PiHarnessQuery(ctx context.Context, in harness.QueryInput, deps harness.Que
 			"--model", "artex-model",
 			"--system-prompt", filepath.Join(runDir, "system.txt"),
 		)
-		if strings.TrimSpace(in.WorkingDir) != "" {
-			cmd.Dir = in.WorkingDir
-		}
+		cmd.Dir = runDir
 		cmd.Env = piSubprocessEnv(runDir)
 		applyPiExecPriv(cmd, runDir)
 

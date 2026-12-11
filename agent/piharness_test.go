@@ -259,3 +259,26 @@ func TestPiHarnessQueryRealSubprocessWhenAvailable(t *testing.T) {
 		t.Fatalf("expected tool use and result events, got use=%v result=%v", sawToolUse, sawToolResult)
 	}
 }
+
+func TestPiExecPrivilegeResolution(t *testing.T) {
+	t.Cleanup(resetPiExecPrivilegeForTest)
+
+	SetPiExecPrivilege(true, 10001, 10001)
+	uid, gid, ok := parsePiExecIDs()
+	if !ok || uid != 10001 || gid != 10001 {
+		t.Fatalf("SetPiExecPrivilege(true, 10001, 10001) = (%d, %d, %v), want (10001, 10001, true)", uid, gid, ok)
+	}
+
+	SetPiExecPrivilege(false, 0, 0)
+	if _, _, ok := parsePiExecIDs(); ok {
+		t.Fatal("SetPiExecPrivilege(false, 0, 0) unexpectedly enabled")
+	}
+
+	resetPiExecPrivilegeForTest()
+	t.Setenv("ARTEX_EXEC_UID", "10042")
+	t.Setenv("ARTEX_EXEC_GID", "10043")
+	uid, gid, ok = parsePiExecIDs()
+	if !ok || uid != 10042 || gid != 10043 {
+		t.Fatalf("env fallback = (%d, %d, %v), want (10042, 10043, true)", uid, gid, ok)
+	}
+}
