@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"strings"
 	"testing"
@@ -410,5 +411,41 @@ func TestWindowFilterChargesMaxTokens(t *testing.T) {
 	}
 	if small.calls != 0 {
 		t.Fatalf("sent a request whose prompt+max_tokens cannot fit the window (calls=%d)", small.calls)
+	}
+}
+
+func TestStreamMidThinkingEOFTripsBreakerAndFailsOverOnNextCall(t *testing.T) {
+	reg := NewRegistry(nil, nil)
+	reg.SetPolicy(2, 60*time.Second)
+
+	a := &fakeProv{
+		name: "a",
+		events: [][]llm.StreamEvent{
+			{{Type: llm.SEThinkingDelta, Text: "reasoning-only"}},
+			{{Type: llm.SEThinkingDelta, Text: "reasoning-only"}},
+		},
+		errs: []error{io.ErrUnexpectedEOF, io.ErrUnexpectedEOF},
+	}
+	b := okProv("b", "recovered")
+	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
+
+	// Two consecutive mid-thinking unexpected EOF drops record fails against profile 1 and trip its breaker.
+	for i := range 2 {
+		_, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("attempt %d err = %v, want io.ErrUnexpectedEOF", i+1, err)
+		}
+	}
+	if !reg.IsOpen(1) {
+		t.Fatalf("expected profile 1 breaker to open after 2 mid-thinking EOF drops, state=%+v", reg.Get(1))
+	}
+
+	// Next Stream call skips tripped profile 1 and serves from member b cleanly.
+	got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+	if err != nil {
+		t.Fatalf("failover call err = %v, want nil", err)
+	}
+	if got != "recovered" || b.calls != 1 {
+		t.Fatalf("got=%q b.calls=%d, want recovered and 1", got, b.calls)
 	}
 }

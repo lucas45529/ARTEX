@@ -3,9 +3,47 @@ package llm
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
+	"time"
 )
+
+var (
+	streamIdleTimeout    = 150 * time.Second
+	errStreamIdleTimeout = fmt.Errorf("llm stream idle timeout: %w", io.ErrUnexpectedEOF)
+)
+
+type idleTimeoutReader struct {
+	rc       io.ReadCloser
+	d        time.Duration
+	timedOut atomic.Bool
+}
+
+func withIdleTimeout(rc io.ReadCloser, d time.Duration) io.ReadCloser {
+	if rc == nil || d <= 0 {
+		return rc
+	}
+	return &idleTimeoutReader{rc: rc, d: d}
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(r.d, func() {
+		r.timedOut.Store(true)
+		_ = r.rc.Close()
+	})
+	n, err := r.rc.Read(p)
+	timer.Stop()
+	if err != nil && r.timedOut.Load() {
+		return n, errStreamIdleTimeout
+	}
+	return n, err
+}
+
+func (r *idleTimeoutReader) Close() error {
+	return r.rc.Close()
+}
 
 // sseScanner reads Server-Sent Events from a response body, yielding the
 // (event, data) pair of each message. Anthropic uses named events; OpenAI uses

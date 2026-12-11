@@ -72,3 +72,41 @@ func TestQuotaAwareHTTPClientProxyAndStrictTor(t *testing.T) {
 		t.Fatalf("unexpected error for non-loopback dial in ARTEX_TOR_STRICT=1: %v", err)
 	}
 }
+
+func TestQuotaAwareHTTPClientTimeoutsAndSocks5CircuitIsolation(t *testing.T) {
+	c, err := quotaAwareHTTPClient("socks5h://artex-llm:pw1@127.0.0.1:9050", "", "")
+	if err != nil {
+		t.Fatalf("socks5h client failed: %v", err)
+	}
+	qt := c.Transport.(quotaAwareTransport)
+	tr := qt.base.(*http.Transport)
+	if tr.ResponseHeaderTimeout <= 0 || tr.TLSHandshakeTimeout <= 0 || tr.IdleConnTimeout <= 0 {
+		t.Fatalf("expected positive timeouts, got header=%v tls=%v idle=%v", tr.ResponseHeaderTimeout, tr.TLSHandshakeTimeout, tr.IdleConnTimeout)
+	}
+	if !tr.DisableKeepAlives || tr.ForceAttemptHTTP2 {
+		t.Fatalf("expected DisableKeepAlives=true and ForceAttemptHTTP2=false for socks5h, got DisableKeepAlives=%v ForceAttemptHTTP2=%v", tr.DisableKeepAlives, tr.ForceAttemptHTTP2)
+	}
+
+	req1 := httptest.NewRequest(http.MethodPost, "https://api.example.com/v1/chat/completions", nil)
+	req2 := httptest.NewRequest(http.MethodPost, "https://api.example.com/v1/chat/completions", nil)
+	pu1, err := tr.Proxy(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pu2, err := tr.Proxy(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pu1.User == nil || pu2.User == nil {
+		t.Fatalf("expected per-request SOCKS5 userinfo, got %v / %v", pu1.User, pu2.User)
+	}
+	u1, u2 := pu1.User.Username(), pu2.User.Username()
+	if !strings.HasPrefix(u1, "artex-llm-") || !strings.HasPrefix(u2, "artex-llm-") || u1 == u2 {
+		t.Fatalf("expected distinct randomized artex-llm-* SOCKS5 usernames, got %q and %q", u1, u2)
+	}
+	p1, ok1 := pu1.User.Password()
+	p2, ok2 := pu2.User.Password()
+	if !ok1 || !ok2 || p1 != "pw1" || p2 != "pw1" {
+		t.Fatalf("expected preserved SOCKS5 password pw1, got %q/%v and %q/%v", p1, ok1, p2, ok2)
+	}
+}

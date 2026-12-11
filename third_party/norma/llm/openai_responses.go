@@ -145,8 +145,9 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 			yield(StreamEvent{}, err)
 			return
 		}
-		defer resp.Body.Close()
-		scan := newSSEScanner(resp.Body)
+		bodyReader := withIdleTimeout(resp.Body, streamIdleTimeout)
+		defer bodyReader.Close()
+		scan := newSSEScanner(bodyReader)
 		for {
 			event, data, serr := scan.next()
 			if serr == io.EOF {
@@ -258,8 +259,9 @@ func (p *openaiResponsesProvider) Complete(ctx context.Context, req CompletionRe
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	bodyReader := withIdleTimeout(resp.Body, streamIdleTimeout)
+	defer bodyReader.Close()
+	raw, err := io.ReadAll(bodyReader)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}

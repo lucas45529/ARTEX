@@ -86,18 +86,33 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 		var lastErr error
 		for i, m := range order {
 			emitted := false
+			deliveredOutput := false
 			var failed error
 			for ev, err := range m.Prov.Stream(ctx, req) {
 				if err != nil && !emitted && shouldFailover(ctx, err) {
 					failed = err
 					break // safe window: nothing reached the caller yet
 				}
-				emitted = true
-				if !yield(ev, err) {
-					return // caller stopped consuming (cancel / early exit)
-				}
 				if err != nil {
+					if tripped, msg := p.health.RecordCall(ctx, m.ID, true, deliveredOutput, err); tripped {
+						slog.Warn("[llmpool] profile breaker tripped", "profile", m.Name, "model", m.Model, "reason", msg)
+					}
+					if !yield(ev, err) {
+						return // caller stopped consuming (cancel / early exit)
+					}
 					return // terminal error already handed to the caller
+				}
+				emitted = true
+				switch ev.Type {
+				case llm.SETextDelta:
+					if ev.Text != "" {
+						deliveredOutput = true
+					}
+				case llm.SEToolUseStart, llm.SEToolInputJSON:
+					deliveredOutput = true
+				}
+				if !yield(ev, nil) {
+					return // caller stopped consuming (cancel / early exit)
 				}
 			}
 			if failed == nil {

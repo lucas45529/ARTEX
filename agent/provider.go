@@ -12,6 +12,9 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -704,6 +707,9 @@ func isLoopbackDialAddr(addr string) bool {
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSHandshakeTimeout = 25 * time.Second
+	transport.ResponseHeaderTimeout = 120 * time.Second
+	transport.IdleConnTimeout = 45 * time.Second
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		// Empty = direct (over Mullvad VPN in ARTEX_PRIVATE_MODE=1 without strict Tor);
@@ -740,7 +746,43 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 		if proxyURL.Host == "" {
 			return nil, fmt.Errorf("llm: proxy %q missing host", proxy)
 		}
-		transport.Proxy = http.ProxyURL(proxyURL)
+		scheme := strings.ToLower(proxyURL.Scheme)
+		if scheme == "socks5" || scheme == "socks5h" {
+			// Avoid sharing one HTTP/2 stream or pooled SOCKS5 circuit across concurrent workers;
+			// randomize the SOCKS5 username per request so Tor IsolateSOCKSAuth picks independent circuits.
+			transport.ForceAttemptHTTP2 = false
+			transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+			transport.DisableKeepAlives = true
+			baseCopy := *proxyURL
+			baseUser := ""
+			basePass := ""
+			hasPass := false
+			if proxyURL.User != nil {
+				baseUser = proxyURL.User.Username()
+				basePass, hasPass = proxyURL.User.Password()
+			}
+			transport.Proxy = func(_ *http.Request) (*url.URL, error) {
+				var suffix [3]byte
+				if _, err := rand.Read(suffix[:]); err != nil {
+					u := baseCopy
+					return &u, nil
+				}
+				u := baseCopy
+				tag := hex.EncodeToString(suffix[:])
+				user := "artex-llm-" + tag
+				if baseUser != "" {
+					user = baseUser + "-" + tag
+				}
+				if hasPass {
+					u.User = url.UserPassword(user, basePass)
+				} else {
+					u.User = url.User(user)
+				}
+				return &u, nil
+			}
+		} else {
+			transport.Proxy = http.ProxyURL(proxyURL)
+		}
 	}
 	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent)}}, nil
 }
