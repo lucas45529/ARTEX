@@ -44,19 +44,28 @@ function mount(code, overrides = {}) {
     ...overrides,
   };
   // Keep the API functions stable when a test changes the next response.
-  const methods = Object.fromEntries(Object.keys(api).map((name) => [name, (...args) => api[name](...args)]));
+  const calls = Object.fromEntries(Object.keys(api).map((name) => [name, 0]));
+  const methods = Object.fromEntries(
+    Object.keys(api).map((name) => [
+      name,
+      (...args) => {
+        calls[name]++;
+        return api[name](...args);
+      },
+    ]),
+  );
   const state = [];
   const effects = [];
-  const timers = new Set();
+  const timers = new Map();
   let index = 0;
-  let writes = 0;
+  const writes = [];
   function useState(initial) {
     const pos = index++;
     if (!(pos in state)) state[pos] = typeof initial === "function" ? initial() : initial;
     return [
       state[pos],
       (value) => {
-        writes++;
+        writes.push(state[pos]);
         state[pos] = typeof value === "function" ? value(state[pos]) : value;
       },
     ];
@@ -80,8 +89,8 @@ function mount(code, overrides = {}) {
     "@/hooks/use-current-user": { useCurrentUser: () => ({}) },
     "@/lib/local-storage.client": { getLocalStorageValue: () => null, setLocalStorageValue: () => undefined },
     "@/lib/polling": {
-      setVisibleInterval: (fn) => {
-        timers.add(fn);
+      setVisibleInterval: (fn, interval) => {
+        timers.set(fn, interval);
         return () => timers.delete(fn);
       },
     },
@@ -101,13 +110,18 @@ function mount(code, overrides = {}) {
   const cleanup = effects.map((fn) => fn());
   return {
     api,
+    calls,
     first,
     text,
     timers,
     render,
-    writes: () => writes,
-    async tick() {
-      for (const fn of timers) void fn();
+    state: () => [...state],
+    writes: () => writes.length,
+    writesFrom: (value) => writes.filter((previous) => previous === value).length,
+    async tick(interval) {
+      for (const [fn, delay] of timers) {
+        if (interval === undefined || delay === interval) void fn();
+      }
       await setImmediate();
     },
     unmount() {
@@ -124,7 +138,7 @@ test("unresolved data is not a negative result, even in the upper card", () => {
 });
 
 test("a failed counter does not hide other results; valid false and empty values recover", async () => {
-  const view = mount(dashboard, { tokenStats: failed });
+  const view = mount(dashboard, { conversationTokens: failed });
   await setImmediate();
   assert.match(view.text(), /LLM configConfiguredTraffic captureOn.*Pending approvals \(1\)/);
   assert.ok(view.text().includes(partial));
@@ -133,7 +147,7 @@ test("a failed counter does not hide other results; valid false and empty values
   view.api.interceptPending = async () => [];
   await view.tick();
   assert.match(view.text(), /LLM configNot configuredTraffic captureOff.*No pending interception approvals/);
-  view.api.tokenStats = async () => ({});
+  view.api.conversationTokens = async () => [];
   await view.tick();
   assert.ok(!view.text().includes(partial));
   view.unmount();
@@ -306,7 +320,7 @@ test("a stuck update marks the previous version as unconfirmed until it resolves
 test("a missed refresh flags old data without issuing another request to the same group", async () => {
   for (const [field, value] of [
     ["tasks", { tasks: [] }],
-    ["tokenStats", {}],
+    ["conversationTokens", []],
     ["assetCounts", {}],
   ]) {
     const view = mount(dashboard);
@@ -324,6 +338,120 @@ test("a missed refresh flags old data without issuing another request to the sam
     next.resolve(value);
     await setImmediate();
     assert.ok(!view.text().includes(partial));
+    view.unmount();
+  }
+});
+
+test("dashboard polls only consumed sources once at their original intervals, including failures", async () => {
+  const fast = ["tasks", "findings", "stats", "settings", "interceptPending", "activity", "conversationTokens"];
+  const slow = ["traffic", "assetCounts", "llmProfiles", "usageStats"];
+  const unused = ["tokenStats", "agents", "mcpServers", "skills", "tools"];
+  for (const rejectConsumed of [false, true]) {
+    const overrides = Object.fromEntries(
+      [...unused, ...(rejectConsumed ? [...fast, ...slow] : [])].map((name) => [name, failed]),
+    );
+    const view = mount(dashboard, overrides);
+    try {
+      const expected = (fastCount, slowCount) =>
+        Object.fromEntries([
+          ...fast.map((name) => [name, fastCount]),
+          ...slow.map((name) => [name, slowCount]),
+          ...unused.map((name) => [name, 0]),
+        ]);
+      await setImmediate();
+      assert.deepEqual(
+        [...view.timers.values()].sort((a, b) => a - b),
+        [5000, 5000, 15000],
+      );
+      assert.deepEqual(view.calls, expected(1, 1));
+      await view.tick(5000);
+      assert.deepEqual(view.calls, expected(2, 1));
+      await view.tick(15000);
+      assert.deepEqual(view.calls, expected(2, 2));
+      assert.equal(view.text().includes(partial), rejectConsumed);
+      assert.match(
+        view.text(),
+        rejectConsumed
+          ? /LLM configFailed to loadTraffic captureFailed to load/
+          : /LLM configConfiguredTraffic captureOn.*Pending approvals \(1\)/,
+      );
+    } finally {
+      view.unmount();
+    }
+  }
+});
+
+test("equal status responses retain state identity but changed values become visible", async () => {
+  const view = mount(dashboard, { interceptPending: async () => [] });
+  const statuses = () => view.state().filter((value) => value?.state === "ready");
+  try {
+    await setImmediate();
+    const initial = statuses();
+    assert.equal(initial.length, 3);
+    assert.match(view.text(), /LLM configConfiguredTraffic captureOn.*No pending interception approvals/);
+    await view.tick(5000);
+    const unchanged = statuses();
+    assert.equal(unchanged.length, 3);
+    unchanged.forEach((value, index) => {
+      assert.equal(value, initial[index]);
+      assert.equal(view.writesFrom(initial[index]), 0);
+    });
+    view.api.stats = async () => ({ llm_configured: false });
+    view.api.settings = async () => ({ traffic_capture: false });
+    view.api.interceptPending = async () => [{ id: 1 }];
+    await view.tick(5000);
+    assert.match(view.text(), /LLM configNot configuredTraffic captureOff.*Pending approvals \(1\)/);
+    const changed = statuses();
+    assert.equal(changed.length, 3);
+    changed.forEach((value, index) => {
+      assert.notEqual(value, initial[index]);
+      assert.equal(view.writesFrom(initial[index]), 1);
+    });
+    view.api.interceptPending = async () => [{ id: 1, tool_name: "updated label" }];
+    await view.tick(5000);
+    assert.match(view.text(), /Pending approvals \(1\).*updated label/);
+  } finally {
+    view.unmount();
+  }
+});
+
+test("visible token usage combines tasks and conversations after a failed conversation refresh recovers", async () => {
+  const created_at = new Date().toISOString();
+  const view = mount(dashboard, {
+    tasks: async () => ({
+      tasks: [
+        {
+          id: "synthetic-a",
+          status: "done",
+          description: "Synthetic A",
+          created_at,
+          tokens: { input_tokens: 100, output_tokens: 10, cache_read_tokens: 40, cache_write_tokens: 7 },
+        },
+        {
+          id: "synthetic-b",
+          status: "done",
+          description: "Synthetic B",
+          created_at,
+          tokens: { input_tokens: 200, output_tokens: 20, cache_read_tokens: 50, cache_write_tokens: 11 },
+        },
+      ],
+    }),
+    conversationTokens: failed,
+  });
+  try {
+    await setImmediate();
+    assert.ok(view.text().includes(partial));
+    assert.match(view.text(), /Token usage330In 300 \(incl\. cache 90\) · Out 30/);
+    view.api.conversationTokens = async () => [
+      { created_at, input_tokens: 300, output_tokens: 30, cache_read_tokens: 60, cache_write_tokens: 13 },
+    ];
+    await view.tick(5000);
+    const text = view.text();
+    assert.ok(!text.includes(partial));
+    assert.match(text, /Token usage660In 600 \(incl\. cache 150\) · Out 60/);
+    assert.match(text, /Total \(input\+output\)6602 tasks/);
+    assert.match(text, /Input \(uncached\)450Cache hits150Output60Cache hit rate25%/);
+  } finally {
     view.unmount();
   }
 });

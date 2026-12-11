@@ -28,18 +28,11 @@ import { setVisibleInterval } from "@/lib/polling";
 import { usePrivateSession } from "@/lib/private-session-context";
 import type {
   Activity,
-  Agent,
   ConvTokenSummary,
   Finding,
   InterceptPending,
   LLMProfile,
-  MCPServer,
-  Settings,
-  SkillItem,
-  Stats,
   Task,
-  TokenTotal,
-  Tool,
   TrafficExchange,
   UsageStats,
 } from "@/lib/types";
@@ -143,22 +136,17 @@ export default function DashboardPage() {
   // data state
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
-  const [stats, setStats] = React.useState<RemoteStatus<Stats>>({ state: "loading", data: null });
-  const [settings, setSettings] = React.useState<RemoteStatus<Settings>>({ state: "loading", data: null });
+  const [stats, setStats] = React.useState<RemoteStatus<boolean>>({ state: "loading", data: null });
+  const [settings, setSettings] = React.useState<RemoteStatus<boolean>>({ state: "loading", data: null });
   const [pending, setPending] = React.useState<RemoteStatus<InterceptPending[]>>({ state: "loading", data: null });
   const [tasksStale, setTasksStale] = React.useState(false);
   const [fastStale, setFastStale] = React.useState(false);
   const [slowStale, setSlowStale] = React.useState(false);
   const [activity, setActivity] = React.useState<Activity[]>([]);
-  const [tokens, setTokens] = React.useState<TokenTotal | null>(null);
   const [convTokens, setConvTokens] = React.useState<ConvTokenSummary[]>([]);
   const [usageStats, setUsageStats] = React.useState<UsageStats | null>(null);
   const [assetCounts, setAssetCounts] = React.useState<Record<string, number>>({});
   const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
-  const [agents, setAgents] = React.useState<Agent[]>([]);
-  const [mcpServers, setMcpServers] = React.useState<MCPServer[]>([]);
-  const [skills, setSkills] = React.useState<SkillItem[]>([]);
-  const [tools, setTools] = React.useState<Tool[]>([]);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
 
   // The task list is the most expensive dashboard source. Poll it independently
@@ -212,28 +200,52 @@ export default function DashboardPage() {
       read: () => Promise<T>,
       write: React.Dispatch<React.SetStateAction<RemoteStatus<T>>>,
       valid: (data: T) => boolean,
+      equal: (previous: T, next: T) => boolean = Object.is,
     ) => {
       let inFlight = false;
+      // This poll is the only publisher for its field until the company changes.
+      // Compare before dispatch so repeated values do not schedule React work.
+      let shown: RemoteStatus<T> = { state: "loading", data: null };
+      const publish = (next: RemoteStatus<T>) => {
+        if (!alive) return;
+        if (shown.state === next.state) {
+          if (shown.state !== "ready" || next.state !== "ready" || equal(shown.data, next.data)) return;
+        }
+        shown = next;
+        write(next);
+      };
       return async () => {
         if (inFlight) {
-          // A previous value is no longer current if the next refresh is already due.
-          if (alive) write((previous) => (previous.state === "ready" ? { state: "loading", data: null } : previous));
+          if (shown.state === "ready") publish({ state: "loading", data: null });
           return;
         }
         inFlight = true;
         try {
           const data = await read();
-          if (alive) write(valid(data) ? { state: "ready", data } : { state: "error", data: null });
+          publish(valid(data) ? { state: "ready", data } : { state: "error", data: null });
         } catch {
-          if (alive) write({ state: "error", data: null });
+          publish({ state: "error", data: null });
         } finally {
           inFlight = false;
         }
       };
     };
-    const loadStats = statusPoll(api.stats, setStats, (data) => typeof data?.llm_configured === "boolean");
-    const loadSettings = statusPoll(api.settings, setSettings, (data) => typeof data?.traffic_capture === "boolean");
-    const loadPending = statusPoll(api.interceptPending, setPending, Array.isArray);
+    const loadStats = statusPoll(
+      async () => (await api.stats())?.llm_configured,
+      setStats,
+      (data) => typeof data === "boolean",
+    );
+    const loadSettings = statusPoll(
+      async () => (await api.settings())?.traffic_capture,
+      setSettings,
+      (data) => typeof data === "boolean",
+    );
+    const loadPending = statusPoll(
+      api.interceptPending,
+      setPending,
+      Array.isArray,
+      (previous, next) => previous.length === 0 && next.length === 0,
+    );
 
     const load = async () => {
       if (loading) {
@@ -242,16 +254,14 @@ export default function DashboardPage() {
       }
       loading = true;
       try {
-        const [findings, activity, tokens, conversationTokens] = await Promise.all([
+        const [findings, activity, conversationTokens] = await Promise.all([
           api.findings(undefined, company),
           api.activity(undefined, { limit: 30 }),
-          api.tokenStats(),
           api.conversationTokens(),
         ]);
         if (!alive) return;
         setFindings(findings);
         setActivity(activity.items);
-        setTokens(tokens.total ?? null);
         setConvTokens(conversationTokens);
         setFastStale(false);
       } catch {
@@ -285,23 +295,15 @@ export default function DashboardPage() {
       }
       loading = true;
       try {
-        const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
+        const [traf, counts, profileList, usage] = await Promise.all([
           api.traffic(0, 50),
           api.assetCounts(),
-          api.agents(),
-          api.mcpServers(),
-          api.skills(),
-          api.tools(),
           api.llmProfiles(),
           api.usageStats(365),
         ]);
         if (!alive) return;
         setTraffic(traf.exchanges ?? []);
         setAssetCounts(counts ?? {});
-        setAgents(agentList);
-        setMcpServers(mcpList);
-        setSkills(skillList);
-        setTools(toolList);
         setLLMProfiles(profileList);
         setUsageStats(usage);
         setSlowStale(false);
@@ -386,9 +388,8 @@ export default function DashboardPage() {
 
   // system
   const activeProfile = llmProfiles.find((p) => p.is_default);
-  const enabledTools = tools.filter((t) => t.enabled);
-  const llmConfigured = stats.state === "ready" ? stats.data.llm_configured : null;
-  const trafficCapture = settings.state === "ready" ? settings.data.traffic_capture : null;
+  const llmConfigured = stats.state === "ready" ? stats.data : null;
+  const trafficCapture = settings.state === "ready" ? settings.data : null;
   const pendingCount = pending.state === "ready" ? pending.data.length : null;
 
   // ── token stats per LLM profile ──────────────────────────────────────────
@@ -542,12 +543,6 @@ export default function DashboardPage() {
     if (a.kind === "tool_use") return a.tool ?? t("tool_use");
     if (a.kind === "tool_result") return t("tool_result");
     return t(a.kind);
-  }
-
-  function workerColor(w: string): string {
-    if (w === "planner") return "text-violet-400";
-    if (w === "mainagent") return "text-cyan-400";
-    return "text-blue-400";
   }
 
   function workerBg(w: string): string {
@@ -734,8 +729,9 @@ export default function DashboardPage() {
             </button>
             {llmProfiles.map((p) => {
               const key = Number(p.id);
-              const hasData = tokenByProfile.has(key) || (p.is_default && tokenByProfile.has(defaultProfileId));
-              const resolvedKey = tokenByProfile.has(key) ? key : p.is_default ? defaultProfileId : key;
+              const hasOwnData = tokenByProfile.has(key);
+              const resolvedKey = !hasOwnData && p.is_default ? defaultProfileId : key;
+              const hasData = hasOwnData || (resolvedKey !== key && tokenByProfile.has(resolvedKey));
               return (
                 <button
                   type="button"
@@ -792,19 +788,19 @@ export default function DashboardPage() {
                   {
                     label: t("Input (uncached)"),
                     value: displayedTokens.input - displayedTokens.cacheRead,
-                    barColor: dailyTrendConfig.input.color!,
+                    barColor: dailyTrendConfig.input.color,
                     text: "text-blue-400",
                   },
                   {
                     label: t("Cache hits"),
                     value: displayedTokens.cacheRead,
-                    barColor: dailyTrendConfig.cacheRead.color!,
+                    barColor: dailyTrendConfig.cacheRead.color,
                     text: "text-emerald-400",
                   },
                   {
                     label: t("Output"),
                     value: displayedTokens.output,
-                    barColor: dailyTrendConfig.output.color!,
+                    barColor: dailyTrendConfig.output.color,
                     text: "text-violet-400",
                   },
                 ].map(({ label, value, barColor, text }) => {
