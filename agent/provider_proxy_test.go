@@ -1,9 +1,14 @@
 package agent
 
 import (
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -155,5 +160,165 @@ func TestQuotaAwareTransportBlocksPrivateHostnamesInPrivateMode(t *testing.T) {
 				t.Fatalf("public host hits=%d, want 1", hits.Load())
 			}
 		})
+	}
+}
+
+func TestQuotaAwareHTTPClientSocks5ForcesHTTP11ALPNOverH2Server(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "proto=%d", r.ProtoMajor)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var (
+		mu       sync.Mutex
+		sawUsers []string
+		wg       sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				var hdr [2]byte
+				if _, err := io.ReadFull(conn, hdr[:]); err != nil || hdr[0] != 5 {
+					return
+				}
+				methods := make([]byte, hdr[1])
+				if _, err := io.ReadFull(conn, methods); err != nil {
+					return
+				}
+				if slices.Contains(methods, 2) {
+					_, _ = conn.Write([]byte{5, 2})
+					var ah [2]byte
+					if _, err := io.ReadFull(conn, ah[:]); err != nil {
+						return
+					}
+					ubuf := make([]byte, ah[1])
+					if _, err := io.ReadFull(conn, ubuf); err != nil {
+						return
+					}
+					var plen [1]byte
+					if _, err := io.ReadFull(conn, plen[:]); err != nil {
+						return
+					}
+					pbuf := make([]byte, plen[0])
+					if _, err := io.ReadFull(conn, pbuf); err != nil {
+						return
+					}
+					mu.Lock()
+					sawUsers = append(sawUsers, string(ubuf))
+					mu.Unlock()
+					_, _ = conn.Write([]byte{1, 0})
+				} else {
+					_, _ = conn.Write([]byte{5, 0})
+				}
+
+				var reqHdr [4]byte
+				if _, err := io.ReadFull(conn, reqHdr[:]); err != nil || reqHdr[0] != 5 || reqHdr[1] != 1 {
+					return
+				}
+				switch reqHdr[3] {
+				case 1:
+					var skip [6]byte
+					if _, err := io.ReadFull(conn, skip[:]); err != nil {
+						return
+					}
+				case 3:
+					var dlen [1]byte
+					if _, err := io.ReadFull(conn, dlen[:]); err != nil {
+						return
+					}
+					skip := make([]byte, int(dlen[0])+2)
+					if _, err := io.ReadFull(conn, skip); err != nil {
+						return
+					}
+				case 4:
+					var skip [18]byte
+					if _, err := io.ReadFull(conn, skip[:]); err != nil {
+						return
+					}
+				default:
+					return
+				}
+				target, err := net.Dial("tcp", srv.Listener.Addr().String())
+				if err != nil {
+					_, _ = conn.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				defer target.Close()
+				_, _ = conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+				var pipeWG sync.WaitGroup
+				pipeWG.Add(1)
+				go func() {
+					defer pipeWG.Done()
+					_, _ = io.Copy(target, conn)
+				}()
+				_, _ = io.Copy(conn, target)
+				pipeWG.Wait()
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+
+	c, err := quotaAwareHTTPClient("socks5h://artex-llm:pw@"+ln.Addr().String(), "", "")
+	if err != nil {
+		t.Fatalf("quotaAwareHTTPClient failed: %v", err)
+	}
+	qt := c.Transport.(quotaAwareTransport)
+	tr := qt.base.(*http.Transport)
+
+	if tr.Protocols == nil || !tr.Protocols.HTTP1() || tr.Protocols.HTTP2() {
+		t.Fatalf("expected HTTP/1.1-only Protocols on socks5h transport, got %+v", tr.Protocols)
+	}
+	if tr.TLSClientConfig == nil || !slices.Contains(tr.TLSClientConfig.NextProtos, "http/1.1") || slices.Contains(tr.TLSClientConfig.NextProtos, "h2") {
+		t.Fatalf("expected TLSClientConfig.NextProtos=[http/1.1] without h2, got %+v", tr.TLSClientConfig)
+	}
+
+	tlsCfg := tr.TLSClientConfig.Clone()
+	tlsCfg.InsecureSkipVerify = true
+	tr.TLSClientConfig = tlsCfg
+
+	// Replace URL host with a non-IP domain so socks5h sends atyp=3 cleanly while proxy routes to srv.
+	reqURL := strings.Replace(srv.URL, "127.0.0.1", "api.example.com", 1) + "/v1/chat/completions"
+	req, err := http.NewRequest(http.MethodPost, reqURL, strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("real socks5h H2-capable server request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != "proto=1" {
+		t.Fatalf("got status=%d body=%q, want 200 proto=1", resp.StatusCode, string(body))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sawUsers) != 1 || !strings.HasPrefix(sawUsers[0], "artex-llm-") {
+		t.Fatalf("expected rotated artex-llm-* SOCKS5 user, got %v", sawUsers)
 	}
 }

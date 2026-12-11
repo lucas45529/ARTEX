@@ -766,8 +766,18 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 		if scheme == "socks5" || scheme == "socks5h" {
 			// Avoid sharing one HTTP/2 stream or pooled SOCKS5 circuit across concurrent workers;
 			// randomize the SOCKS5 username per request so Tor IsolateSOCKSAuth picks independent circuits.
+			p := new(http.Protocols)
+			p.SetHTTP1(true)
+			transport.Protocols = p
 			transport.ForceAttemptHTTP2 = false
 			transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+			if transport.TLSClientConfig == nil {
+				transport.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+			} else {
+				cfg := transport.TLSClientConfig.Clone()
+				cfg.NextProtos = []string{"http/1.1"}
+				transport.TLSClientConfig = cfg
+			}
 			transport.DisableKeepAlives = true
 			baseCopy := *proxyURL
 			baseUser := ""
@@ -887,7 +897,11 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	if err != nil {
 		return 0, "", err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	timeout := 30 * time.Second
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Proxy)), "socks5") {
+		timeout = 60 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// Capture the raw wire messages: what a connection test most needs to see is
 	// exactly what the gateway returned (status code + response body), which is gone
