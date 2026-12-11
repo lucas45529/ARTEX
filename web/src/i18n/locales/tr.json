@@ -2167,6 +2167,7 @@
   "socks5://user:pass@host:1080 or http://host:port (empty = direct)": "socks5://user:pass@host:1080 veya http://host:port (boş = doğrudan)",
   "Soft delete": "Yumuşak silme",
   "soon": "yakında",
+  "Some dashboard data could not be refreshed.": "Bazı pano verileri yenilenemedi.",
   "Sort by {label} descending": "{label} alanına göre azalan sırala",
   "Source": "Kaynak",
   "Source {source}": "Kaynak {source}",

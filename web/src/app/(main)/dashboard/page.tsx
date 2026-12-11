@@ -21,7 +21,11 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { formatTokens } from "@/lib/format";
+import { setVisibleInterval } from "@/lib/polling";
+import { usePrivateSession } from "@/lib/private-session-context";
 import type {
   Activity,
   Agent,
@@ -39,11 +43,7 @@ import type {
   TrafficExchange,
   UsageStats,
 } from "@/lib/types";
-import { formatTokens } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { t } from "@/i18n";
-import { setVisibleInterval } from "@/lib/polling";
-import { usePrivateSession } from "@/lib/private-session-context";
 import { useActiveCompany } from "@/stores/company/company-store";
 
 // ── chart constants ───────────────────────────────────────────────────────────
@@ -128,6 +128,12 @@ function SectionTitle({
 
 // ── page ─────────────────────────────────────────────────────────────────────
 
+type RemoteStatus<T> = { state: "loading" | "error"; data: null } | { state: "ready"; data: T };
+
+function statusPlaceholder(state: RemoteStatus<unknown>["state"]) {
+  return state === "loading" ? t("Loading…") : t("Failed to load");
+}
+
 export default function DashboardPage() {
   // The sidebar's company switcher narrows the finding-derived panels to that
   // company (server-side `company` filter). Undefined means all companies.
@@ -137,9 +143,12 @@ export default function DashboardPage() {
   // data state
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
-  const [stats, setStats] = React.useState<Stats | null>(null);
-  const [settings, setSettings] = React.useState<Settings | null>(null);
-  const [pending, setPending] = React.useState<InterceptPending[]>([]);
+  const [stats, setStats] = React.useState<RemoteStatus<Stats>>({ state: "loading", data: null });
+  const [settings, setSettings] = React.useState<RemoteStatus<Settings>>({ state: "loading", data: null });
+  const [pending, setPending] = React.useState<RemoteStatus<InterceptPending[]>>({ state: "loading", data: null });
+  const [tasksStale, setTasksStale] = React.useState(false);
+  const [fastStale, setFastStale] = React.useState(false);
+  const [slowStale, setSlowStale] = React.useState(false);
   const [activity, setActivity] = React.useState<Activity[]>([]);
   const [tokens, setTokens] = React.useState<TokenTotal | null>(null);
   const [convTokens, setConvTokens] = React.useState<ConvTokenSummary[]>([]);
@@ -159,7 +168,10 @@ export default function DashboardPage() {
     let loading = false;
     let signature = "";
     const load = async () => {
-      if (loading) return;
+      if (loading) {
+        setTasksStale(true);
+        return;
+      }
       loading = true;
       try {
         const tr = await api.tasks();
@@ -169,53 +181,93 @@ export default function DashboardPage() {
           signature = nextSignature;
           setTasks(tr.tasks);
         }
+        setTasksStale(false);
       } catch {
-        /* transient errors — next poll retries */
+        if (alive) setTasksStale(true);
       } finally {
         loading = false;
       }
     };
     void load();
-    const stopPolling = setVisibleInterval(load, 5000);
+    // Keep ticking while a request is pending so the loading guard can mark stale data.
+    const stopPolling = setVisibleInterval(() => void load(), 5000);
     return () => {
       alive = false;
       stopPolling();
     };
   }, []);
 
-  // The remaining fast sources stay batched so one poll causes a single render.
+  // Status sources settle independently; a failed or hanging neighbour must not
+  // hide a known status or turn an unknown value into false / an empty list.
   React.useEffect(() => {
     let alive = true;
     let loading = false;
+    setStats({ state: "loading", data: null });
+    setSettings({ state: "loading", data: null });
+    setPending({ state: "loading", data: null });
+    setFindings([]);
+    setFastStale(false);
+
+    const statusPoll = <T,>(
+      read: () => Promise<T>,
+      write: React.Dispatch<React.SetStateAction<RemoteStatus<T>>>,
+      valid: (data: T) => boolean,
+    ) => {
+      let inFlight = false;
+      return async () => {
+        if (inFlight) {
+          // A previous value is no longer current if the next refresh is already due.
+          if (alive) write((previous) => (previous.state === "ready" ? { state: "loading", data: null } : previous));
+          return;
+        }
+        inFlight = true;
+        try {
+          const data = await read();
+          if (alive) write(valid(data) ? { state: "ready", data } : { state: "error", data: null });
+        } catch {
+          if (alive) write({ state: "error", data: null });
+        } finally {
+          inFlight = false;
+        }
+      };
+    };
+    const loadStats = statusPoll(api.stats, setStats, (data) => typeof data?.llm_configured === "boolean");
+    const loadSettings = statusPoll(api.settings, setSettings, (data) => typeof data?.traffic_capture === "boolean");
+    const loadPending = statusPoll(api.interceptPending, setPending, Array.isArray);
+
     const load = async () => {
-      if (loading) return;
+      if (loading) {
+        setFastStale(true);
+        return;
+      }
       loading = true;
       try {
-        const [findings, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
+        const [findings, activity, tokens, conversationTokens] = await Promise.all([
           api.findings(undefined, company),
-          api.stats(),
-          api.settings(),
-          api.interceptPending(),
           api.activity(undefined, { limit: 30 }),
           api.tokenStats(),
           api.conversationTokens(),
         ]);
         if (!alive) return;
         setFindings(findings);
-        setStats(stats);
-        setSettings(settings);
-        setPending(pending);
         setActivity(activity.items);
         setTokens(tokens.total ?? null);
         setConvTokens(conversationTokens);
+        setFastStale(false);
       } catch {
-        // Preserve stale data and retry on the next interval.
+        if (alive) setFastStale(true);
       } finally {
         loading = false;
       }
     };
-    void load();
-    const stopPolling = setVisibleInterval(load, 5000);
+    const poll = () => {
+      void loadStats();
+      void loadSettings();
+      void loadPending();
+      void load();
+    };
+    poll();
+    const stopPolling = setVisibleInterval(poll, 5000);
     return () => {
       alive = false;
       stopPolling();
@@ -225,7 +277,13 @@ export default function DashboardPage() {
   // slow poll: traffic, assets, system-static (every 15s)
   React.useEffect(() => {
     let alive = true;
+    let loading = false;
     const load = async () => {
+      if (loading) {
+        setSlowStale(true);
+        return;
+      }
+      loading = true;
       try {
         const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
           api.traffic(0, 50),
@@ -246,12 +304,15 @@ export default function DashboardPage() {
         setTools(toolList);
         setLLMProfiles(profileList);
         setUsageStats(usage);
+        setSlowStale(false);
       } catch {
-        /* transient errors */
+        if (alive) setSlowStale(true);
+      } finally {
+        loading = false;
       }
     };
     void load();
-    const stopPolling = setVisibleInterval(load, 15000);
+    const stopPolling = setVisibleInterval(() => void load(), 15000);
     return () => {
       alive = false;
       stopPolling();
@@ -326,7 +387,9 @@ export default function DashboardPage() {
   // system
   const activeProfile = llmProfiles.find((p) => p.is_default);
   const enabledTools = tools.filter((t) => t.enabled);
-  const pendingCount = pending.length;
+  const llmConfigured = stats.state === "ready" ? stats.data.llm_configured : null;
+  const trafficCapture = settings.state === "ready" ? settings.data.traffic_capture : null;
+  const pendingCount = pending.state === "ready" ? pending.data.length : null;
 
   // ── token stats per LLM profile ──────────────────────────────────────────
   // tasks whose llm_profile_id is null/undefined used the active default profile
@@ -505,6 +568,15 @@ export default function DashboardPage() {
         </div>
       </div>
 
+      {(tasksStale || fastStale || slowStale) && (
+        <p
+          role="status"
+          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-900 text-xs dark:text-amber-200"
+        >
+          {t("Some dashboard data could not be refreshed.")}
+        </p>
+      )}
+
       {/* ── Row 1: 5 stat cards ── */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         {/* Active tasks */}
@@ -568,12 +640,14 @@ export default function DashboardPage() {
             <div className="text-2xl font-semibold tabular-nums">{traffic.length}</div>
           </CardHeader>
           <CardContent className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-            {settings?.traffic_capture ? (
+            {trafficCapture === null && <span>{statusPlaceholder(settings.state)}</span>}
+            {trafficCapture === true && (
               <>
                 <LiveDot />
                 <span>{t("Recording")}</span>
               </>
-            ) : (
+            )}
+            {trafficCapture === false && (
               <Link href="/system/settings" className="text-amber-500 hover:underline">
                 {t("Capture is off · required for provable findings")}
               </Link>
@@ -1017,7 +1091,11 @@ export default function DashboardPage() {
                 return (
                   <tr key={t.id} className="border-b last:border-0 transition-colors hover:bg-muted/30">
                     <td className="max-w-xs px-4 py-3">
-                      <Link replace={replaceHistory} href={`/function/tasks/detail?id=${t.id}`} className="group flex flex-col">
+                      <Link
+                        replace={replaceHistory}
+                        href={`/function/tasks/detail?id=${t.id}`}
+                        className="group flex flex-col"
+                      >
                         <span className="truncate font-medium group-hover:underline">{t.description}</span>
                         <span className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">{t.id}</span>
                       </Link>
@@ -1159,12 +1237,14 @@ export default function DashboardPage() {
                 variant="outline"
                 className={cn(
                   "text-[10px]",
-                  stats?.llm_configured
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                    : "border-red-500/30 bg-red-500/10 text-red-400",
+                  llmConfigured === null && "text-muted-foreground",
+                  llmConfigured === true && "border-emerald-500/30 bg-emerald-500/10 text-emerald-400",
+                  llmConfigured === false && "border-red-500/30 bg-red-500/10 text-red-400",
                 )}
               >
-                {stats?.llm_configured ? t("Configured") : t("Not configured")}
+                {llmConfigured === null && statusPlaceholder(stats.state)}
+                {llmConfigured === true && t("Configured")}
+                {llmConfigured === false && t("Not configured")}
               </Badge>
             </div>
 
@@ -1175,17 +1255,21 @@ export default function DashboardPage() {
                   variant="outline"
                   className={cn(
                     "text-[10px]",
-                    settings?.traffic_capture
-                      ? "border-violet-500/30 bg-violet-500/10 text-violet-400"
-                      : "border-amber-500/30 bg-amber-500/10 text-amber-500",
+                    trafficCapture === null && "text-muted-foreground",
+                    trafficCapture === true && "border-violet-500/30 bg-violet-500/10 text-violet-400",
+                    trafficCapture === false && "border-amber-500/30 bg-amber-500/10 text-amber-500",
                   )}
                 >
-                  {settings?.traffic_capture ? t("On") : t("Off")}
+                  {trafficCapture === null && statusPlaceholder(settings.state)}
+                  {trafficCapture === true && t("On")}
+                  {trafficCapture === false && t("Off")}
                 </Badge>
               </div>
-              {settings && !settings.traffic_capture && (
+              {trafficCapture === false && (
                 <p className="mt-1.5 text-[10px] leading-relaxed text-amber-500">
-                  {t("Traffic capture is off: findings stay recorded, but captured HTTP traffic is required for provable findings.")}{" "}
+                  {t(
+                    "Traffic capture is off: findings stay recorded, but captured HTTP traffic is required for provable findings.",
+                  )}{" "}
                   <Link href="/system/settings" className="underline">
                     {t("Enable in settings")}
                   </Link>
@@ -1202,13 +1286,13 @@ export default function DashboardPage() {
           </div>
 
           {/* pending approvals */}
-          {pendingCount > 0 && (
+          {pending.state === "ready" && pendingCount !== null && pendingCount > 0 && (
             <div className="mt-3">
               <div className="mb-1.5 text-[10px] font-medium text-amber-400">
                 {t("Pending approvals ({count})", { count: pendingCount })}
               </div>
               <div className="flex flex-col gap-1.5">
-                {pending.slice(0, 3).map((p) => (
+                {pending.data.slice(0, 3).map((p) => (
                   <Link
                     key={p.id}
                     href="/system/intercept/approvals"
@@ -1230,6 +1314,12 @@ export default function DashboardPage() {
                   </Link>
                 )}
               </div>
+            </div>
+          )}
+
+          {pendingCount === null && (
+            <div className="mt-3 rounded-lg border bg-muted/10 px-3 py-3 text-center text-[10px] text-muted-foreground">
+              {t("Pending approvals")} · {statusPlaceholder(pending.state)}
             </div>
           )}
 

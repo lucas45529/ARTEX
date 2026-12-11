@@ -1,6 +1,6 @@
 "use client";
 
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { usePathname } from "next/navigation";
 
@@ -12,6 +12,7 @@ import { useCurrentUser } from "@/hooks/use-current-user";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { setVisibleInterval } from "@/lib/polling";
 import { cn } from "@/lib/utils";
 
 import { AccountSwitcher } from "./sidebar/account-switcher";
@@ -40,26 +41,56 @@ const UPDATE_DISMISSED_KEY = "artex-update-dismissed";
 export function MainContent({ children }: { children: ReactNode }) {
   const currentUser = useCurrentUser();
   const pathname = usePathname();
-  const [version, setVersion] = useState("");
+  const [version, setVersion] = useState<string | null>(null);
   // Only set when the backend has the opt-in update check on (ARTEX_UPDATE_CHECK) and found a newer release.
   const [latest, setLatest] = useState("");
+  const dismissedUpdate = useRef<string | null>(null);
   // Set when the server started with agent isolation degraded (server/isolation.go): the self-test failure.
   const [degraded, setDegraded] = useState<string | null>(null);
 
   useEffect(() => {
-    api
-      .health()
-      .then((h) => {
-        const v = (h.version ?? "").replace(/^v(?=\d)/, "");
+    let alive = true;
+    let loading = false;
+    const load = async () => {
+      if (!alive) return;
+      if (loading) {
+        setVersion(null);
+        return;
+      }
+      loading = true;
+      try {
+        const h = await api.health();
+        if (!alive) return;
+        // An incomplete version response must not suppress a safety warning.
+        if (h.isolation?.mode === "degraded") setDegraded(h.isolation.reason ?? "");
+        if (h.isolation?.mode === "isolated") setDegraded(null);
+        const rawVersion =
+          (typeof h.version === "string" ? h.version.trim() : "") ||
+          (typeof h.build?.version === "string" ? h.build.version.trim() : "");
+        if (!rawVersion) {
+          setVersion("");
+          return;
+        }
+        const v = rawVersion.replace(/^v(?=\d)/, "");
         // A local "dev" build still identifies its source revision when the Go
         // VCS stamp (or -X main.revision) is present.
         const commit = h.build?.commit ?? "";
         setVersion(v === "dev" && commit ? `${v} (${commit.slice(0, 7)})` : v);
         const l = h.latest_version ?? "";
-        setLatest(l && getLocalStorageValue(UPDATE_DISMISSED_KEY) !== l ? l : "");
-        setDegraded(h.isolation?.mode === "degraded" ? (h.isolation.reason ?? "") : null);
-      })
-      .catch(() => setVersion(""));
+        setLatest(l && dismissedUpdate.current !== l && getLocalStorageValue(UPDATE_DISMISSED_KEY) !== l ? l : "");
+      } catch {
+        if (alive) setVersion("");
+      } finally {
+        loading = false;
+      }
+    };
+    void load();
+    // A missed refresh invalidates the displayed version without starting a second request.
+    const stopPolling = setVisibleInterval(() => void load(), 30_000);
+    return () => {
+      alive = false;
+      stopPolling();
+    };
   }, []);
 
   // Not dismissible: it stays as long as the server runs without agent isolation.
@@ -86,6 +117,7 @@ export function MainContent({ children }: { children: ReactNode }) {
         aria-label={t("Dismiss update notice")}
         className="text-muted-foreground hover:text-foreground"
         onClick={() => {
+          dismissedUpdate.current = latest;
           setLocalStorageValue(UPDATE_DISMISSED_KEY, latest);
           setLatest("");
         }}
@@ -125,9 +157,9 @@ export function MainContent({ children }: { children: ReactNode }) {
             <SearchDialog />
           </div>
           <div className="flex items-center gap-2">
-            {version && (
-              <span className="font-medium text-muted-foreground text-xs tabular-nums">{t("Version · {version}", { version })}</span>
-            )}
+            <span className="font-medium text-muted-foreground text-xs tabular-nums">
+              {t("Version · {version}", { version: version === null ? t("Loading…") : version || t("Failed to load") })}
+            </span>
             <LayoutControls />
             <ThemeSwitcher />
             <AccountSwitcher users={[currentUser]} />

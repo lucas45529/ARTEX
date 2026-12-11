@@ -2167,6 +2167,7 @@
   "socks5://user:pass@host:1080 or http://host:port (empty = direct)": "socks5://user:pass@host:1080 hoặc http://host:port (để trống = trực tiếp)",
   "Soft delete": "Xóa mềm",
   "soon": "sắp ra mắt",
+  "Some dashboard data could not be refreshed.": "Không thể cập nhật một số dữ liệu trên bảng điều khiển.",
   "Sort by {label} descending": "Sắp xếp theo {label} giảm dần",
   "Source": "Nguồn",
   "Source {source}": "Nguồn {source}",
