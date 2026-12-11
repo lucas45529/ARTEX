@@ -110,3 +110,50 @@ func TestQuotaAwareHTTPClientTimeoutsAndSocks5CircuitIsolation(t *testing.T) {
 		t.Fatalf("expected preserved SOCKS5 password pw1, got %q/%v and %q/%v", p1, ok1, p2, ok2)
 	}
 }
+
+type stubRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f stubRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestQuotaAwareTransportBlocksPrivateHostnamesInPrivateMode(t *testing.T) {
+	var hits atomic.Int32
+	tr := quotaAwareTransport{
+		base: stubRoundTripper(func(_ *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}),
+	}
+
+	for _, envName := range []string{"ARTEX_PRIVATE_MODE", "ARTEX_TOR_STRICT"} {
+		t.Run(envName, func(t *testing.T) {
+			t.Setenv("ARTEX_PRIVATE_MODE", "")
+			t.Setenv("ARTEX_TOR_STRICT", "")
+			t.Setenv(envName, "1")
+			hits.Store(0)
+
+			for _, host := range []string{"node.example.ts.net", "box.local", "svc.internal", "gw.lan", "printer.home.arpa"} {
+				req := httptest.NewRequest(http.MethodPost, "https://"+host+":8443/v1/chat/completions", nil)
+				resp, err := tr.RoundTrip(req)
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				if err == nil || !strings.Contains(err.Error(), "private/local hostname") {
+					t.Fatalf("%s=%s host %q: err=%v, want private/local hostname refusal", envName, "1", host, err)
+				}
+			}
+			if hits.Load() != 0 {
+				t.Fatalf("private hosts must fail before base RoundTrip, got hits=%d", hits.Load())
+			}
+
+			okReq := httptest.NewRequest(http.MethodPost, "https://api.example.com/v1/chat/completions", nil)
+			resp, err := tr.RoundTrip(okReq)
+			if err != nil {
+				t.Fatalf("public host api.example.com rejected unexpectedly: %v", err)
+			}
+			_ = resp.Body.Close()
+			if hits.Load() != 1 {
+				t.Fatalf("public host hits=%d, want 1", hits.Load())
+			}
+		})
+	}
+}

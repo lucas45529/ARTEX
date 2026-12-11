@@ -648,6 +648,9 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	capt := llmrec.CaptureFrom(req.Context())
 	capt.SetRequest(requestBodySnapshot(req))
 
+	if (envBool("ARTEX_PRIVATE_MODE") || envBool("ARTEX_TOR_STRICT")) && req != nil && req.URL != nil && isPrivateLocalHostname(req.URL.Hostname()) {
+		return nil, fmt.Errorf("llm: refusing private/local hostname %q in private mode", req.URL.Hostname())
+	}
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
 		return resp, err
@@ -703,6 +706,19 @@ func isLoopbackDialAddr(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func isPrivateLocalHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	for _, suffix := range []string{".ts.net", ".local", ".internal", ".lan", ".home.arpa"} {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
