@@ -26,6 +26,7 @@ import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
 import { setVisibleInterval } from "@/lib/polling";
 import { usePrivateSession } from "@/lib/private-session-context";
+import { statusMeta, toneClasses } from "@/lib/status";
 import type {
   Activity,
   ConvTokenSummary,
@@ -33,6 +34,7 @@ import type {
   InterceptPending,
   LLMProfile,
   Task,
+  TaskStatus,
   TrafficExchange,
   UsageStats,
 } from "@/lib/types";
@@ -42,12 +44,17 @@ import { useActiveCompany } from "@/stores/company/company-store";
 // ── chart constants ───────────────────────────────────────────────────────────
 
 const dailyTrendConfig = {
-  input: { label: t("Input"), color: "hsl(217 91% 60%)" },
+  input: { label: t("Input (uncached)"), color: "hsl(217 91% 60%)" },
   output: { label: t("Output"), color: "hsl(263 70% 60%)" },
-  cacheRead: { label: t("Cache read"), color: "hsl(160 60% 45%)" },
+  cacheRead: { label: t("Cache hits"), color: "hsl(160 60% 45%)" },
 } satisfies ChartConfig;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+
+// Cache hits are a subset of input, including in the ledger's daily aggregates.
+function cacheReadWithinInput(input: number, cacheRead: number): number {
+  return Number.isFinite(cacheRead) ? Math.min(Math.max(0, cacheRead), Math.max(0, input)) : 0;
+}
 
 function fmtRel(ts?: string | number): string {
   if (!ts) return "—";
@@ -93,6 +100,61 @@ function statusBg(code: number): string {
   return "bg-red-400";
 }
 
+const dashboardTaskStatuses = [
+  "created",
+  "queued",
+  "running",
+  "paused",
+  "done",
+  "goals-incomplete",
+  "outcome-unverified",
+  "failed",
+  "timeout",
+] as const;
+
+type DashboardTaskStatus = TaskStatus | "goals-incomplete" | "outcome-unverified";
+
+function taskGoalProgress(task: Task) {
+  const { goals_total: total, goals_met: met } = task;
+  if (
+    typeof total !== "number" ||
+    !Number.isSafeInteger(total) ||
+    total <= 0 ||
+    typeof met !== "number" ||
+    !Number.isSafeInteger(met) ||
+    met < 0 ||
+    met > total
+  ) {
+    return null;
+  }
+  return { total, met, percent: (met / total) * 100 };
+}
+
+function dashboardTaskStatus(task: Task): DashboardTaskStatus {
+  if (task.status !== "done") return task.status;
+  const goals = taskGoalProgress(task);
+  if (!goals) return "outcome-unverified";
+  return goals.met === goals.total ? "done" : "goals-incomplete";
+}
+
+function dashboardTaskStatusMeta(status: DashboardTaskStatus) {
+  if (status === "goals-incomplete") return { label: t("Goals incomplete"), tone: "amber" as const };
+  if (status === "outcome-unverified") return { label: t("Outcome unverified"), tone: "neutral" as const };
+  return statusMeta("task", status);
+}
+
+function DashboardTaskBadge({ status }: { status: DashboardTaskStatus }) {
+  if (status !== "goals-incomplete" && status !== "outcome-unverified") {
+    return <StatusBadge domain="task" value={status} dot className="px-1.5 py-0 text-[10px]" />;
+  }
+  const meta = dashboardTaskStatusMeta(status);
+  return (
+    <Badge variant="outline" className={cn("px-1.5 py-0 text-[10px]", toneClasses[meta.tone])}>
+      {meta.label}
+    </Badge>
+  );
+}
+
 // ── sub-components ────────────────────────────────────────────────────────────
 
 function LiveDot({ className }: { className?: string }) {
@@ -135,6 +197,7 @@ export default function DashboardPage() {
   const replaceHistory = privateMode || !statusKnown;
   // data state
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [tasksState, setTasksState] = React.useState<RemoteStatus<unknown>["state"]>("loading");
   const [findings, setFindings] = React.useState<Finding[]>([]);
   const [stats, setStats] = React.useState<RemoteStatus<boolean>>({ state: "loading", data: null });
   const [settings, setSettings] = React.useState<RemoteStatus<boolean>>({ state: "loading", data: null });
@@ -169,9 +232,13 @@ export default function DashboardPage() {
           signature = nextSignature;
           setTasks(tr.tasks);
         }
+        setTasksState("ready");
         setTasksStale(false);
       } catch {
-        if (alive) setTasksStale(true);
+        if (alive) {
+          setTasksState("error");
+          setTasksStale(true);
+        }
       } finally {
         loading = false;
       }
@@ -324,8 +391,18 @@ export default function DashboardPage() {
   // ── derived ───────────────────────────────────────────────────────────────
 
   const tasksByStatus = React.useMemo(() => {
-    const m: Record<string, number> = {};
-    for (const t of tasks) m[t.status] = (m[t.status] ?? 0) + 1;
+    const m: Record<DashboardTaskStatus, number> = {
+      created: 0,
+      queued: 0,
+      running: 0,
+      paused: 0,
+      done: 0,
+      "goals-incomplete": 0,
+      "outcome-unverified": 0,
+      failed: 0,
+      timeout: 0,
+    };
+    for (const task of tasks) m[dashboardTaskStatus(task)]++;
     return m;
   }, [tasks]);
 
@@ -398,15 +475,27 @@ export default function DashboardPage() {
 
   // Data source toggle: old = activity (task.tokens + conversations), new = the llm_usage metering ledger.
   const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("old");
-  // selected profile tab: "all" = all; number = specific profile id
+  // selected profile tab: "all" = all; number = profile id; null = unassigned
   const [tokenTab, setTokenTab] = React.useState<number | null | "all">("all");
   // day range for the daily bar chart
   const [tokenDays, setTokenDays] = React.useState<7 | 30 | 90 | 180 | 365>(30);
 
-  // profile name → id, mapping llm_usage profile_name to the existing profile tabs.
+  const profileIds = React.useMemo(() => new Set(llmProfiles.map((p) => Number(p.id))), [llmProfiles]);
+  const oldProfileKey = React.useCallback(
+    (id?: number | null) => {
+      const key = id ?? defaultProfileId;
+      return key !== null && profileIds.has(key) ? key : null;
+    },
+    [defaultProfileId, profileIds],
+  );
+
+  // Only an exact, nonempty, unique name identifies a ledger profile.
   const profileIdByName = React.useMemo(() => {
-    const m = new Map<string, number>();
-    for (const p of llmProfiles) m.set(p.name, Number(p.id));
+    const m = new Map<string, number | null>();
+    for (const p of llmProfiles) {
+      if (!p.name.trim()) continue;
+      m.set(p.name, m.has(p.name) ? null : Number(p.id));
+    }
     return m;
   }, [llmProfiles]);
 
@@ -420,14 +509,14 @@ export default function DashboardPage() {
       m.set(key, {
         input: prev.input + inp,
         output: prev.output + out,
-        cacheRead: prev.cacheRead + cr,
+        cacheRead: prev.cacheRead + cacheReadWithinInput(inp, cr),
         cacheWrite: prev.cacheWrite + cw,
         taskCount: prev.taskCount + (addTask ? 1 : 0),
       });
     };
     for (const t of tasks) {
       fold(
-        t.llm_profile_id ?? defaultProfileId,
+        oldProfileKey(t.llm_profile_id),
         t.tokens?.input_tokens ?? 0,
         t.tokens?.output_tokens ?? 0,
         t.tokens?.cache_read_tokens ?? 0,
@@ -437,7 +526,7 @@ export default function DashboardPage() {
     }
     for (const c of convTokens) {
       fold(
-        c.llm_profile_id ?? defaultProfileId,
+        oldProfileKey(c.llm_profile_id),
         c.input_tokens,
         c.output_tokens,
         c.cache_read_tokens,
@@ -446,30 +535,33 @@ export default function DashboardPage() {
       );
     }
     return m;
-  }, [tasks, convTokens, defaultProfileId]);
+  }, [tasks, convTokens, oldProfileKey]);
 
   // New: bucketed by profile (from the llm_usage global aggregate, exact per call).
   const tokenByProfileNew = React.useMemo<Map<number | null, Bucket>>(() => {
     const m = new Map<number | null, Bucket>();
     for (const p of usageStats?.by_profile ?? []) {
-      // No matching profile (renamed/deleted/empty name) → falls into the default bucket, still counted in "All".
-      const key = profileIdByName.get(p.profile_name) ?? defaultProfileId;
+      const key = profileIdByName.get(p.profile_name) ?? null;
       const prev = m.get(key) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
       m.set(key, {
         input: prev.input + p.input_tokens,
         output: prev.output + p.output_tokens,
-        cacheRead: prev.cacheRead + p.cache_read_tokens,
+        cacheRead: prev.cacheRead + cacheReadWithinInput(p.input_tokens, p.cache_read_tokens),
         cacheWrite: prev.cacheWrite + p.cache_write_tokens,
         taskCount: prev.taskCount + p.tasks,
       });
     }
     return m;
-  }, [usageStats, profileIdByName, defaultProfileId]);
+  }, [usageStats, profileIdByName]);
 
   const tokenByProfile = tokenVersion === "new" ? tokenByProfileNew : tokenByProfileOld;
+  const hasUnassigned = tokenByProfile.has(null);
+  // A removed profile or an unavailable Unassigned tab must not leave a hidden filter.
+  const selectedTokenTab =
+    tokenTab === "all" || (tokenTab === null ? hasUnassigned : profileIds.has(tokenTab)) ? tokenTab : "all";
 
   const displayedTokens = React.useMemo(() => {
-    if (tokenTab === "all") {
+    if (selectedTokenTab === "all") {
       let input = 0,
         output = 0,
         cacheRead = 0,
@@ -484,11 +576,11 @@ export default function DashboardPage() {
       }
       return { input, output, cacheRead, cacheWrite, taskCount };
     }
-    const v = tokenByProfile.get(tokenTab as number | null);
+    const v = tokenByProfile.get(selectedTokenTab);
     return v
       ? { input: v.input, output: v.output, cacheRead: v.cacheRead, cacheWrite: v.cacheWrite, taskCount: v.taskCount }
       : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
-  }, [tokenTab, tokenByProfile]);
+  }, [selectedTokenTab, tokenByProfile]);
 
   // Old daily: buckets each task/conversation's total by its creation date (approximate, not real daily spend).
   const dailyTokenDataOld = React.useMemo(() => {
@@ -499,10 +591,15 @@ export default function DashboardPage() {
     const fold = (date: string, inp: number, out: number, cr: number) => {
       if (date < cutoff) return;
       const prev = m.get(date) ?? { input: 0, output: 0, cacheRead: 0 };
-      m.set(date, { input: prev.input + inp, output: prev.output + out, cacheRead: prev.cacheRead + cr });
+      const cacheRead = cacheReadWithinInput(inp, cr);
+      m.set(date, {
+        input: prev.input + inp - cacheRead,
+        output: prev.output + out,
+        cacheRead: prev.cacheRead + cacheRead,
+      });
     };
     for (const t of tasks) {
-      if (tokenTab !== "all" && (t.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
+      if (selectedTokenTab !== "all" && oldProfileKey(t.llm_profile_id) !== selectedTokenTab) continue;
       fold(
         t.created_at.slice(0, 10),
         t.tokens?.input_tokens ?? 0,
@@ -511,11 +608,11 @@ export default function DashboardPage() {
       );
     }
     for (const c of convTokens) {
-      if (tokenTab !== "all" && (c.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
+      if (selectedTokenTab !== "all" && oldProfileKey(c.llm_profile_id) !== selectedTokenTab) continue;
       fold(c.created_at.slice(0, 10), c.input_tokens, c.output_tokens, c.cache_read_tokens);
     }
     return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [tasks, convTokens, tokenDays, tokenTab, defaultProfileId]);
+  }, [tasks, convTokens, tokenDays, selectedTokenTab, oldProfileKey]);
 
   // New daily: real daily spend from llm_usage (ts is the actual call time).
   const dailyTokenDataNew = React.useMemo(() => {
@@ -525,16 +622,17 @@ export default function DashboardPage() {
     const m = new Map<string, { input: number; output: number; cacheRead: number }>();
     for (const d of usageStats?.daily ?? []) {
       if (d.date < cutoff) continue;
-      if (tokenTab !== "all" && (profileIdByName.get(d.profile_name) ?? defaultProfileId) !== tokenTab) continue;
+      if (selectedTokenTab !== "all" && (profileIdByName.get(d.profile_name) ?? null) !== selectedTokenTab) continue;
       const prev = m.get(d.date) ?? { input: 0, output: 0, cacheRead: 0 };
+      const cacheRead = cacheReadWithinInput(d.input_tokens, d.cache_read_tokens);
       m.set(d.date, {
-        input: prev.input + d.input_tokens,
+        input: prev.input + d.input_tokens - cacheRead,
         output: prev.output + d.output_tokens,
-        cacheRead: prev.cacheRead + d.cache_read_tokens,
+        cacheRead: prev.cacheRead + cacheRead,
       });
     }
     return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [usageStats, tokenDays, tokenTab, profileIdByName, defaultProfileId]);
+  }, [usageStats, tokenDays, selectedTokenTab, profileIdByName]);
 
   const dailyTokenData = tokenVersion === "new" ? dailyTokenDataNew : dailyTokenDataOld;
 
@@ -581,21 +679,31 @@ export default function DashboardPage() {
               <TargetIcon className="size-3" /> {t("Active tasks")}
             </div>
             <div className="flex items-baseline gap-1.5">
-              <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running ?? 0}</span>
-              <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
+              {tasksState === "ready" ? (
+                <>
+                  <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running}</span>
+                  <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
+                </>
+              ) : (
+                <span className="text-xs text-muted-foreground">{statusPlaceholder(tasksState)}</span>
+              )}
             </div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
-            {(tasksByStatus.running ?? 0) > 0 && (
-              <span className="text-blue-400">{t("Exploring {count}", { count: tasksByStatus.running })}</span>
+            {tasksState === "ready" &&
+              dashboardTaskStatuses.map((status) => {
+                const count = tasksByStatus[status];
+                if (count === 0) return null;
+                const meta = dashboardTaskStatusMeta(status);
+                return (
+                  <span key={status} className={cn("rounded px-1", toneClasses[meta.tone])}>
+                    {meta.label} {count}
+                  </span>
+                );
+              })}
+            {tasksState === "ready" && tasks.length === 0 && (
+              <span className="text-muted-foreground">{t("No tasks")}</span>
             )}
-            {(tasksByStatus.paused ?? 0) > 0 && (
-              <span className="text-amber-400">{t("Paused {count}", { count: tasksByStatus.paused })}</span>
-            )}
-            {(tasksByStatus.done ?? 0) > 0 && (
-              <span className="text-emerald-400">{t("Completed {count}", { count: tasksByStatus.done })}</span>
-            )}
-            {tasks.length === 0 && <span className="text-muted-foreground">{t("No tasks")}</span>}
           </CardContent>
         </Card>
 
@@ -720,7 +828,7 @@ export default function DashboardPage() {
               onClick={() => setTokenTab("all")}
               className={cn(
                 "rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
-                tokenTab === "all"
+                selectedTokenTab === "all"
                   ? "bg-foreground text-background"
                   : "bg-muted/30 text-muted-foreground hover:text-foreground",
               )}
@@ -729,17 +837,15 @@ export default function DashboardPage() {
             </button>
             {llmProfiles.map((p) => {
               const key = Number(p.id);
-              const hasOwnData = tokenByProfile.has(key);
-              const resolvedKey = !hasOwnData && p.is_default ? defaultProfileId : key;
-              const hasData = hasOwnData || (resolvedKey !== key && tokenByProfile.has(resolvedKey));
+              const hasData = tokenByProfile.has(key);
               return (
                 <button
                   type="button"
                   key={p.id}
-                  onClick={() => setTokenTab(resolvedKey)}
+                  onClick={() => setTokenTab(key)}
                   className={cn(
                     "flex items-center gap-1 rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
-                    tokenTab === resolvedKey
+                    selectedTokenTab === key
                       ? "bg-foreground text-background"
                       : "bg-muted/30 text-muted-foreground hover:text-foreground",
                     !hasData && "opacity-40",
@@ -750,7 +856,7 @@ export default function DashboardPage() {
                     <span
                       className={cn(
                         "rounded px-1 py-0 text-[8px]",
-                        tokenTab === resolvedKey
+                        selectedTokenTab === key
                           ? "bg-background/20 text-background"
                           : "bg-emerald-500/20 text-emerald-400",
                       )}
@@ -761,6 +867,20 @@ export default function DashboardPage() {
                 </button>
               );
             })}
+            {hasUnassigned && (
+              <button
+                type="button"
+                onClick={() => setTokenTab(null)}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
+                  selectedTokenTab === null
+                    ? "bg-foreground text-background"
+                    : "bg-muted/30 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {t("Unassigned")}
+              </button>
+            )}
           </div>
         </div>
 
@@ -1052,7 +1172,9 @@ export default function DashboardPage() {
             {t("Tasks")}
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-[10px] text-muted-foreground">{t("{count} tasks", { count: tasks.length })}</span>
+            <span className="text-[10px] text-muted-foreground">
+              {tasksState === "ready" ? t("{count} tasks", { count: tasks.length }) : statusPlaceholder(tasksState)}
+            </span>
             <Link
               href="/function/tasks"
               className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
@@ -1075,15 +1197,15 @@ export default function DashboardPage() {
             </tr>
           </thead>
           <tbody>
-            {sortedTasks.length === 0 ? (
+            {tasksState !== "ready" || sortedTasks.length === 0 ? (
               <tr>
                 <td colSpan={6} className="px-4 py-6 text-center text-xs text-muted-foreground">
-                  {t("No tasks")}
+                  {tasksState === "ready" ? t("No tasks") : statusPlaceholder(tasksState)}
                 </td>
               </tr>
             ) : (
               sortedTasks.map((t) => {
-                const goalsPct = t.goals_total ? Math.round(((t.goals_met ?? 0) / t.goals_total) * 100) : null;
+                const goals = taskGoalProgress(t);
                 return (
                   <tr key={t.id} className="border-b last:border-0 transition-colors hover:bg-muted/30">
                     <td className="max-w-xs px-4 py-3">
@@ -1097,21 +1219,21 @@ export default function DashboardPage() {
                       </Link>
                     </td>
                     <td className="px-4 py-3">
-                      <StatusBadge domain="task" value={t.status} dot className="px-1.5 py-0 text-[10px]" />
+                      <DashboardTaskBadge status={dashboardTaskStatus(t)} />
                     </td>
                     <td className="px-4 py-3">
-                      <StatusBadge
-                        domain="engine"
-                        value={t.engine_mode ?? "idle"}
-                        className="px-1.5 py-0 text-[10px]"
-                      />
+                      {t.engine_mode ? (
+                        <StatusBadge domain="engine" value={t.engine_mode} className="px-1.5 py-0 text-[10px]" />
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
                     </td>
                     <td className="px-4 py-3">
-                      {goalsPct !== null ? (
+                      {goals !== null ? (
                         <div className="flex items-center gap-2">
-                          <Progress value={goalsPct} className="h-1 w-14" />
+                          <Progress value={goals.percent} className="h-1 w-14" />
                           <span className="tabular-nums text-muted-foreground">
-                            {t.goals_met ?? 0}/{t.goals_total}
+                            {goals.met}/{goals.total}
                           </span>
                         </div>
                       ) : (
