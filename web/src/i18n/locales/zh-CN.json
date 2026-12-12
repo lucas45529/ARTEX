@@ -2810,5 +2810,9 @@
   "Private mode is active on this server. Use OpenCode Privat.app instead of a regular browser to avoid local browser history and caches.": "此服务器已启用隐私模式。请使用 OpenCode Privat.app 而不是普通浏览器，以避免产生本地浏览器历史记录和缓存。",
   "Anonymous mode requires OpenCode Privat.app": "匿名模式需要使用 OpenCode Privat.app",
   "Regular browsers expose localStorage, browsing history, disk caches, remote media requests, and screen capture. Open ARTEX through OpenCode Privat.app instead.": "普通浏览器会暴露 localStorage、浏览历史、磁盘缓存、远程媒体请求和屏幕捕获风险。请改用 OpenCode Privat.app 打开 ARTEX。",
-  "Sign in in regular browser anyway": "仍要在普通浏览器中登录"
+  "Sign in in regular browser anyway": "仍要在普通浏览器中登录",
+  "All loaded historical data": "已加载的全部历史数据",
+  "Total for loaded data": "已加载数据的总计",
+  "{days} UTC days · {start} – {end}": "{days} 天（UTC）· {start} – {end}",
+  "{total} tokens in period": "所选时段共 {total} 个词元"
 }

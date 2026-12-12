@@ -10,8 +10,11 @@ import { setImmediate } from "node:timers/promises";
 import vm from "node:vm";
 
 function compile(path) {
-  const file = new URL(path, import.meta.url);
-  return ts.transpileModule(readFileSync(file, "utf8"), {
+  return transpile(readFileSync(new URL(path, import.meta.url), "utf8"));
+}
+
+function transpile(source) {
+  return ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText;
 }
@@ -25,7 +28,7 @@ const failed = () => Promise.reject(new Error("synthetic failure"));
 
 // Run the actual TSX with synthetic responses and a manually driven clock.
 // Capture state and effects without a browser. Check the rendered text after each simulated response.
-function mount(code, overrides = {}) {
+function mount(code, overrides = {}, { now, props = {} } = {}) {
   const api = {
     tasks: async () => ({ tasks: [] }),
     findings: async () => [],
@@ -100,9 +103,21 @@ function mount(code, overrides = {}) {
   };
   const passthrough = ({ children }) => children ?? null;
   const presentation = new Proxy({}, { get: () => passthrough });
+  const clock = now
+    ? {
+        Date: class extends Date {
+          constructor(...args) {
+            super(...(args.length ? args : [now()]));
+          }
+          static now() {
+            return new Date(now()).getTime();
+          }
+        },
+      }
+    : {};
   const load = (source) => {
     const exports = {};
-    vm.runInNewContext(source, { exports, require: (id) => modules[id] ?? presentation });
+    vm.runInNewContext(source, { exports, require: (id) => modules[id] ?? presentation, ...clock });
     return exports;
   };
   modules["@/lib/status"] = load(status);
@@ -111,7 +126,7 @@ function mount(code, overrides = {}) {
   const component = exports.default ?? exports.MainContent;
   const render = () => {
     index = 0;
-    return component({});
+    return component(props);
   };
   const markup = () => renderToStaticMarkup(render());
   const text = () => markup().replace(/<[^>]+>/g, "");
@@ -862,6 +877,289 @@ test("a valid selected profile survives a switch between usage views", async () 
     checkBars(view, 80, 0, 8);
     selectUsageTab(view, "Old");
     checkBars(view, 30, 0, 3);
+  } finally {
+    view.unmount();
+  }
+});
+
+const calendarNow = "2025-01-01T00:30:00Z";
+const calendarDay = (offset) => new Date(Date.UTC(2025, 0, 1 + offset)).toISOString().slice(0, 10);
+
+function chartRows(view) {
+  const tree = view.render();
+  const charts = dashboardNodes(tree, ({ props }) => Array.isArray(props.data));
+  assert.equal(charts.length, 1, "one daily chart is rendered");
+  const series = dashboardNodes(tree, ({ props }) => props.stackId != null);
+  assert.deepEqual(series.map(({ dataKey }) => dataKey).sort(), ["cacheRead", "input", "output"]);
+  assert.equal(new Set(series.map(({ stackId }) => stackId)).size, 1);
+  return JSON.parse(JSON.stringify(charts[0].data));
+}
+
+// Every day has two Primary records and one Other record. Include a whole leap
+// year and a future day so a range cannot pass by truncating the row count.
+function calendarResponses() {
+  const days = Array.from({ length: 368 }, (_, index) => calendarDay(index - 366));
+  return {
+    llmProfiles: async () => [
+      { id: 1, name: "Primary", is_default: true },
+      { id: 2, name: "Other" },
+      { id: 3, name: "Empty" },
+    ],
+    tasks: async () => ({
+      tasks: days.map((date) =>
+        syntheticTask(date, { created_at: `${date}T12:00:00Z`, llm_profile_id: 1, tokens: usage(100, 30, 10) }),
+      ),
+    }),
+    conversationTokens: async () =>
+      days.flatMap((date) => [
+        { created_at: `${date}T23:59:59Z`, llm_profile_id: 1, ...usage(20, 5, 2) },
+        { created_at: `${date}T00:00:00Z`, llm_profile_id: 2, ...usage(40, 8, 4) },
+      ]),
+    usageStats: async () => ({
+      // Delivered aggregates intentionally differ from the filtered daily data.
+      by_profile: [
+        { profile_name: "Primary", tasks: 9, ...usage(90000, 30000, 9000) },
+        { profile_name: "Other", tasks: 7, ...usage(70000, 14000, 7000) },
+      ],
+      daily: days.flatMap((date) => [
+        { date, profile_name: "Primary", ...usage(100, 30, 10) },
+        { date, profile_name: "Primary", ...usage(20, 5, 2) },
+        { date, profile_name: "Other", ...usage(40, 8, 4) },
+      ]),
+    }),
+  };
+}
+
+for (const source of ["Old", "New"]) {
+  for (const [days, label] of [
+    [7, "7d"],
+    [30, "30d"],
+    [90, "3mo"],
+    [180, "6mo"],
+    [365, "1y"],
+  ]) {
+    test(`${source} ${label} includes exactly ${days} UTC calendar days without future or duplicate dates`, async () => {
+      const view = mount(dashboard, calendarResponses(), { now: () => calendarNow });
+      try {
+        await setImmediate();
+        selectUsageTab(view, source);
+        selectUsageTab(view, label);
+        const dates = Array.from({ length: days }, (_, index) => calendarDay(index + 1 - days));
+        const expected = (input, cacheRead, output) => dates.map((date) => ({ date, input, output, cacheRead }));
+        assert.deepEqual(chartRows(view), expected(117, 43, 16));
+        assert.ok(view.text().includes(`${days} UTC days · ${dates[0]} – 2025-01-01`));
+        assert.ok(view.text().includes(`${176 * days} tokens in period`), "cache is counted once in the period sum");
+        const total = source === "Old" ? 176 * 368 : 176000;
+        assert.ok(view.text().includes(`Total (input+output)${total}`), "historical total retains all loaded data");
+        assert.ok(view.text().includes(source === "Old" ? "All loaded historical data" : "Total for loaded data"));
+
+        const [axis] = dashboardNodes(view.render(), ({ props }) => props.dataKey === "date");
+        assert.equal(axis.tickFormatter("2025-01-01"), "01-01/25");
+        const [tooltip] = dashboardNodes(
+          view.render(),
+          ({ props }) => typeof props.content?.props?.labelFormatter === "function",
+        );
+        assert.equal(tooltip.content.props.labelFormatter("2025-01-01"), "2025-01-01 UTC");
+
+        selectUsageTab(view, "Primary");
+        assert.deepEqual(chartRows(view), expected(85, 35, 12));
+        assert.ok(
+          view.text().includes(`${132 * days} tokens in period`),
+          "profile filter updates the visible period sum",
+        );
+        const profileTotal = source === "Old" ? 132 * 368 : 99000;
+        assert.ok(view.text().includes(`Total (input+output)${profileTotal}`));
+        selectUsageTab(view, "Other");
+        assert.deepEqual(chartRows(view), expected(32, 8, 4));
+        assert.ok(view.text().includes(`${44 * days} tokens in period`));
+        selectUsageTab(view, "Empty");
+        assert.ok(view.text().includes("0 tokens in period"));
+        assert.match(view.text(), /No data/);
+        assert.equal(dashboardNodes(view.render(), ({ props }) => Array.isArray(props.data)).length, 0);
+        selectUsageTab(view, "All");
+        assert.deepEqual(chartRows(view), expected(117, 43, 16));
+      } finally {
+        view.unmount();
+      }
+    });
+  }
+
+  test(`${source} UTC calendar chart excludes malformed and impossible dates but retains leap day`, async () => {
+    const dates = ["2024-02-29", "2024-02-30", "2024-12-32", "2024-12-30T12:00:00", "not-a-date", ""];
+    const view = mount(
+      dashboard,
+      {
+        conversationTokens: async () => dates.map((created_at) => ({ created_at, ...usage(10, 4, 2) })),
+        usageStats: async () => ({
+          by_profile: [],
+          daily: dates.map((date) => ({ date, profile_name: "Unknown", ...usage(10, 4, 2) })),
+        }),
+      },
+      { now: () => calendarNow },
+    );
+    try {
+      await setImmediate();
+      selectUsageTab(view, source);
+      selectUsageTab(view, "1y");
+      assert.deepEqual(chartRows(view), [{ date: "2024-02-29", input: 6, output: 2, cacheRead: 4 }]);
+      assert.ok(view.text().includes("12 tokens in period"));
+    } finally {
+      view.unmount();
+    }
+  });
+}
+
+test("Old ISO offsets are bucketed by UTC day at both window edges for tasks and conversations", async () => {
+  const samples = [
+    { created_at: "2024-12-25T23:30:00-02:00", ...usage(100, 30, 10) },
+    { created_at: "2024-12-26T00:30:00+02:00", ...usage(1000, 300, 100) },
+    { created_at: "2025-01-02T00:30:00+02:00", ...usage(20, 5, 2) },
+    { created_at: "2025-01-01T23:30:00-02:00", ...usage(2000, 500, 200) },
+  ];
+  for (const kind of ["tasks", "conversations"]) {
+    const view = mount(
+      dashboard,
+      {
+        tasks: async () => ({
+          tasks:
+            kind === "tasks"
+              ? samples.map(({ created_at, ...tokens }, index) => syntheticTask(String(index), { created_at, tokens }))
+              : [],
+        }),
+        conversationTokens: async () => (kind === "conversations" ? samples : []),
+      },
+      { now: () => calendarNow },
+    );
+    try {
+      await setImmediate();
+      selectUsageTab(view, "7d");
+      assert.deepEqual(
+        chartRows(view),
+        [
+          { date: "2024-12-26", input: 70, output: 10, cacheRead: 30 },
+          { date: "2025-01-01", input: 15, output: 2, cacheRead: 5 },
+        ],
+        kind,
+      );
+      assert.ok(view.text().includes("132 tokens in period"), kind);
+      assert.ok(view.text().includes("Total (input+output)3432"), kind);
+    } finally {
+      view.unmount();
+    }
+  }
+});
+
+// Compile the two actual list cells without mounting the page, its stores or its controls.
+function listOutcomeCells() {
+  const page = readFileSync(new URL("../src/app/(main)/function/tasks/page.tsx", import.meta.url), "utf8");
+  const row = page.slice(page.indexOf("const TaskRow =")).split("</TableRow>")[0];
+  const cells = row.match(/<TableCell\b[\s\S]*?<\/TableCell>/g) ?? [];
+  const statusIndex = cells.findIndex((cell) => cell.includes('domain="task"'));
+  assert.ok(statusIndex >= 0 && cells[statusIndex + 1], "the list must show status and goal progress");
+  const progress = row.match(/const goals\s*=\s*taskGoalProgress\(task\);/)?.[0] ?? "";
+  return transpile(`
+    import {StatusBadge} from "@/components/status-badge";
+    import {taskDisplayStatus, taskGoalProgress} from "@/lib/status";
+    const TableCell = "td";
+    export default function OutcomeCells({task}) {
+      ${progress}
+      return <table><tbody><tr>${cells[statusIndex]}${cells[statusIndex + 1]}</tr></tbody></table>;
+    }`);
+}
+
+test("the task list and dashboard show the same verified status and valid goal count", async (t) => {
+  const cells = listOutcomeCells();
+  for (const [label, fields, statusText, ratio] of [
+    ["reached", { goals_met: 3, goals_total: 3 }, "Completed", "3/3"],
+    ["partial", { goals_met: 1, goals_total: 3 }, "Goals incomplete", "1/3"],
+    ["zero reached", { goals_met: 0, goals_total: 3 }, "Goals incomplete", "0/3"],
+    ["missing counter", { goals_total: 3 }, "Outcome unverified", "—"],
+    ["missing goals", {}, "Outcome unverified", "—"],
+    ["inconsistent", { goals_met: 4, goals_total: 3 }, "Outcome unverified", "—"],
+    ["failed", { status: "failed" }, "Failed", "—"],
+    ["timed out", { status: "timeout", goals_met: 1, goals_total: 2 }, "Timed out", "1/2"],
+    ["running with invalid count", { status: "running", goals_met: -1, goals_total: 2 }, "Running", "—"],
+  ]) {
+    await t.test(label, async () => {
+      const task = Object.freeze(syntheticTask(label, fields));
+      const list = mount(cells, {}, { props: { task } });
+      const view = mount(dashboard, { tasks: async () => ({ tasks: [task] }) });
+      try {
+        await setImmediate();
+        const [row] = taskRows(view);
+        assert.deepEqual([row[1], row[3]], [statusText, ratio]);
+        assert.deepEqual(taskRows(list), [[row[1], row[3]]]);
+      } finally {
+        list.unmount();
+        view.unmount();
+      }
+    });
+  }
+});
+
+test("a missing or failed period is never reported as a verified zero", async () => {
+  const view = mount(dashboard, { conversationTokens: failed, usageStats: failed }, { now: () => calendarNow });
+  try {
+    assert.match(view.first, /2025-01-01Loading…/);
+    await setImmediate();
+    for (const mode of ["Old", "New"]) {
+      selectUsageTab(view, mode);
+      assert.match(view.text(), /2025-01-01Failed to load/);
+      assert.doesNotMatch(view.text(), /0 tokens in period/);
+    }
+    view.api.conversationTokens = async () => [];
+    view.api.usageStats = async () => ({ daily: [], by_profile: [] });
+    await view.tick();
+    for (const mode of ["Old", "New"]) {
+      selectUsageTab(view, mode);
+      assert.match(view.text(), /2025-01-010 tokens in period/);
+    }
+  } finally {
+    view.unmount();
+  }
+});
+
+test("missing usage sources do not manufacture a zero total; valid empty sources can report zero", async () => {
+  const view = mount(dashboard, { tasks: failed, conversationTokens: failed, usageStats: failed });
+  try {
+    assert.match(view.first, /Token usageLoading…/);
+    await setImmediate();
+    for (const source of ["Old", "New"]) {
+      selectUsageTab(view, source);
+      const text = view.text();
+      assert.match(text, /Token usageFailed to load/);
+      assert.match(text, /Total \(input\+output\)Failed to load/);
+      assert.doesNotMatch(text, /Token usage0|Cache hit rate0%|Total \(input\+output\)0/);
+    }
+    view.api.tasks = async () => ({ tasks: [] });
+    view.api.conversationTokens = async () => [];
+    view.api.usageStats = async () => ({ daily: [], by_profile: [] });
+    await view.tick();
+    for (const source of ["Old", "New"]) {
+      selectUsageTab(view, source);
+      assert.match(view.text(), /Token usage0In 0/);
+      assert.match(view.text(), /Total \(input\+output\)0/);
+    }
+  } finally {
+    view.unmount();
+  }
+});
+
+test("a stale positive total remains distinct from a current period measurement until recovery", async () => {
+  const created_at = new Date().toISOString();
+  const valid = async () => [{ created_at, ...usage(60, 10, 4) }];
+  const view = mount(dashboard, { conversationTokens: valid });
+  try {
+    await setImmediate();
+    assert.match(view.text(), /64 tokens in period/);
+    view.api.conversationTokens = failed;
+    await view.tick(5000);
+    assert.match(view.text(), /Token usage64In 60 \(incl\. cache 10\) · Out 4Unverified/);
+    assert.doesNotMatch(view.text(), /64 tokens in period/);
+    view.api.conversationTokens = valid;
+    await view.tick(5000);
+    assert.match(view.text(), /64 tokens in period/);
+    assert.doesNotMatch(view.text(), /Unverified/);
   } finally {
     view.unmount();
   }

@@ -26,7 +26,7 @@ import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
 import { setVisibleInterval } from "@/lib/polling";
 import { usePrivateSession } from "@/lib/private-session-context";
-import { statusMeta, toneClasses } from "@/lib/status";
+import { statusMeta, type TaskDisplayStatus, taskDisplayStatus, taskGoalProgress, toneClasses } from "@/lib/status";
 import type {
   Activity,
   ConvTokenSummary,
@@ -34,7 +34,6 @@ import type {
   InterceptPending,
   LLMProfile,
   Task,
-  TaskStatus,
   TrafficExchange,
   UsageStats,
 } from "@/lib/types";
@@ -54,6 +53,29 @@ const dailyTrendConfig = {
 // Cache hits are a subset of input, including in the ledger's daily aggregates.
 function cacheReadWithinInput(input: number, cacheRead: number): number {
   return Number.isFinite(cacheRead) ? Math.min(Math.max(0, cacheRead), Math.max(0, input)) : 0;
+}
+
+function utcTokenDay(value: string): string | null {
+  // Accept calendar dates and ISO timestamps with an explicit UTC offset only.
+  if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))?$/.test(value)) {
+    return null;
+  }
+  const calendarDay = value.slice(0, 10);
+  const calendarTime = Date.parse(`${calendarDay}T00:00:00Z`);
+  const timestamp = Date.parse(value);
+  if (
+    !Number.isFinite(calendarTime) ||
+    !Number.isFinite(timestamp) ||
+    new Date(calendarTime).toISOString().slice(0, 10) !== calendarDay
+  ) {
+    return null;
+  }
+  return new Date(timestamp).toISOString().slice(0, 10);
+}
+
+function tokenDayInRange(value: string, start: string, end: string): string | null {
+  const day = utcTokenDay(value);
+  return day !== null && day >= start && day <= end ? day : null;
 }
 
 function fmtRel(ts?: string | number): string {
@@ -112,49 +134,6 @@ const dashboardTaskStatuses = [
   "timeout",
 ] as const;
 
-type DashboardTaskStatus = TaskStatus | "goals-incomplete" | "outcome-unverified";
-
-function taskGoalProgress(task: Task) {
-  const { goals_total: total, goals_met: met } = task;
-  if (
-    typeof total !== "number" ||
-    !Number.isSafeInteger(total) ||
-    total <= 0 ||
-    typeof met !== "number" ||
-    !Number.isSafeInteger(met) ||
-    met < 0 ||
-    met > total
-  ) {
-    return null;
-  }
-  return { total, met, percent: (met / total) * 100 };
-}
-
-function dashboardTaskStatus(task: Task): DashboardTaskStatus {
-  if (task.status !== "done") return task.status;
-  const goals = taskGoalProgress(task);
-  if (!goals) return "outcome-unverified";
-  return goals.met === goals.total ? "done" : "goals-incomplete";
-}
-
-function dashboardTaskStatusMeta(status: DashboardTaskStatus) {
-  if (status === "goals-incomplete") return { label: t("Goals incomplete"), tone: "amber" as const };
-  if (status === "outcome-unverified") return { label: t("Outcome unverified"), tone: "neutral" as const };
-  return statusMeta("task", status);
-}
-
-function DashboardTaskBadge({ status }: { status: DashboardTaskStatus }) {
-  if (status !== "goals-incomplete" && status !== "outcome-unverified") {
-    return <StatusBadge domain="task" value={status} dot className="px-1.5 py-0 text-[10px]" />;
-  }
-  const meta = dashboardTaskStatusMeta(status);
-  return (
-    <Badge variant="outline" className={cn("px-1.5 py-0 text-[10px]", toneClasses[meta.tone])}>
-      {meta.label}
-    </Badge>
-  );
-}
-
 // ── sub-components ────────────────────────────────────────────────────────────
 
 function LiveDot({ className }: { className?: string }) {
@@ -206,7 +185,7 @@ export default function DashboardPage() {
   const [fastStale, setFastStale] = React.useState(false);
   const [slowStale, setSlowStale] = React.useState(false);
   const [activity, setActivity] = React.useState<Activity[]>([]);
-  const [convTokens, setConvTokens] = React.useState<ConvTokenSummary[]>([]);
+  const [convTokens, setConvTokens] = React.useState<ConvTokenSummary[] | null>(null);
   const [usageStats, setUsageStats] = React.useState<UsageStats | null>(null);
   const [assetCounts, setAssetCounts] = React.useState<Record<string, number>>({});
   const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
@@ -391,7 +370,7 @@ export default function DashboardPage() {
   // ── derived ───────────────────────────────────────────────────────────────
 
   const tasksByStatus = React.useMemo(() => {
-    const m: Record<DashboardTaskStatus, number> = {
+    const m: Record<TaskDisplayStatus, number> = {
       created: 0,
       queued: 0,
       running: 0,
@@ -402,7 +381,7 @@ export default function DashboardPage() {
       failed: 0,
       timeout: 0,
     };
-    for (const task of tasks) m[dashboardTaskStatus(task)]++;
+    for (const task of tasks) m[taskDisplayStatus(task)]++;
     return m;
   }, [tasks]);
 
@@ -479,6 +458,11 @@ export default function DashboardPage() {
   const [tokenTab, setTokenTab] = React.useState<number | null | "all">("all");
   // day range for the daily bar chart
   const [tokenDays, setTokenDays] = React.useState<7 | 30 | 90 | 180 | 365>(30);
+  // Re-evaluate on render so the existing reloads advance the window after UTC midnight.
+  const tokenRangeEnd = new Date().toISOString().slice(0, 10);
+  const tokenRangeStart = new Date(Date.parse(`${tokenRangeEnd}T00:00:00Z`) - (tokenDays - 1) * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
 
   const profileIds = React.useMemo(() => new Set(llmProfiles.map((p) => Number(p.id))), [llmProfiles]);
   const oldProfileKey = React.useCallback(
@@ -524,7 +508,7 @@ export default function DashboardPage() {
         true,
       );
     }
-    for (const c of convTokens) {
+    for (const c of convTokens ?? []) {
       fold(
         oldProfileKey(c.llm_profile_id),
         c.input_tokens,
@@ -584,12 +568,10 @@ export default function DashboardPage() {
 
   // Old daily: buckets each task/conversation's total by its creation date (approximate, not real daily spend).
   const dailyTokenDataOld = React.useMemo(() => {
-    const now = new Date();
-    now.setDate(now.getDate() - tokenDays);
-    const cutoff = now.toISOString().slice(0, 10);
     const m = new Map<string, { input: number; output: number; cacheRead: number }>();
-    const fold = (date: string, inp: number, out: number, cr: number) => {
-      if (date < cutoff) return;
+    const fold = (timestamp: string, inp: number, out: number, cr: number) => {
+      const date = tokenDayInRange(timestamp, tokenRangeStart, tokenRangeEnd);
+      if (date === null) return;
       const prev = m.get(date) ?? { input: 0, output: 0, cacheRead: 0 };
       const cacheRead = cacheReadWithinInput(inp, cr);
       m.set(date, {
@@ -600,41 +582,45 @@ export default function DashboardPage() {
     };
     for (const t of tasks) {
       if (selectedTokenTab !== "all" && oldProfileKey(t.llm_profile_id) !== selectedTokenTab) continue;
-      fold(
-        t.created_at.slice(0, 10),
-        t.tokens?.input_tokens ?? 0,
-        t.tokens?.output_tokens ?? 0,
-        t.tokens?.cache_read_tokens ?? 0,
-      );
+      fold(t.created_at, t.tokens?.input_tokens ?? 0, t.tokens?.output_tokens ?? 0, t.tokens?.cache_read_tokens ?? 0);
     }
-    for (const c of convTokens) {
+    for (const c of convTokens ?? []) {
       if (selectedTokenTab !== "all" && oldProfileKey(c.llm_profile_id) !== selectedTokenTab) continue;
-      fold(c.created_at.slice(0, 10), c.input_tokens, c.output_tokens, c.cache_read_tokens);
+      fold(c.created_at, c.input_tokens, c.output_tokens, c.cache_read_tokens);
     }
-    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [tasks, convTokens, tokenDays, selectedTokenTab, oldProfileKey]);
+    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date, ...v }));
+  }, [tasks, convTokens, tokenRangeStart, tokenRangeEnd, selectedTokenTab, oldProfileKey]);
 
   // New daily: real daily spend from llm_usage (ts is the actual call time).
   const dailyTokenDataNew = React.useMemo(() => {
-    const now = new Date();
-    now.setDate(now.getDate() - tokenDays);
-    const cutoff = now.toISOString().slice(0, 10);
     const m = new Map<string, { input: number; output: number; cacheRead: number }>();
     for (const d of usageStats?.daily ?? []) {
-      if (d.date < cutoff) continue;
+      const date = tokenDayInRange(d.date, tokenRangeStart, tokenRangeEnd);
+      if (date === null) continue;
       if (selectedTokenTab !== "all" && (profileIdByName.get(d.profile_name) ?? null) !== selectedTokenTab) continue;
-      const prev = m.get(d.date) ?? { input: 0, output: 0, cacheRead: 0 };
+      const prev = m.get(date) ?? { input: 0, output: 0, cacheRead: 0 };
       const cacheRead = cacheReadWithinInput(d.input_tokens, d.cache_read_tokens);
-      m.set(d.date, {
+      m.set(date, {
         input: prev.input + d.input_tokens - cacheRead,
         output: prev.output + d.output_tokens,
         cacheRead: prev.cacheRead + cacheRead,
       });
     }
-    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [usageStats, tokenDays, selectedTokenTab, profileIdByName]);
+    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date, ...v }));
+  }, [usageStats, tokenRangeStart, tokenRangeEnd, selectedTokenTab, profileIdByName]);
 
   const dailyTokenData = tokenVersion === "new" ? dailyTokenDataNew : dailyTokenDataOld;
+  const dailyTokenTotal = dailyTokenData.reduce((total, day) => total + day.input + day.output + day.cacheRead, 0);
+  const tokenTotalBasis = tokenVersion === "new" ? t("Total for loaded data") : t("All loaded historical data");
+  const periodStale = tokenVersion === "new" ? slowStale : tasksStale || fastStale;
+  const periodLoading = tokenVersion === "new" ? usageStats === null : tasksState !== "ready" || convTokens === null;
+  const periodMessage = (periodStale && t("Failed to load")) || (periodLoading && t("Loading…"));
+  // Keep useful partial totals visible, but never turn an absent measurement into a confirmed zero.
+  const totalTokens = displayedTokens.input + displayedTokens.output;
+  const showUsage = !periodMessage || totalTokens > 0;
+  const totalText = showUsage ? formatTokens(totalTokens) : periodMessage;
+  const totalCaption = periodMessage ? t("Unverified") : tokenTotalBasis;
+  const tokenRangeSpansYears = tokenRangeStart.slice(0, 4) !== tokenRangeEnd.slice(0, 4);
 
   // activity kind label
   function kindLabel(a: Activity): string {
@@ -694,7 +680,7 @@ export default function DashboardPage() {
               dashboardTaskStatuses.map((status) => {
                 const count = tasksByStatus[status];
                 if (count === 0) return null;
-                const meta = dashboardTaskStatusMeta(status);
+                const meta = statusMeta("task", status);
                 return (
                   <span key={status} className={cn("rounded px-1", toneClasses[meta.tone])}>
                     {meta.label} {count}
@@ -764,16 +750,16 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <ZapIcon className="size-3" /> {t("Token usage")}
             </div>
-            <div className="text-2xl font-semibold tabular-nums">
-              {formatTokens(displayedTokens.input + displayedTokens.output) || "—"}
-            </div>
+            <div className="text-2xl font-semibold tabular-nums">{totalText}</div>
           </CardHeader>
           <CardContent className="text-[10px] text-muted-foreground">
-            {t("In {input} (incl. cache {cache}) · Out {output}", {
-              input: formatTokens(displayedTokens.input),
-              cache: formatTokens(displayedTokens.cacheRead),
-              output: formatTokens(displayedTokens.output),
-            })}
+            {showUsage &&
+              t("In {input} (incl. cache {cache}) · Out {output}", {
+                input: formatTokens(displayedTokens.input),
+                cache: formatTokens(displayedTokens.cacheRead),
+                output: formatTokens(displayedTokens.output),
+              })}
+            <div>{totalCaption}</div>
           </CardContent>
         </Card>
       </div>
@@ -891,78 +877,94 @@ export default function DashboardPage() {
             {/* Total */}
             <div>
               <div className="text-[10px] text-muted-foreground">{t("Total (input+output)")}</div>
-              <div className="mt-0.5 text-3xl font-bold tabular-nums tracking-tight">
-                {formatTokens(displayedTokens.input + displayedTokens.output) || "—"}
-              </div>
+              <div className="mt-0.5 text-3xl font-bold tabular-nums tracking-tight">{totalText}</div>
               <div className="mt-0.5 text-[10px] text-muted-foreground">
-                {t("{count} tasks", { count: displayedTokens.taskCount })}
+                {showUsage && t("{count} tasks", { count: displayedTokens.taskCount })}
               </div>
+              <div className="text-[10px] text-muted-foreground">{totalCaption}</div>
             </div>
 
             {/* Per-type bars */}
-            <div className="space-y-3">
-              {(() => {
-                // input already includes cache; split into three non-overlapping segments: uncached input + cache hits + output = total.
-                const total = displayedTokens.input + displayedTokens.output;
-                return [
-                  {
-                    label: t("Input (uncached)"),
-                    value: displayedTokens.input - displayedTokens.cacheRead,
-                    barColor: dailyTrendConfig.input.color,
-                    text: "text-blue-400",
-                  },
-                  {
-                    label: t("Cache hits"),
-                    value: displayedTokens.cacheRead,
-                    barColor: dailyTrendConfig.cacheRead.color,
-                    text: "text-emerald-400",
-                  },
-                  {
-                    label: t("Output"),
-                    value: displayedTokens.output,
-                    barColor: dailyTrendConfig.output.color,
-                    text: "text-violet-400",
-                  },
-                ].map(({ label, value, barColor, text }) => {
-                  const pct = total > 0 ? (value / total) * 100 : 0;
-                  return (
-                    <div key={label}>
-                      <div className="mb-1 flex items-center justify-between text-[10px]">
-                        <span className="text-muted-foreground">{label}</span>
-                        <span className={cn("font-mono font-semibold tabular-nums", text)}>{formatTokens(value)}</span>
+            {showUsage && (
+              <div className="space-y-3">
+                {(() => {
+                  // input already includes cache; split into three non-overlapping segments: uncached input + cache hits + output = total.
+                  const total = displayedTokens.input + displayedTokens.output;
+                  return [
+                    {
+                      label: t("Input (uncached)"),
+                      value: displayedTokens.input - displayedTokens.cacheRead,
+                      barColor: dailyTrendConfig.input.color,
+                      text: "text-blue-400",
+                    },
+                    {
+                      label: t("Cache hits"),
+                      value: displayedTokens.cacheRead,
+                      barColor: dailyTrendConfig.cacheRead.color,
+                      text: "text-emerald-400",
+                    },
+                    {
+                      label: t("Output"),
+                      value: displayedTokens.output,
+                      barColor: dailyTrendConfig.output.color,
+                      text: "text-violet-400",
+                    },
+                  ].map(({ label, value, barColor, text }) => {
+                    const pct = total > 0 ? (value / total) * 100 : 0;
+                    return (
+                      <div key={label}>
+                        <div className="mb-1 flex items-center justify-between text-[10px]">
+                          <span className="text-muted-foreground">{label}</span>
+                          <span className={cn("font-mono font-semibold tabular-nums", text)}>
+                            {formatTokens(value)}
+                          </span>
+                        </div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                          <div
+                            className="h-full rounded-full transition-all duration-500"
+                            style={{ width: `${pct}%`, background: barColor }}
+                          />
+                        </div>
                       </div>
-                      <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-                        <div
-                          className="h-full rounded-full transition-all duration-500"
-                          style={{ width: `${pct}%`, background: barColor }}
-                        />
-                      </div>
-                    </div>
-                  );
-                });
-              })()}
-            </div>
+                    );
+                  });
+                })()}
+              </div>
+            )}
 
             {/* Cache hit rate */}
-            {(() => {
-              // input already includes cache → hit rate = cache hits / total input.
-              const denominator = displayedTokens.input;
-              const hitPct = denominator > 0 ? Math.round((displayedTokens.cacheRead / denominator) * 100) : 0;
-              return (
-                <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2 text-[10px]">
-                  <span className="text-muted-foreground">{t("Cache hit rate")}</span>
-                  <span
-                    className={cn("font-semibold tabular-nums", hitPct > 50 ? "text-emerald-400" : "text-amber-400")}
-                  >
-                    {hitPct}%
-                  </span>
-                </div>
-              );
-            })()}
+            {showUsage &&
+              (() => {
+                // input already includes cache → hit rate = cache hits / total input.
+                const denominator = displayedTokens.input;
+                const hitPct = denominator > 0 ? Math.round((displayedTokens.cacheRead / denominator) * 100) : 0;
+                return (
+                  <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2 text-[10px]">
+                    <span className="text-muted-foreground">{t("Cache hit rate")}</span>
+                    <span
+                      className={cn("font-semibold tabular-nums", hitPct > 50 ? "text-emerald-400" : "text-amber-400")}
+                    >
+                      {hitPct}%
+                    </span>
+                  </div>
+                );
+              })()}
           </div>
 
           {/* Right: daily bar chart */}
           <div className="flex min-h-0 flex-col">
+            <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[10px]">
+              <span className="text-muted-foreground">
+                {t("{days} UTC days · {start} – {end}", {
+                  days: tokenDays,
+                  start: tokenRangeStart,
+                  end: tokenRangeEnd,
+                })}
+              </span>
+              <span className="font-semibold tabular-nums">
+                {periodMessage || t("{total} tokens in period", { total: formatTokens(dailyTokenTotal) })}
+              </span>
+            </div>
             <div className="mb-2 flex items-center justify-between">
               <div className="flex gap-3 text-[9px] text-muted-foreground">
                 {(["input", "output", "cacheRead"] as const).map((k) => (
@@ -1002,12 +1004,12 @@ export default function DashboardPage() {
               </div>
             </div>
 
-            {dailyTokenData.length === 0 ? (
+            {periodMessage || dailyTokenData.length === 0 ? (
               <div
                 className="flex flex-1 items-center justify-center rounded-lg border bg-muted/10 text-xs text-muted-foreground"
                 style={{ minHeight: 180 }}
               >
-                {t("No data")}
+                {periodMessage || t("No data")}
               </div>
             ) : (
               <ChartContainer config={dailyTrendConfig} className="h-[200px] w-full">
@@ -1015,6 +1017,10 @@ export default function DashboardPage() {
                   <CartesianGrid vertical={false} />
                   <XAxis
                     dataKey="date"
+                    tickFormatter={(value) => {
+                      const date = String(value);
+                      return tokenRangeSpansYears ? `${date.slice(5)}/${date.slice(2, 4)}` : date.slice(5);
+                    }}
                     tickLine={false}
                     axisLine={false}
                     tick={{ fontSize: 10 }}
@@ -1033,6 +1039,7 @@ export default function DashboardPage() {
                     content={
                       <ChartTooltipContent
                         indicator="line"
+                        labelFormatter={(label) => `${label} UTC`}
                         formatter={(value, name) => (
                           <div className="flex w-full items-center justify-between gap-4">
                             <span>
@@ -1219,7 +1226,7 @@ export default function DashboardPage() {
                       </Link>
                     </td>
                     <td className="px-4 py-3">
-                      <DashboardTaskBadge status={dashboardTaskStatus(t)} />
+                      <StatusBadge domain="task" value={taskDisplayStatus(t)} dot className="px-1.5 py-0 text-[10px]" />
                     </td>
                     <td className="px-4 py-3">
                       {t.engine_mode ? (

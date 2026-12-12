@@ -128,6 +128,7 @@ import { api, onUnauthorized } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { usePrivateSession } from "@/lib/private-session-context";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
+import { taskDisplayStatus, taskGoalProgress } from "@/lib/status";
 import type {
   AssetInterceptRuleInput,
   TaskCredentialInput,
@@ -1247,6 +1248,7 @@ const TaskRow = React.memo(function TaskRow({
 }) {
   const { privateMode, statusKnown } = usePrivateSession();
   const replaceHistory = privateMode || !statusKnown;
+  const goals = taskGoalProgress(task);
   return (
     <TableRow className="group border-border/60" data-state={selected ? "selected" : undefined}>
       <TableCell>
@@ -1280,11 +1282,11 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell>
-        <StatusBadge domain="task" value={task.status} dot />
+        <StatusBadge domain="task" value={taskDisplayStatus(task)} dot />
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
-        {typeof task.goals_total === "number" && task.goals_total > 0 ? (
-          `${task.goals_met}/${task.goals_total}`
+        {goals !== null ? (
+          `${goals.met}/${goals.total}`
         ) : (
           <span className="text-muted-foreground">—</span>
         )}

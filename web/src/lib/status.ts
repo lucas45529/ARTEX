@@ -2,6 +2,7 @@
 // Spec §8.3: intent / coverage / task / severity each have a consistent color set.
 
 import { t } from "@/i18n";
+import type { Task, TaskStatus } from "@/lib/types";
 
 export type Tone = "neutral" | "blue" | "green" | "amber" | "red" | "rose" | "violet" | "slate";
 
@@ -56,7 +57,34 @@ const task: Record<string, StatusMeta> = {
   done: { label: t("Completed"), tone: "green" },
   failed: { label: t("Failed"), tone: "red" },
   timeout: { label: t("Timed out"), tone: "amber" },
+  "goals-incomplete": { label: t("Goals incomplete"), tone: "amber" },
+  "outcome-unverified": { label: t("Outcome unverified"), tone: "neutral" },
 };
+
+export type TaskDisplayStatus = TaskStatus | "goals-incomplete" | "outcome-unverified";
+
+export function taskGoalProgress(task: Pick<Task, "goals_total" | "goals_met">) {
+  const { goals_total: total, goals_met: met } = task;
+  if (
+    typeof total !== "number" ||
+    !Number.isSafeInteger(total) ||
+    total <= 0 ||
+    typeof met !== "number" ||
+    !Number.isSafeInteger(met) ||
+    met < 0 ||
+    met > total
+  ) {
+    return null;
+  }
+  return { total, met, percent: (met / total) * 100 };
+}
+
+export function taskDisplayStatus(task: Pick<Task, "status" | "goals_total" | "goals_met">): TaskDisplayStatus {
+  if (task.status !== "done") return task.status;
+  const goals = taskGoalProgress(task);
+  if (!goals) return "outcome-unverified";
+  return goals.met === goals.total ? "done" : "goals-incomplete";
+}
 
 const severity: Record<string, StatusMeta> = {
   critical: { label: t("Critical"), tone: "rose" },

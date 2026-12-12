@@ -2810,5 +2810,9 @@
   "Private mode is active on this server. Use OpenCode Privat.app instead of a regular browser to avoid local browser history and caches.": "Chế độ riêng tư đang bật trên máy chủ này. Hãy dùng OpenCode Privat.app thay cho trình duyệt thông thường để tránh lưu lịch sử và bộ nhớ đệm cục bộ.",
   "Anonymous mode requires OpenCode Privat.app": "Chế độ ẩn danh yêu cầu OpenCode Privat.app",
   "Regular browsers expose localStorage, browsing history, disk caches, remote media requests, and screen capture. Open ARTEX through OpenCode Privat.app instead.": "Trình duyệt thông thường làm lộ localStorage, lịch sử duyệt web, bộ nhớ đệm đĩa, yêu cầu media từ xa và chụp màn hình. Hãy mở ARTEX qua OpenCode Privat.app.",
-  "Sign in in regular browser anyway": "Vẫn đăng nhập bằng trình duyệt thông thường"
+  "Sign in in regular browser anyway": "Vẫn đăng nhập bằng trình duyệt thông thường",
+  "All loaded historical data": "Toàn bộ dữ liệu lịch sử đã tải",
+  "Total for loaded data": "Tổng dữ liệu đã tải",
+  "{days} UTC days · {start} – {end}": "{days} ngày UTC · {start} – {end}",
+  "{total} tokens in period": "{total} token trong khoảng đã chọn"
 }
